@@ -159,6 +159,17 @@ func runRTCDiag(dataDir string) {
 
 	fmt.Printf("\n=== STUN & NAT Diagnostics ===\n")
 	fmt.Printf("Data directory : %s\n", dataDir)
+	lanIPs := netmap.LocalLANIPv4s(cfg.Network.IgnoreInterfaces)
+	if len(lanIPs) > 0 {
+		fmt.Printf("Host LAN IPv4  : %s\n", strings.Join(lanIPs, ", "))
+	} else {
+		fmt.Printf("Host LAN IPv4  : (không tìm thấy)\n")
+	}
+	if gw := netmap.DefaultGatewayIP(); gw != "" {
+		fmt.Printf("Default Gateway: %s\n", gw)
+	} else {
+		fmt.Printf("Default Gateway: (không tìm thấy)\n")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -203,12 +214,13 @@ func runRTCDiag(dataDir string) {
 		stunVerify = netmap.MakeSTUNVerifier(diagUDP, cfg.Network.STUNServers)
 	}
 	mapping := netmap.MapUDP(ctx, diagPort, stunVerify, nmLogger)
+	var inRes turn.InboundFilterResult
 	if mapping.Res.OK {
 		fmt.Printf("Status  : OK (%s)\n", mapping.Res.Note)
 		fmt.Printf("Method  : %s\n", mapping.Res.Method)
 		fmt.Printf("Mapped  : %s:%d -> local UDP %d\n", mapping.Res.ExternalIP, mapping.Res.ExternalPort, mapping.Res.InternalPort)
 		if diagUDP != nil {
-			inRes := turn.ProbeInboundFiltering(ctx, diagUDP)
+			inRes = turn.ProbeInboundFiltering(ctx, diagUDP)
 			fmt.Printf("Inbound : %s\n", inRes.StatusText)
 			if inRes.Server != "" {
 				fmt.Printf("Filter  : %s (via %s)\n", inRes.FilteringType, inRes.Server)
@@ -218,6 +230,22 @@ func runRTCDiag(dataDir string) {
 	} else {
 		fmt.Printf("Status  : Không khả dụng (%s)\n", mapping.Res.Note)
 		fmt.Printf("Method  : %s (UDP port %d, router raw IP=%q)\n", mapping.Res.Method, icePort, mapping.Res.RawRouterIP)
+		if diagUDP != nil {
+			inRes = turn.ProbeInboundFiltering(ctx, diagUDP)
+			fmt.Printf("Inbound : %s\n", inRes.StatusText)
+			if inRes.Server != "" {
+				fmt.Printf("Filter  : %s (via %s)\n", inRes.FilteringType, inRes.Server)
+			}
+		}
+	}
+
+	hasIPv6 := strings.HasPrefix(nat.IPv6Status, "Available")
+	if inRes.InboundOpen || hasIPv6 {
+		fmt.Printf("Kết luận: Mạng Host: 1 lớp NAT – từ 4G/5G có thể kết nối trực tiếp\n")
+	} else if mapping.Res.ExternalIPKind == netmap.ExtIPPrivate || (inRes.ServerSupport && !inRes.InboundOpen) {
+		fmt.Printf("Kết luận: Mạng Host: 2 lớp NAT – từ 4G/5G cần trung gian. Mẹo: nối Host vào modem nhà mạng\n")
+	} else {
+		fmt.Printf("Kết luận: Mạng Host: 2 lớp NAT – từ 4G/5G cần trung gian. Mẹo: nối Host vào modem nhà mạng\n")
 	}
 
 	fmt.Printf("\n=== TURN Providers (Live Allocate Check) ===\n")

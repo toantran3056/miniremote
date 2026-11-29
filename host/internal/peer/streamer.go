@@ -59,6 +59,7 @@ type HostPipelineStats struct {
 	CapFPS   int     `json:"capFps"`
 	EncFPS   int     `json:"encFps"`
 	Dropped  int     `json:"dropped"`
+	Backend  string  `json:"backend"`
 	Encoder  string  `json:"encoder"`
 	Width    int     `json:"width"`
 	Height   int     `json:"height"`
@@ -92,6 +93,7 @@ type VideoStreamer struct {
 
 	// Per-second telemetry accumulators (protected by statMu)
 	statMu     sync.Mutex
+	capBackend string
 	capCount   int
 	capSumUs   int64
 	encCount   int
@@ -197,7 +199,14 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		return
 	}
 	defer capInst.Close()
-	vs.logger.Info("screen capture started", "backend", capInst.Backend())
+	vs.statMu.Lock()
+	vs.capBackend = capInst.Backend()
+	vs.statMu.Unlock()
+	if capInst.Backend() == "dxgi" {
+		vs.logger.Info("screen capture started", "backend", "dxgi", "adapter", capInst.AdapterName())
+	} else {
+		vs.logger.Warn("screen capture fell back to GDI", "backend", "gdi", "dxgiErr", capInst.LastDXGIError())
+	}
 
 	lastGrab := time.Now()
 	for ctx.Err() == nil {
@@ -238,6 +247,7 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		lastGrab = capturedAt
 
 		vs.statMu.Lock()
+		vs.capBackend = capInst.Backend()
 		vs.capCount++
 		vs.capSumUs += capDur.Microseconds()
 		vs.statMu.Unlock()
@@ -302,6 +312,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 
 		case <-statsTicker.C:
 			vs.statMu.Lock()
+			capBackend := vs.capBackend
 			capC := vs.capCount
 			capUs := vs.capSumUs
 			encC := vs.encCount
@@ -381,6 +392,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 					CapFPS:   capC,
 					EncFPS:   encC,
 					Dropped:  drops,
+					Backend:  capBackend,
 					Encoder:  encName,
 					Width:    encW,
 					Height:   encH,

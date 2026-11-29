@@ -43,7 +43,9 @@ func NewAPI(cfg *config.Config) *webrtc.API {
 // - H.264 Constrained Baseline (profile-level-id=42e01f) codec registration
 func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP string, registerH264 bool) *webrtc.API {
 	var se webrtc.SettingEngine
-	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryAndGather)
+	// QueryOnly: still resolves browser .local mDNS candidates, while advertising Host's real LAN IPv4
+	// so Controllers on child subnets (e.g. behind a secondary router/mesh) can connect directly via prflx.
+	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
 	se.SetNetworkTypes([]webrtc.NetworkType{
 		webrtc.NetworkTypeUDP4,
 		webrtc.NetworkTypeUDP6,
@@ -724,6 +726,7 @@ func (s *Session) SendHostStats(st HostPipelineStats) {
 		"capFps":   st.CapFPS,
 		"encFps":   st.EncFPS,
 		"dropped":  st.Dropped,
+		"backend":  st.Backend,
 		"encoder":  st.Encoder,
 		"width":    st.Width,
 		"height":   st.Height,

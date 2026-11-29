@@ -84,6 +84,61 @@ func IsPublicIPv4(ip net.IP) bool {
 	return true
 }
 
+// DefaultGatewayIP returns the host's default IPv4 gateway address, or "" if unavailable.
+func DefaultGatewayIP() string {
+	gw, err := gateway.DiscoverGateway()
+	if err != nil || gw == nil {
+		return ""
+	}
+	return gw.String()
+}
+
+// LocalLANIPv4s returns non-loopback, non-link-local IPv4 addresses on active physical interfaces
+// (excluding interfaces whose name matches any case-insensitive prefix in ignorePrefixes).
+func LocalLANIPv4s(ignorePrefixes []string) []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		lowerName := strings.ToLower(iface.Name)
+		ignored := false
+		for _, p := range ignorePrefixes {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if p != "" && (strings.HasPrefix(lowerName, p) || strings.Contains(lowerName, p)) {
+				ignored = true
+				break
+			}
+		}
+		if ignored {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			v4 := ip.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsUnspecified() {
+				continue
+			}
+			out = append(out, fmt.Sprintf("%s (%s)", v4.String(), iface.Name))
+		}
+	}
+	return out
+}
+
 // HasGlobalIPv6 returns true if the host has at least one global unicast IPv6 address.
 func HasGlobalIPv6() bool {
 	addrs, err := net.InterfaceAddrs()

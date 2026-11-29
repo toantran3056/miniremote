@@ -105,3 +105,21 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - **Lý do:** Trong chế độ Trackpad, 2 ngón được dùng cho click phải và cuộn trang nên tách riêng chế độ `Zoom` giúp không bao giờ bị xung đột cử chỉ.
 3. **Bàn phím ảo tiếng Việt (Telex/VNI) trên iOS/Android:**
    - Dùng `<textarea>` ẩn với 1 ký tự khoảng trắng sentinel (`' '`) để phím Backspace luôn phát sự kiện kể cả khi ô nhập đang rỗng, kết hợp `compositionstart`/`compositionend` + `beforeinput`/`input` gửi văn bản đã chốt qua `{t:"text"}` → `KEYEVENTF_UNICODE` (hỗ trợ cả surrogate pair emoji).
+
+---
+
+## 2026-11-29 — Kết quả thí nghiệm mạng thực tế & Quyết định Phase 4.1
+
+1. **Kết quả thí nghiệm mạng thực tế (1 lớp NAT vs 2 lớp NAT):**
+   - **Host nối Wi-Fi modem nhà mạng (1 lớp NAT + UPnP trên modem):**
+     - iPhone Wi-Fi modem → kết nối trực tiếp OK.
+     - iPhone 5G → kết nối trực tiếp OK (không cần TURN).
+     - iPhone Wi-Fi router con TP-Link Deco (`192.168.68.x`, cắm sau modem) → ban đầu không kết nối được do Host quảng bá candidate `.local` (mDNS).
+   - **Host nối Wi-Fi Deco (2 lớp NAT):** 5G không nối thẳng được do modem ngoài chặn chiều vào (đã xác minh ở A5). Chấp nhận và giữ hộp thoại trung gian Metered.ca.
+   - **Khuyến nghị (không bắt buộc):** Nối Host vào modem nhà mạng (Wi-Fi modem hoặc dây LAN) — đã ghi 1 câu ngắn vào mục "Mẹo mạng" trong `README.md`.
+2. **Đổi mDNS sang `MulticastDNSModeQueryOnly` trên Host (`host/internal/peer/session.go`):**
+   - Chuyển Pion ICE từ `MulticastDNSModeQueryAndGather` sang `MulticastDNSModeQueryOnly`: Host vẫn phân giải được `.local` từ trình duyệt (cùng subnet), đồng thời gửi host candidate bằng IPv4 LAN thật (`192.168.1.x`) để Controller ở subnet con (như sau Deco `192.168.68.x`) có thể gửi STUN Binding Request tới trực tiếp (tạo cặp `host` ↔ `prflx` qua NAT của Deco mà không cần TURN).
+3. **Sửa DXGI Desktop Duplication trên laptop hybrid 2 GPU (`host/internal/capture/`):**
+   - Trên máy Intel UHD Graphics + NVIDIA RTX 3050 Ti, `D3D11CreateDevice` mặc định hoặc thiếu desktop handle gây lỗi `E_ACCESSDENIED (0x80070005)` khiến capture tụt về GDI.
+   - Sửa bằng cách: (a) gắn luồng capture vào input desktop (`OpenInputDesktop` + `SetThreadDesktop`), (b) duyệt `IDXGIFactory1::EnumAdapters1` chọn đúng adapter đang lái màn hình chính (`AttachedToDesktop` chứa `(0,0)` — Intel UHD Graphics), (c) gọi `D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT)`, (d) thử `IDXGIOutput5::DuplicateOutput1` rồi fallback `IDXGIOutput1::DuplicateOutput`, log rõ mã `HRESULT` nếu lỗi và giữ fallback GDI.
+   - Kiểm tra `LastPresentTime == 0 && AccumulatedFrames == 0` để màn hình tĩnh trả `NoChange` (bitrate ≈ 0). Hiển thị `backend` (`dxgi`/`gdi`) trên dòng `Host:` của overlay.

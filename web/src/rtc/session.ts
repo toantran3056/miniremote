@@ -77,6 +77,7 @@ export interface HostPipelineStats {
   capFps: number;
   encFps: number;
   dropped: number;
+  backend: string;
   encoder: string;
   width: number;
   height: number;
@@ -847,6 +848,7 @@ export class RtcClient {
           capFps: Number(msg.capFps ?? 0),
           encFps: Number(msg.encFps ?? 0),
           dropped: Number(msg.dropped ?? 0),
+          backend: String(msg.backend ?? '?'),
           encoder: String(msg.encoder ?? '?'),
           width: Number(msg.width ?? 0),
           height: Number(msg.height ?? 0),

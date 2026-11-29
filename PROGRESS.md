@@ -1,7 +1,7 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** Chẩn đoán 5G (Phần A) + **Phase 4 — Điều khiển chuột, bàn phím, cảm ứng** (Phần B) — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase hiện tại:** **Phase 4.1 — Sửa P2P khác subnet (mDNS QueryOnly), DXGI hybrid 2 GPU & tóm tắt NAT trong `diag`** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
 - **Phase tiếp theo:** Phase 5 — Web app Controller hoàn chỉnh (PWA) (chưa bắt đầu)
 
 ---
@@ -51,3 +51,21 @@
 - `go test -v ./...`: **PASS** cả 7 package (`config`, `encode`, `input`, `netmap`, `peer`, `signal`, `turn`).
 - `npm.cmd test` (Vitest): **PASS** (11/11 tests: `input.test.ts` + `envelope.test.ts`).
 - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist/{index,viewer,debug-rtc,debug-signal}.html`).
+
+---
+
+## Phase 4.1 — P2P khác subnet (mDNS QueryOnly), DXGI Hybrid 2 GPU & `diag` tóm tắt NAT (2026-11-29)
+- **P2P giữa mạng con (Deco `192.168.68.x`) ↔ mạng mẹ (Modem `192.168.1.x`):**
+  - Chuyển Pion ICE sang `ice.MulticastDNSModeQueryOnly` trong `host/internal/peer/session.go`: Host vẫn phân giải `.local` của trình duyệt nhưng quảng bá host candidate bằng IPv4 LAN thật (`192.168.1.x`), cho phép Controller sau router con nối thẳng qua `prflx` mà không cần TURN. Log đầy đủ candidate gửi đi khi chạy `--verbose`.
+- **Sửa DXGI Desktop Duplication trên laptop hybrid 2 GPU (`host/internal/capture/`):**
+  - Gắn input desktop (`OpenInputDesktop` + `SetThreadDesktop`), duyệt `IDXGIFactory1::EnumAdapters1` chọn đúng adapter lái màn hình chính (`Intel(R) UHD Graphics`), tạo D3D11 device với `D3D_DRIVER_TYPE_UNKNOWN` + `D3D11_CREATE_DEVICE_BGRA_SUPPORT`, thử `IDXGIOutput5::DuplicateOutput1` rồi fallback `IDXGIOutput1::DuplicateOutput`, log mã `HRESULT` chi tiết nếu lỗi và giữ fallback GDI.
+  - Kiểm tra `LastPresentTime == 0 && AccumulatedFrames == 0` để màn hình tĩnh trả `NoChange` (bitrate ≈ 0).
+  - Hiển thị backend capture (`dxgi`/`gdi`) ngay trên dòng `Host:` của overlay (`web/src/ui/viewer.tsx`).
+- **Tóm tắt NAT trong `mrhost.exe diag --rtc`:**
+  - In thêm `Host LAN IPv4`, `Default Gateway` và dòng `Kết luận:` 1 dòng ngắn gọn phân biệt 1 lớp NAT (4G/5G nối thẳng) vs 2 lớp NAT (4G/5G cần trung gian + mẹo nối Host vào modem nhà mạng).
+- **Tài liệu:** Ghi kết quả thí nghiệm mạng vào `DECISIONS.md` và thêm mục 1 câu **Mẹo mạng** vào `README.md`.
+
+**Kết quả kiểm tra tự động Phase 4.1:**
+- `go test -v ./...`: **PASS** cả 8 package (`capture`, `config`, `encode`, `input`, `netmap`, `peer`, `signal`, `turn`), xác nhận live `Capture backend=dxgi adapter="Intel(R) UHD Graphics" size=1920x1080`.
+- `npm.cmd test` (Vitest): **PASS** (11/11 tests).
+- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist`).

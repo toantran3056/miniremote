@@ -9,3 +9,6 @@ Phần mềm điều khiển máy Windows từ xa qua Internet (không cần ser
 powershell -ExecutionPolicy Bypass -File tools\build.ps1
 .\bin\mrhost.exe diag
 ```
+
+## Mẹo mạng
+Để ưu tiên kết nối trực tiếp (không cần máy chủ trung gian) khi điều khiển từ 4G/5G, nên nối máy Windows (Host) trực tiếp vào modem nhà mạng bằng Wi-Fi hoặc dây LAN (không bắt buộc).

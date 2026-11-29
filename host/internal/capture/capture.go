@@ -11,20 +11,22 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"unsafe"
 )
 
 // Capturer grabs the primary Windows desktop in BGRA format using DXGI Desktop Duplication
-// with automatic recreation on ACCESS_LOST and GDI BitBlt fallback.
-// Must be initialized and called on an OS-locked thread (runtime.LockOSThread()).
+// (hybrid-GPU safe) with automatic recreation on ACCESS_LOST and GDI BitBlt fallback.
 type Capturer struct {
-	dxgi    *C.mr_dxgi_ctx
-	usingGDI bool
-	width   int
-	height  int
+	dxgi        *C.mr_dxgi_ctx
+	usingGDI    bool
+	adapterName string
+	lastDXGIErr string
+	width       int
+	height      int
 
-	baseBuf []byte // last clean desktop pixels (without cursor)
-	outBuf  []byte // composited frame (with cursor)
+	baseBuf []byte
+	outBuf  []byte
 	hasBase bool
 
 	lastCurX   int
@@ -32,10 +34,10 @@ type Capturer struct {
 	lastCurSig uint64
 }
 
-// NewCapturer initializes DXGI Desktop Duplication, falling back to GDI BitBlt if DXGI fails.
 func NewCapturer() (*Capturer, error) {
 	c := &Capturer{lastCurX: -999, lastCurY: -999}
 	if err := c.initDXGI(); err != nil {
+		c.lastDXGIErr = err.Error()
 		if err2 := c.initGDI(); err2 != nil {
 			return nil, fmt.Errorf("capture init failed (dxgi: %v; gdi: %v)", err, err2)
 		}
@@ -49,12 +51,24 @@ func (c *Capturer) initDXGI() error {
 		c.dxgi = nil
 	}
 	var w, h C.int
-	ctx := C.mr_dxgi_init(&w, &h)
+	errBuf := make([]byte, 256)
+	adBuf := make([]byte, 256)
+	ctx := C.mr_dxgi_init(
+		&w, &h,
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)),
+		(*C.char)(unsafe.Pointer(&adBuf[0])), C.int(len(adBuf)),
+	)
 	if ctx == nil || w <= 0 || h <= 0 {
-		return errors.New("DXGI Desktop Duplication unavailable")
+		msg := strings.TrimSpace(C.GoString((*C.char)(unsafe.Pointer(&errBuf[0]))))
+		if msg == "" {
+			msg = "DXGI Desktop Duplication unavailable"
+		}
+		return errors.New(msg)
 	}
 	c.dxgi = ctx
 	c.usingGDI = false
+	c.lastDXGIErr = ""
+	c.adapterName = strings.TrimSpace(C.GoString((*C.char)(unsafe.Pointer(&adBuf[0]))))
 	c.resizeBuffers(int(w), int(h))
 	return nil
 }
@@ -81,12 +95,9 @@ func (c *Capturer) resizeBuffers(w, h int) {
 	c.hasBase = false
 }
 
-// Size returns current captured desktop width and height.
-func (c *Capturer) Size() (int, int) {
-	return c.width, c.height
-}
-
-// Backend returns "dxgi" or "gdi".
+func (c *Capturer) Size() (int, int)       { return c.width, c.height }
+func (c *Capturer) AdapterName() string    { return c.adapterName }
+func (c *Capturer) LastDXGIError() string  { return c.lastDXGIErr }
 func (c *Capturer) Backend() string {
 	if c.usingGDI {
 		return "gdi"
@@ -94,9 +105,6 @@ func (c *Capturer) Backend() string {
 	return "dxgi"
 }
 
-// Grab captures a frame into the internal reusable BGRA buffer.
-// Returns (bgra, width, height, changed, err).
-// When forceEmit is true (e.g. keyframe/latency marker update), returns the latest frame even if desktop is idle.
 func (c *Capturer) Grab(timeoutMs int, drawCursor bool, forceEmit bool) ([]byte, int, int, bool, error) {
 	desktopChanged := false
 
@@ -109,13 +117,12 @@ func (c *Capturer) Grab(timeoutMs int, drawCursor bool, forceEmit bool) ([]byte,
 		case C.MR_CAP_NO_CHANGE:
 			// Idle desktop
 		case C.MR_CAP_ACCESS_LOST:
-			// Desktop switched (UAC / lock / resolution change): recreate DXGI, fallback to GDI if needed.
 			if err := c.initDXGI(); err != nil {
+				c.lastDXGIErr = err.Error()
 				_ = c.initGDI()
 			}
 			return nil, c.width, c.height, false, nil
 		default:
-			// Switch to GDI fallback
 			if err := c.initGDI(); err != nil {
 				return nil, 0, 0, false, errors.New("dxgi grab failed and gdi fallback failed")
 			}
@@ -162,7 +169,6 @@ func (c *Capturer) Grab(timeoutMs int, drawCursor bool, forceEmit bool) ([]byte,
 	return c.outBuf, c.width, c.height, true, nil
 }
 
-// Close releases all DXGI / D3D11 resources.
 func (c *Capturer) Close() {
 	if c.dxgi != nil {
 		C.mr_dxgi_close(c.dxgi)

@@ -1087,7 +1087,8 @@ function ViewerApp() {
           </div>
           {rtcState?.hostStats && (
             <div style={{ color: '#a5f3fc' }}>
-              Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms · conv{' '}
+              Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms (
+              <strong>{rtcState.hostStats.backend || 'gdi'}</strong>) · conv{' '}
               <strong>{rtcState.hostStats.convMs}</strong> ms · enc{' '}
               <strong>{rtcState.hostStats.encMs}</strong> ms · fps chụp/mã hoá{' '}
               <strong>

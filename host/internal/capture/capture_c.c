@@ -5,6 +5,8 @@
 #include <initguid.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_5.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "capture_c.h"
@@ -26,46 +28,153 @@ static void mr_dxgi_release_all(mr_dxgi_ctx* c) {
     if (c->device)  { ID3D11Device_Release(c->device); c->device = NULL; }
 }
 
-mr_dxgi_ctx* mr_dxgi_init(int* out_w, int* out_h) {
+static void set_err(char* buf, int cap, const char* step, HRESULT hr) {
+    if (buf && cap > 1) {
+        snprintf(buf, (size_t)cap, "%s failed (HRESULT=0x%08lX)", step, (unsigned long)hr);
+    }
+}
+
+// Hybrid-GPU-safe DXGI Desktop Duplication init:
+// Enumerates ALL adapters via IDXGIFactory1::EnumAdapters1, finds the adapter driving
+// the primary desktop (AttachedToDesktop && DesktopCoordinates contains (0,0)),
+// creates D3D11 device on THAT exact adapter (D3D_DRIVER_TYPE_UNKNOWN), then calls
+// DuplicateOutput1 (IDXGIOutput5) with fallback to DuplicateOutput (IDXGIOutput1).
+mr_dxgi_ctx* mr_dxgi_init(int* out_w, int* out_h, char* err_buf, int err_cap, char* adapter_buf, int adapter_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (adapter_buf && adapter_cap > 0) adapter_buf[0] = '\0';
+
+    IDXGIFactory1* factory = NULL;
+    HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory);
+    if (FAILED(hr) || !factory) {
+        set_err(err_buf, err_cap, "CreateDXGIFactory1", hr);
+        return NULL;
+    }
+
+    IDXGIAdapter1* targetAdapter = NULL;
+    IDXGIOutput*   targetOutput  = NULL;
+    IDXGIAdapter1* fallbackAdapter = NULL;
+    IDXGIOutput*   fallbackOutput  = NULL;
+
+    for (UINT ai = 0; ; ai++) {
+        IDXGIAdapter1* adapter = NULL;
+        hr = IDXGIFactory1_EnumAdapters1(factory, ai, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(hr) || !adapter) continue;
+
+        for (UINT oi = 0; ; oi++) {
+            IDXGIOutput* output = NULL;
+            hr = IDXGIAdapter1_EnumOutputs(adapter, oi, &output);
+            if (hr == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(hr) || !output) continue;
+
+            DXGI_OUTPUT_DESC od;
+            memset(&od, 0, sizeof(od));
+            if (SUCCEEDED(IDXGIOutput_GetDesc(output, &od)) && od.AttachedToDesktop) {
+                int isPrimary = (od.DesktopCoordinates.left <= 0 && od.DesktopCoordinates.right > 0 &&
+                                 od.DesktopCoordinates.top <= 0 && od.DesktopCoordinates.bottom > 0);
+                if (isPrimary && !targetOutput) {
+                    IDXGIAdapter1_AddRef(adapter);
+                    IDXGIOutput_AddRef(output);
+                    targetAdapter = adapter;
+                    targetOutput  = output;
+                } else if (!fallbackOutput) {
+                    IDXGIAdapter1_AddRef(adapter);
+                    IDXGIOutput_AddRef(output);
+                    fallbackAdapter = adapter;
+                    fallbackOutput  = output;
+                }
+            }
+            IDXGIOutput_Release(output);
+            if (targetOutput) break;
+        }
+        IDXGIAdapter1_Release(adapter);
+        if (targetOutput) break;
+    }
+    IDXGIFactory1_Release(factory);
+
+    if (!targetOutput && fallbackOutput) {
+        targetAdapter = fallbackAdapter;
+        targetOutput  = fallbackOutput;
+        fallbackAdapter = NULL;
+        fallbackOutput  = NULL;
+    }
+    if (fallbackOutput)  IDXGIOutput_Release(fallbackOutput);
+    if (fallbackAdapter) IDXGIAdapter1_Release(fallbackAdapter);
+
+    if (!targetAdapter || !targetOutput) {
+        set_err(err_buf, err_cap, "EnumAdapters1/EnumOutputs (no AttachedToDesktop output)", DXGI_ERROR_NOT_FOUND);
+        return NULL;
+    }
+
+    if (adapter_buf && adapter_cap > 1) {
+        DXGI_ADAPTER_DESC1 ad;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(targetAdapter, &ad))) {
+            WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, adapter_buf, adapter_cap, NULL, NULL);
+        }
+    }
+
     mr_dxgi_ctx* c = (mr_dxgi_ctx*)calloc(1, sizeof(mr_dxgi_ctx));
-    if (!c) return NULL;
+    if (!c) {
+        IDXGIOutput_Release(targetOutput);
+        IDXGIAdapter1_Release(targetAdapter);
+        return NULL;
+    }
+
+    // Attach thread to the active input desktop before DXGI DuplicateOutput (avoids E_ACCESSDENIED)
+    HDESK hDesk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    if (hDesk) {
+        SetThreadDesktop(hDesk);
+        CloseDesktop(hDesk);
+    }
 
     D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDevice(
+    hr = D3D11CreateDevice(
+        (IDXGIAdapter*)targetAdapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
         NULL,
-        D3D_DRIVER_TYPE_HARDWARE,
-        NULL,
-        0,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         NULL, 0,
         D3D11_SDK_VERSION,
         &c->device,
         &fl,
         &c->context
     );
+    IDXGIAdapter1_Release(targetAdapter);
     if (FAILED(hr)) {
+        set_err(err_buf, err_cap, "D3D11CreateDevice(UNKNOWN)", hr);
+        IDXGIOutput_Release(targetOutput);
         free(c);
         return NULL;
     }
 
-    IDXGIDevice* dxgiDev = NULL;
-    IDXGIAdapter* adapter = NULL;
-    IDXGIOutput* output = NULL;
-    IDXGIOutput1* output1 = NULL;
+    // Try IDXGIOutput5::DuplicateOutput1 first, fallback to IDXGIOutput1::DuplicateOutput
+    IDXGIOutput5* output5 = NULL;
+    HRESULT hr1 = E_NOINTERFACE;
+    if (SUCCEEDED(IDXGIOutput_QueryInterface(targetOutput, &IID_IDXGIOutput5, (void**)&output5)) && output5) {
+        DXGI_FORMAT fmts[1] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+        hr1 = IDXGIOutput5_DuplicateOutput1(output5, (IUnknown*)c->device, 0, 1, fmts, &c->dupl);
+        IDXGIOutput5_Release(output5);
+    }
+    hr = hr1;
+    if (FAILED(hr) || !c->dupl) {
+        IDXGIOutput1* output1 = NULL;
+        hr = IDXGIOutput_QueryInterface(targetOutput, &IID_IDXGIOutput1, (void**)&output1);
+        if (SUCCEEDED(hr) && output1) {
+            hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown*)c->device, &c->dupl);
+            IDXGIOutput1_Release(output1);
+        }
+    }
+    IDXGIOutput_Release(targetOutput);
 
-    hr = ID3D11Device_QueryInterface(c->device, &IID_IDXGIDevice, (void**)&dxgiDev);
-    if (FAILED(hr)) goto fail;
-
-    hr = IDXGIDevice_GetParent(dxgiDev, &IID_IDXGIAdapter, (void**)&adapter);
-    if (FAILED(hr)) goto fail;
-
-    hr = IDXGIAdapter_EnumOutputs(adapter, 0, &output);
-    if (FAILED(hr)) goto fail;
-
-    hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput1, (void**)&output1);
-    if (FAILED(hr)) goto fail;
-
-    hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown*)c->device, &c->dupl);
-    if (FAILED(hr)) goto fail;
+    if (FAILED(hr) || !c->dupl) {
+        if (err_buf && err_cap > 1) {
+            snprintf(err_buf, (size_t)err_cap, "DuplicateOutput1=0x%08lX DuplicateOutput=0x%08lX on %s",
+                (unsigned long)hr1, (unsigned long)hr, adapter_buf ? adapter_buf : "?");
+        }
+        mr_dxgi_release_all(c);
+        free(c);
+        return NULL;
+    }
 
     DXGI_OUTDUPL_DESC duplDesc;
     IDXGIOutputDuplication_GetDesc(c->dupl, &duplDesc);
@@ -74,35 +183,26 @@ mr_dxgi_ctx* mr_dxgi_init(int* out_w, int* out_h) {
 
     D3D11_TEXTURE2D_DESC td;
     memset(&td, 0, sizeof(td));
-    td.Width              = (UINT)c->width;
-    td.Height             = (UINT)c->height;
-    td.MipLevels          = 1;
-    td.ArraySize          = 1;
-    td.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count   = 1;
-    td.Usage              = D3D11_USAGE_STAGING;
-    td.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+    td.Width            = (UINT)c->width;
+    td.Height           = (UINT)c->height;
+    td.MipLevels        = 1;
+    td.ArraySize        = 1;
+    td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage            = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags   = D3D11_CPU_ACCESS_READ;
 
     hr = ID3D11Device_CreateTexture2D(c->device, &td, NULL, &c->staging);
-    if (FAILED(hr)) goto fail;
+    if (FAILED(hr)) {
+        set_err(err_buf, err_cap, "CreateTexture2D(staging)", hr);
+        mr_dxgi_release_all(c);
+        free(c);
+        return NULL;
+    }
 
     if (out_w) *out_w = c->width;
     if (out_h) *out_h = c->height;
-
-    IDXGIOutput1_Release(output1);
-    IDXGIOutput_Release(output);
-    IDXGIAdapter_Release(adapter);
-    IDXGIDevice_Release(dxgiDev);
     return c;
-
-fail:
-    if (output1) IDXGIOutput1_Release(output1);
-    if (output)  IDXGIOutput_Release(output);
-    if (adapter) IDXGIAdapter_Release(adapter);
-    if (dxgiDev) IDXGIDevice_Release(dxgiDev);
-    mr_dxgi_release_all(c);
-    free(c);
-    return NULL;
 }
 
 int mr_dxgi_grab(mr_dxgi_ctx* ctx, uint8_t* dst_bgra, int dst_size, int timeout_ms) {
@@ -123,8 +223,7 @@ int mr_dxgi_grab(mr_dxgi_ctx* ctx, uint8_t* dst_bgra, int dst_size, int timeout_
         return MR_CAP_ERR;
     }
 
-    // If LastPresentTime == 0, desktop pixels did not change (e.g. cursor-only event).
-    if (info.LastPresentTime.QuadPart == 0) {
+    if (info.LastPresentTime.QuadPart == 0 && info.AccumulatedFrames == 0) {
         if (res) IDXGIResource_Release(res);
         IDXGIOutputDuplication_ReleaseFrame(ctx->dupl);
         return MR_CAP_NO_CHANGE;
@@ -190,7 +289,7 @@ int mr_gdi_grab(uint8_t* dst_bgra, int w, int h) {
     memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth       = w;
-    bmi.bmiHeader.biHeight      = -h; // top-down
+    bmi.bmiHeader.biHeight      = -h;
     bmi.bmiHeader.biPlanes      = 1;
     bmi.bmiHeader.biBitCount    = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -249,7 +348,7 @@ int mr_draw_cursor_bgra(uint8_t* bgra, int w, int h) {
 
     int cx = (int)ci.ptScreenPos.x - hotX;
     int cy = (int)ci.ptScreenPos.y - hotY;
-    const int box = 48; // cursor patch size
+    const int box = 48;
 
     int x0 = cx < 0 ? 0 : cx;
     int y0 = cy < 0 ? 0 : cy;
@@ -278,7 +377,6 @@ int mr_draw_cursor_bgra(uint8_t* bgra, int w, int h) {
         return 0;
     }
 
-    // Copy background patch from bgra into DIB
     uint8_t* dstPatch = (uint8_t*)bits;
     for (int y = 0; y < ph; y++) {
         memcpy(dstPatch + (size_t)y * pw * 4,
@@ -290,7 +388,6 @@ int mr_draw_cursor_bgra(uint8_t* bgra, int w, int h) {
     DrawIconEx(hMem, cx - x0, cy - y0, ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
     GdiFlush();
 
-    // Copy composited patch back into bgra
     for (int y = 0; y < ph; y++) {
         memcpy(bgra + ((size_t)(y0 + y) * w + x0) * 4,
                dstPatch + (size_t)y * pw * 4,
