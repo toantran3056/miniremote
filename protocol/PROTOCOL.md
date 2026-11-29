@@ -121,7 +121,7 @@ Mọi plaintext là JSON object có trường `"type"`.
 | `pwproof` | C→H | `{"type":"pwproof","challenge":"...","hmac":"<HMAC-SHA256 base64url>","deviceName":"...","ctrlBoxPub":"..."}` |
 | `paired` | H→C | `{"type":"paired","ok":true,"hostName":"My-Desktop-PC","error":""}` |
 | `hello` | C→H | `{"type":"hello","sessionId":"<16B base64url>","caps":{"video":["h264"],"forceRelay":false}}` |
-| `welcome` | H→C | `{"type":"welcome","sessionId":"...","iceServers":[...],"screen":{"w":1920,"h":1080}}` |
+| `welcome` | H→C | `{"type":"welcome","sessionId":"...","iceServers":[...],"turnUsage":{...},"screen":{"w":1920,"h":1080}}` |
 | `offer` | C→H | `{"type":"offer","sessionId":"...","sdp":"v=0\r\n..."}` |
 | `answer` | H→C | `{"type":"answer","sessionId":"...","sdp":"v=0\r\n..."}` |
 | `ice` | C↔H | `{"type":"ice","sessionId":"...","candidate":{"candidate":"...","sdpMid":"0","sdpMLineIndex":0}}` |
@@ -170,6 +170,9 @@ Tổng 5 bytes, Big-Endian:
 | `quality` | C→H | `{"t":"quality","preset":"auto"}` | `"auto" \| "smooth" \| "sharp" \| "saver"` |
 | `ping` | C↔H | `{"t":"ping","id":1,"ts":1732860000123}` | Đo RTT DataChannel |
 | `pong` | C↔H | `{"t":"pong","id":1,"ts":1732860000123}` | Phản hồi RTT |
+| `net` | H→C | `{"t":"net","isRelay":false,"localType":"host","remoteType":"srflx","usage":{...}}` | Báo trạng thái relay và dung lượng TURN tháng |
+| `bw_up_start` / `bw_up_ready` / `bw_up_done` | C↔H | `{"t":"bw_up_start","id":"...","bytes":20971520}` | Đo tốc độ Upload (binary chunks trên `ctl`) |
+| `bw_down_start` / `bw_down_done` | C↔H | `{"t":"bw_down_start","id":"...","bytes":20971520}` | Đo tốc độ Download (binary chunks trên `ctl`) |
 
 ---
 

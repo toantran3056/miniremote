@@ -1,0 +1,580 @@
+package peer
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
+
+	"miniremote/host/internal/config"
+	"miniremote/host/internal/turn"
+)
+
+// NewAPI creates a Pion WebRTC API configured per MiniRemote requirements:
+// - mDNS query & gather (for Chrome .local LAN candidates)
+// - UDP4 + UDP6 enabled
+// - Virtual network interface filter from config
+func NewAPI(cfg *config.Config) *webrtc.API {
+	var se webrtc.SettingEngine
+	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryAndGather)
+	se.SetNetworkTypes([]webrtc.NetworkType{
+		webrtc.NetworkTypeUDP4,
+		webrtc.NetworkTypeUDP6,
+	})
+	if cfg != nil {
+		se.SetInterfaceFilter(func(iface string) bool {
+			return !cfg.ShouldIgnoreInterface(iface)
+		})
+	}
+	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
+}
+
+// Callbacks connects a Host WebRTC Session to the outer encrypted signaling layer.
+type Callbacks struct {
+	SendAnswer    func(sessionID, sdp string) error
+	SendCandidate func(sessionID string, cand webrtc.ICECandidateInit) error
+	OnRelayChange func(isRelay bool) // hook for Phase 3/9 to apply "Tiết kiệm" video preset
+	OnClosed      func(sessionID string)
+}
+
+// Session manages one active Host Pion WebRTC PeerConnection.
+type Session struct {
+	ID         string
+	PeerPub    string
+	ForceRelay bool
+
+	pc         *webrtc.PeerConnection
+	cfg        *config.Config
+	usage      *config.UsageTracker
+	cb         Callbacks
+	logger     *slog.Logger
+
+	mu                 sync.Mutex
+	ctlDC              *webrtc.DataChannel
+	mouseDC            *webrtc.DataChannel
+	remoteDescSet      bool
+	pendingCandidates  []webrtc.ICECandidateInit
+	expectedFPs        map[string]bool
+	dtlsVerified       bool
+	isRelay            atomic.Bool
+	closed             atomic.Bool
+
+	// Bandwidth test state (upload from Controller -> Host)
+	bwUpID       string
+	bwUpTarget   int64
+	bwUpReceived int64
+	bwUpStart    time.Time
+
+	// Backpressure wake channel for Host -> Controller download test
+	bufLowCh chan struct{}
+
+	// Relay byte accounting deltas
+	lastTransportSent uint64
+	lastTransportRecv uint64
+
+	stopStats chan struct{}
+}
+
+// NewSession creates a new Pion PeerConnection as Answerer for the given sessionID.
+func NewSession(
+	api *webrtc.API,
+	cfg *config.Config,
+	usage *config.UsageTracker,
+	sessionID, peerPub string,
+	iceServers []turn.ICEServer,
+	forceRelay bool,
+	cb Callbacks,
+	logger *slog.Logger,
+) (*Session, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	policy := webrtc.ICETransportPolicyAll
+	if forceRelay {
+		policy = webrtc.ICETransportPolicyRelay
+	}
+	pc, err := api.NewPeerConnection(webrtc.Configuration{
+		ICEServers:         turn.ToPionList(iceServers),
+		ICETransportPolicy: policy,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("new peer connection: %w", err)
+	}
+
+	s := &Session{
+		ID:          sessionID,
+		PeerPub:     peerPub,
+		ForceRelay:  forceRelay,
+		pc:          pc,
+		cfg:         cfg,
+		usage:       usage,
+		cb:          cb,
+		logger:      logger,
+		expectedFPs: make(map[string]bool),
+		bufLowCh:    make(chan struct{}, 1),
+		stopStats:   make(chan struct{}),
+	}
+
+	s.wireHandlers()
+	go s.statsLoop()
+	return s, nil
+}
+
+// IsRelay returns true if the currently selected ICE candidate pair uses a TURN relay.
+// Hook for Phase 3/9 to automatically apply the low-bitrate "Tiết kiệm" preset.
+func (s *Session) IsRelay() bool {
+	return s.isRelay.Load()
+}
+
+func (s *Session) wireHandlers() {
+	s.pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil || s.closed.Load() {
+			return
+		}
+		if s.cb.SendCandidate != nil {
+			if err := s.cb.SendCandidate(s.ID, c.ToJSON()); err != nil {
+				s.logger.Debug("send ice candidate failed", "session", s.ID, "err", err)
+			}
+		}
+	})
+
+	s.pc.OnICEConnectionStateChange(func(st webrtc.ICEConnectionState) {
+		s.logger.Info("ICE state changed", "session", s.ID, "state", st.String())
+		if st == webrtc.ICEConnectionStateConnected || st == webrtc.ICEConnectionStateCompleted {
+			s.checkSelectedPairAndNotify()
+		}
+	})
+
+	s.pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		s.logger.Info("PeerConnection state changed", "session", s.ID, "state", st.String())
+		if st == webrtc.PeerConnectionStateConnected {
+			s.verifyDTLSFingerprint()
+			s.checkSelectedPairAndNotify()
+		} else if st == webrtc.PeerConnectionStateClosed {
+			s.Close()
+		}
+	})
+
+	s.pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		label := dc.Label()
+		s.logger.Info("DataChannel received", "session", s.ID, "label", label)
+		switch label {
+		case "ctl":
+			s.setupCtlChannel(dc)
+		case "mouse":
+			s.setupMouseChannel(dc)
+		}
+	})
+}
+
+func (s *Session) setupCtlChannel(dc *webrtc.DataChannel) {
+	dc.SetBufferedAmountLowThreshold(1024 * 1024) // 1 MB resume threshold
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case s.bufLowCh <- struct{}{}:
+		default:
+		}
+	})
+
+	s.mu.Lock()
+	s.ctlDC = dc
+	s.mu.Unlock()
+
+	dc.OnOpen(func() {
+		s.logger.Info("ctl DataChannel open", "session", s.ID)
+		s.verifyDTLSFingerprint()
+		s.checkSelectedPairAndNotify()
+	})
+
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if !msg.IsString {
+			s.handleCtlBinary(msg.Data)
+			return
+		}
+		s.handleCtlText(msg.Data)
+	})
+}
+
+func (s *Session) setupMouseChannel(dc *webrtc.DataChannel) {
+	s.mu.Lock()
+	s.mouseDC = dc
+	s.mu.Unlock()
+
+	dc.OnOpen(func() {
+		s.logger.Info("mouse DataChannel open", "session", s.ID)
+	})
+	dc.OnMessage(func(_ webrtc.DataChannelMessage) {
+		// Mouse input handling wired in Phase 4.
+	})
+}
+
+func (s *Session) handleCtlBinary(data []byte) {
+	s.mu.Lock()
+	if s.bwUpTarget <= 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.bwUpReceived += int64(len(data))
+	done := s.bwUpReceived >= s.bwUpTarget
+	id := s.bwUpID
+	recvd := s.bwUpReceived
+	elapsed := time.Since(s.bwUpStart).Milliseconds()
+	if done {
+		s.bwUpTarget = 0
+	}
+	s.mu.Unlock()
+
+	if done {
+		s.sendCtlJSON(map[string]any{
+			"t":         "bw_up_done",
+			"id":        id,
+			"bytes":     recvd,
+			"elapsedMs": elapsed,
+		})
+	}
+}
+
+func (s *Session) handleCtlText(raw []byte) {
+	var msg struct {
+		T     string `json:"t"`
+		ID    any    `json:"id"`
+		Ts    int64  `json:"ts"`
+		Bytes int64  `json:"bytes"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+
+	switch msg.T {
+	case "ping":
+		s.sendCtlJSON(map[string]any{
+			"t":      "pong",
+			"id":     msg.ID,
+			"ts":     msg.Ts,
+			"hostTs": time.Now().UnixMilli(),
+		})
+	case "bw_up_start":
+		s.mu.Lock()
+		s.bwUpID = fmt.Sprint(msg.ID)
+		s.bwUpTarget = msg.Bytes
+		s.bwUpReceived = 0
+		s.bwUpStart = time.Now()
+		s.mu.Unlock()
+		s.sendCtlJSON(map[string]any{
+			"t":  "bw_up_ready",
+			"id": msg.ID,
+		})
+	case "bw_down_start":
+		target := msg.Bytes
+		if target <= 0 {
+			target = 20 * 1024 * 1024
+		}
+		go s.runDownloadSpeedTest(fmt.Sprint(msg.ID), target)
+	}
+}
+
+func (s *Session) runDownloadSpeedTest(id string, totalBytes int64) {
+	s.mu.Lock()
+	dc := s.ctlDC
+	s.mu.Unlock()
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+
+	const chunkSize = 64 * 1024
+	const highWater = 4 * 1024 * 1024 // 4 MB backpressure pause
+	chunk := make([]byte, chunkSize)
+	for i := range chunk {
+		chunk[i] = byte(i)
+	}
+
+	start := time.Now()
+	var sent int64
+	for sent < totalBytes {
+		if s.closed.Load() || dc.ReadyState() != webrtc.DataChannelStateOpen {
+			return
+		}
+		for dc.BufferedAmount() > highWater {
+			select {
+			case <-s.bufLowCh:
+			case <-time.After(50 * time.Millisecond):
+			case <-s.stopStats:
+				return
+			}
+			if s.closed.Load() {
+				return
+			}
+		}
+		n := int64(chunkSize)
+		if totalBytes-sent < n {
+			n = totalBytes - sent
+		}
+		if err := dc.Send(chunk[:n]); err != nil {
+			s.logger.Warn("bw_down send failed", "err", err)
+			return
+		}
+		sent += n
+	}
+
+	// Wait briefly for send buffer to drain before reporting completion.
+	for dc.BufferedAmount() > 0 && !s.closed.Load() {
+		select {
+		case <-s.bufLowCh:
+		case <-time.After(20 * time.Millisecond):
+		case <-s.stopStats:
+			return
+		}
+	}
+
+	s.sendCtlJSON(map[string]any{
+		"t":         "bw_down_done",
+		"id":        id,
+		"bytes":     sent,
+		"elapsedMs": time.Since(start).Milliseconds(),
+	})
+}
+
+func (s *Session) sendCtlJSON(v any) {
+	s.mu.Lock()
+	dc := s.ctlDC
+	s.mu.Unlock()
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	_ = dc.SendText(string(raw))
+}
+
+// HandleOffer processes an incoming WebRTC SDP Offer (initial or ICE restart) and sends Answer.
+func (s *Session) HandleOffer(sdp string) error {
+	fps := extractSDPFingerprints(sdp)
+	if len(fps) == 0 {
+		return errors.New("offer SDP missing sha-256 DTLS fingerprint")
+	}
+
+	s.mu.Lock()
+	for fp := range fps {
+		s.expectedFPs[fp] = true
+	}
+	s.mu.Unlock()
+
+	if err := s.pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  sdp,
+	}); err != nil {
+		return fmt.Errorf("set remote offer: %w", err)
+	}
+
+	s.mu.Lock()
+	s.remoteDescSet = true
+	pending := s.pendingCandidates
+	s.pendingCandidates = nil
+	s.mu.Unlock()
+
+	for _, c := range pending {
+		if err := s.pc.AddICECandidate(c); err != nil {
+			s.logger.Debug("add queued ice candidate failed", "err", err)
+		}
+	}
+
+	answer, err := s.pc.CreateAnswer(nil)
+	if err != nil {
+		return fmt.Errorf("create answer: %w", err)
+	}
+	if err := s.pc.SetLocalDescription(answer); err != nil {
+		return fmt.Errorf("set local answer: %w", err)
+	}
+
+	if s.cb.SendAnswer != nil {
+		if err := s.cb.SendAnswer(s.ID, answer.SDP); err != nil {
+			return fmt.Errorf("send answer: %w", err)
+		}
+	}
+	return nil
+}
+
+// AddICECandidate adds a trickle ICE candidate, queueing it if RemoteDescription is not set yet.
+func (s *Session) AddICECandidate(cand webrtc.ICECandidateInit) error {
+	s.mu.Lock()
+	if !s.remoteDescSet {
+		s.pendingCandidates = append(s.pendingCandidates, cand)
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	return s.pc.AddICECandidate(cand)
+}
+
+func (s *Session) verifyDTLSFingerprint() {
+	s.mu.Lock()
+	if s.dtlsVerified {
+		s.mu.Unlock()
+		return
+	}
+	expected := make(map[string]bool, len(s.expectedFPs))
+	for k, v := range s.expectedFPs {
+		expected[k] = v
+	}
+	s.mu.Unlock()
+
+	sctp := s.pc.SCTP()
+	if sctp == nil || sctp.Transport() == nil {
+		return
+	}
+	cert := sctp.Transport().GetRemoteCertificate()
+	if len(cert) == 0 {
+		return
+	}
+	sum := sha256.Sum256(cert)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	actualFP := strings.Join(parts, ":")
+
+	if !expected[actualFP] {
+		s.logger.Error("DTLS fingerprint mismatch against signed SDP! Closing session.",
+			"session", s.ID, "actual", actualFP)
+		s.Close()
+		return
+	}
+
+	s.mu.Lock()
+	s.dtlsVerified = true
+	s.mu.Unlock()
+	s.logger.Info("DTLS remote certificate fingerprint verified against signed SDP", "session", s.ID)
+}
+
+func (s *Session) statsLoop() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopStats:
+			return
+		case <-ticker.C:
+			s.checkSelectedPairAndNotify()
+		}
+	}
+}
+
+func (s *Session) checkSelectedPairAndNotify() {
+	if s.closed.Load() {
+		return
+	}
+	sctp := s.pc.SCTP()
+	if sctp == nil || sctp.Transport() == nil || sctp.Transport().ICETransport() == nil {
+		return
+	}
+	pair, err := sctp.Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
+		return
+	}
+
+	relay := pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay
+	prevRelay := s.isRelay.Swap(relay)
+	if relay != prevRelay && s.cb.OnRelayChange != nil {
+		s.cb.OnRelayChange(relay)
+	}
+
+	// Account relay traffic bytes into monthly usage.json
+	stats := s.pc.GetStats()
+	var totalSent, totalRecv uint64
+	for _, st := range stats {
+		if ts, ok := st.(webrtc.TransportStats); ok {
+			totalSent += ts.BytesSent
+			totalRecv += ts.BytesReceived
+		}
+	}
+
+	s.mu.Lock()
+	var deltaSent, deltaRecv uint64
+	if totalSent > s.lastTransportSent {
+		deltaSent = totalSent - s.lastTransportSent
+	}
+	if totalRecv > s.lastTransportRecv {
+		deltaRecv = totalRecv - s.lastTransportRecv
+	}
+	s.lastTransportSent = totalSent
+	s.lastTransportRecv = totalRecv
+	s.mu.Unlock()
+
+	if relay && s.usage != nil && (deltaSent > 0 || deltaRecv > 0) {
+		_ = s.usage.Add(deltaSent, deltaRecv)
+	}
+
+	var usageSnap *config.UsageSnapshot
+	if s.usage != nil && s.cfg != nil {
+		snap := s.usage.Snapshot(s.cfg.TURN.MonthlyBudgetMB, s.cfg.TURN.WarnAtPercent)
+		usageSnap = &snap
+	}
+
+	s.sendCtlJSON(map[string]any{
+		"t":          "net",
+		"isRelay":    relay,
+		"localType":  pair.Local.Typ.String(),
+		"remoteType": pair.Remote.Typ.String(),
+		"localAddr":  fmt.Sprintf("%s:%d", pair.Local.Address, pair.Local.Port),
+		"remoteAddr": fmt.Sprintf("%s:%d", pair.Remote.Address, pair.Remote.Port),
+		"usage":      usageSnap,
+	})
+}
+
+// Close shuts down the PeerConnection and background stats loop cleanly.
+func (s *Session) Close() {
+	if !s.closed.CompareAndSwap(false, true) {
+		return
+	}
+	close(s.stopStats)
+	_ = s.pc.Close()
+	if s.cb.OnClosed != nil {
+		s.cb.OnClosed(s.ID)
+	}
+}
+
+// extractSDPFingerprints parses all "a=fingerprint:sha-256 XX:YY:..." lines from an SDP.
+func extractSDPFingerprints(sdp string) map[string]bool {
+	out := make(map[string]bool)
+	for _, line := range strings.Split(sdp, "\n") {
+		line = strings.TrimSpace(line)
+		const prefix = "a=fingerprint:sha-256 "
+		if strings.HasPrefix(strings.ToLower(line), prefix) {
+			fp := strings.ToUpper(strings.TrimSpace(line[len(prefix):]))
+			if fp != "" {
+				out[fp] = true
+			}
+		}
+	}
+	return out
+}
+
+// WaitReady blocks until the ctl DataChannel opens or ctx expires (helper for tests).
+func (s *Session) WaitReady(ctx context.Context) error {
+	t := time.NewTicker(20 * time.Millisecond)
+	defer t.Stop()
+	for {
+		s.mu.Lock()
+		dc := s.ctlDC
+		s.mu.Unlock()
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}

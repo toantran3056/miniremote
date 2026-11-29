@@ -15,22 +15,37 @@ export function App() {
       }}
     >
       <h1 style={{ marginBottom: 8 }}>MiniRemote Controller</h1>
-      <p style={{ color: '#94a3b8', maxWidth: 460, marginBottom: 24 }}>
-        Phase 1 (Signaling không server qua Nostr + MQTT). Mở trang kiểm thử dưới đây để quét QR hoặc dán mã từ máy Windows Host.
+      <p style={{ color: '#94a3b8', maxWidth: 480, marginBottom: 24 }}>
+        Điều khiển Windows từ xa qua Internet không cần server riêng. Chọn trang kiểm thử theo giai đoạn:
       </p>
-      <a
-        href="./debug-signal.html"
-        style={{
-          background: '#2563eb',
-          color: '#fff',
-          textDecoration: 'none',
-          padding: '12px 20px',
-          borderRadius: 10,
-          fontWeight: 600,
-        }}
-      >
-        Mở Debug Signaling (Phase 1)
-      </a>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, justifyContent: 'center' }}>
+        <a
+          href="./debug-rtc.html"
+          style={{
+            background: '#2563eb',
+            color: '#fff',
+            textDecoration: 'none',
+            padding: '12px 20px',
+            borderRadius: 10,
+            fontWeight: 600,
+          }}
+        >
+          Debug WebRTC P2P / TURN (Phase 2)
+        </a>
+        <a
+          href="./debug-signal.html"
+          style={{
+            background: '#334155',
+            color: '#f8fafc',
+            textDecoration: 'none',
+            padding: '12px 20px',
+            borderRadius: 10,
+            fontWeight: 600,
+          }}
+        >
+          Debug Signaling (Phase 1)
+        </a>
+      </div>
     </main>
   );
 }

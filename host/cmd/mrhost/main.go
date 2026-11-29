@@ -15,13 +15,17 @@ import (
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
+	"github.com/pion/webrtc/v4"
 
+	"miniremote/host/internal/config"
 	"miniremote/host/internal/encode"
 	"miniremote/host/internal/identity"
+	"miniremote/host/internal/peer"
 	mrsig "miniremote/host/internal/signal"
+	"miniremote/host/internal/turn"
 )
 
-const appVersion = "0.1.0-dev"
+const appVersion = "0.2.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -65,6 +69,8 @@ func runVersion() {
 func runDiag(args []string) {
 	fs := flag.NewFlagSet("diag", flag.ExitOnError)
 	checkSignal := fs.Bool("signal", false, "probe Nostr relays (kind 25050) and MQTT brokers live")
+	checkRTC := fs.Bool("rtc", false, "probe STUN (IPv4/IPv6 + NAT type), TURN Allocate (UDP/TCP/TLS), and TURN usage")
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
 	nostrCSV := fs.String("nostr-relays", "", "comma-separated Nostr relay URLs (overrides defaults)")
 	mqttCSV := fs.String("mqtt-brokers", "", "comma-separated MQTT WSS broker URLs (overrides defaults)")
 	_ = fs.Parse(args)
@@ -82,66 +88,146 @@ func runDiag(args []string) {
 	}
 	fmt.Printf("openh264: OK (version %s, path %s)\n", ver.String(), ver.DLLPath)
 
-	if !*checkSignal {
-		return
+	if *checkSignal {
+		nostrList := mrsig.DefaultNostrRelays
+		if *nostrCSV != "" {
+			nostrList = splitCSV(*nostrCSV)
+		}
+		mqttList := mrsig.DefaultMQTTBrokers
+		if *mqttCSV != "" {
+			mqttList = splitCSV(*mqttCSV)
+		}
+
+		fmt.Printf("\nProbing %d Nostr relays (ephemeral kind %d) and %d MQTT brokers...\n\n",
+			len(nostrList), mrsig.NostrEphemeralKind, len(mqttList))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		results := mrsig.RunSignalDiag(ctx, nostrList, mqttList)
+		cancel()
+
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "TYPE\tURL\tWRITE\tECHO\tRTT(ms)\tERROR")
+		fmt.Fprintln(tw, "----\t---\t-----\t----\t-------\t-----")
+		okCount := 0
+		for _, r := range results {
+			writeStr, echoStr, rttStr := "NO", "NO", "-"
+			if r.WriteAccepted {
+				writeStr = "OK"
+			}
+			if r.RoundTripOK {
+				echoStr = "OK"
+				rttStr = fmt.Sprintf("%d", r.LatencyMS)
+				okCount++
+			}
+			errStr := r.Error
+			if errStr == "" {
+				errStr = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Kind, r.URL, writeStr, echoStr, rttStr, errStr)
+		}
+		_ = tw.Flush()
+		fmt.Printf("\nSummary: %d/%d endpoints passed full write+echo round-trip.\n", okCount, len(results))
 	}
 
-	nostrList := mrsig.DefaultNostrRelays
-	if *nostrCSV != "" {
-		nostrList = splitCSV(*nostrCSV)
+	if *checkRTC {
+		runRTCDiag(*dataDir)
 	}
-	mqttList := mrsig.DefaultMQTTBrokers
-	if *mqttCSV != "" {
-		mqttList = splitCSV(*mqttCSV)
+}
+
+func runRTCDiag(dataDir string) {
+	cfg, err := config.LoadConfig(dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\nconfig error (%s): %v\n", config.ConfigPath(dataDir), err)
+		cfg = config.DefaultConfig()
 	}
 
-	fmt.Printf("\nProbing %d Nostr relays (ephemeral kind %d) and %d MQTT brokers...\n\n",
-		len(nostrList), mrsig.NostrEphemeralKind, len(mqttList))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	fmt.Printf("\n=== STUN & NAT Diagnostics ===\n")
+	fmt.Printf("Data directory : %s\n", dataDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	results := mrsig.RunSignalDiag(ctx, nostrList, mqttList)
 
+	nat := turn.ProbeSTUN(ctx, cfg.Network.STUNServers)
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "TYPE\tURL\tWRITE\tECHO\tRTT(ms)\tERROR")
-	fmt.Fprintln(tw, "----\t---\t-----\t----\t-------\t-----")
-	okCount := 0
-	for _, r := range results {
-		writeStr := "NO"
-		if r.WriteAccepted {
-			writeStr = "OK"
+	fmt.Fprintln(tw, "NET\tSTUN SERVER\tPUBLIC ADDR\tRTT(ms)\tERROR")
+	fmt.Fprintln(tw, "---\t-----------\t-----------\t-------\t-----")
+	for _, r := range append(nat.IPv4Results, nat.IPv6Results...) {
+		addr, rtt, errStr := "-", "-", "-"
+		if r.Error == "" {
+			addr = fmt.Sprintf("%s:%d", r.PublicIP, r.PublicPort)
+			rtt = fmt.Sprintf("%d", r.LatencyMS)
+		} else {
+			errStr = r.Error
 		}
-		echoStr := "NO"
-		rttStr := "-"
-		if r.RoundTripOK {
-			echoStr = "OK"
-			rttStr = fmt.Sprintf("%d", r.LatencyMS)
-			okCount++
-		}
-		errStr := r.Error
-		if errStr == "" {
-			errStr = "-"
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Kind, r.URL, writeStr, echoStr, rttStr, errStr)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.Network, r.Server, addr, rtt, errStr)
 	}
 	_ = tw.Flush()
-	fmt.Printf("\nSummary: %d/%d endpoints passed full write+echo round-trip.\n", okCount, len(results))
+	fmt.Printf("IPv4 NAT Estimate : %s\n", nat.IPv4NATType)
+	fmt.Printf("IPv6 Status       : %s\n", nat.IPv6Status)
+
+	fmt.Printf("\n=== TURN Providers (Live Allocate Check) ===\n")
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	mgr := turn.NewManager(cfg.TURN, logger)
+	providers := mgr.Providers()
+	if len(providers) == 0 {
+		fmt.Printf("No TURN providers enabled in %s.\n", config.ConfigPath(dataDir))
+		fmt.Printf("Tip: copy config.example.json to %s and add your Metered.ca API key.\n", config.ConfigPath(dataDir))
+	} else {
+		tw2 := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw2, "PROVIDER\tTRANSPORT\tURL\tSTATUS\tRTT(ms)\tRELAY ADDR\tERROR")
+		fmt.Fprintln(tw2, "--------\t---------\t---\t------\t-------\t----------\t-----")
+		for _, p := range providers {
+			pCtx, pCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			servers, err := p.GetICEServers(pCtx)
+			if err != nil {
+				fmt.Fprintf(tw2, "%s\t-\t-\tFAIL\t-\t-\tfetch creds: %v\n", p.Name(), err)
+				pCancel()
+				continue
+			}
+			for _, srv := range servers {
+				for _, r := range turn.ProbeTURNServer(pCtx, p.Name(), srv) {
+					st, rtt, relay, errStr := "FAIL", "-", "-", r.Error
+					if r.OK {
+						st = "OK"
+						rtt = fmt.Sprintf("%d", r.LatencyMS)
+						relay = r.RelayAddr
+						errStr = "-"
+					}
+					fmt.Fprintf(tw2, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+						r.Provider, strings.ToUpper(r.Transport), r.URL, st, rtt, relay, errStr)
+				}
+			}
+			pCancel()
+		}
+		_ = tw2.Flush()
+	}
+
+	fmt.Printf("\n=== Monthly TURN Relay Usage ===\n")
+	ut, err := config.LoadUsageTracker(dataDir)
+	if err != nil {
+		fmt.Printf("Usage tracker error: %v\n", err)
+		return
+	}
+	snap := ut.Snapshot(cfg.TURN.MonthlyBudgetMB, cfg.TURN.WarnAtPercent)
+	status := "OK"
+	if snap.Exceeded {
+		status = "EXCEEDED"
+	} else if snap.Warning {
+		status = "WARNING"
+	}
+	fmt.Printf("Month: %s | Used: %.2f MB / %.0f MB (%.1f%%) | Sent: %d B | Recv: %d B | Status: %s\n",
+		snap.Month, snap.UsedMB, snap.BudgetMB, snap.Percent, snap.BytesSent, snap.BytesRecv, status)
 }
 
 func runConsole(args []string) {
 	fs := flag.NewFlagSet("run-console", flag.ExitOnError)
-	signalOnly := fs.Bool("signal-only", false, "run Phase 1 signaling ping-pong server only")
-	hostName := fs.String("name", "", "display name for this host (default: hostname)")
+	signalOnly := fs.Bool("signal-only", false, "run Phase 1 signaling ping-pong only (no WebRTC)")
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "directory for persistent identity, trusted peers, config, usage")
+	hostName := fs.String("name", "", "display name override")
 	disableCSV := fs.String("disable-relay", "", "comma-separated relay/broker URLs to exclude")
 	noNostr := fs.Bool("no-nostr", false, "disable all Nostr relays")
 	noMQTT := fs.Bool("no-mqtt", false, "disable all MQTT brokers")
 	verbose := fs.Bool("verbose", false, "enable debug logging")
 	_ = fs.Parse(args)
-
-	if !*signalOnly {
-		fmt.Println("In Phase 1, please run with --signal-only")
-		os.Exit(1)
-	}
 
 	level := slog.LevelInfo
 	if *verbose {
@@ -149,20 +235,36 @@ func runConsole(args []string) {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
-	name := *hostName
-	if name == "" {
-		if hn, err := os.Hostname(); err == nil && hn != "" {
-			name = hn
-		} else {
-			name = "MiniRemote-Host"
-		}
-	}
-
-	id, err := identity.Generate()
-	if err != nil {
-		logger.Error("failed to generate identity", "err", err)
+	if err := config.EnsureDataDir(*dataDir); err != nil {
+		logger.Error("cannot access data directory", "dir", *dataDir, "err", err)
 		os.Exit(1)
 	}
+
+	cfg, err := config.LoadConfig(*dataDir)
+	if err != nil {
+		logger.Error("failed to load config.json", "err", err)
+		os.Exit(1)
+	}
+	if *hostName != "" {
+		cfg.HostName = *hostName
+	}
+
+	id, created, err := config.LoadOrCreateIdentity(*dataDir)
+	if err != nil {
+		logger.Error("failed to load/create identity", "err", err)
+		os.Exit(1)
+	}
+	trustedStore, err := config.LoadTrustedStore(*dataDir)
+	if err != nil {
+		logger.Error("failed to load trusted store", "err", err)
+		os.Exit(1)
+	}
+	usageTracker, err := config.LoadUsageTracker(*dataDir)
+	if err != nil {
+		logger.Error("failed to load usage tracker", "err", err)
+		os.Exit(1)
+	}
+
 	pairToken, err := identity.RandomToken16()
 	if err != nil {
 		logger.Error("failed to generate pair token", "err", err)
@@ -171,7 +273,7 @@ func runConsole(args []string) {
 	pairExp := time.Now().Add(10 * time.Minute).Unix()
 	pairCode, err := identity.EncodePairingCode(identity.PairingCode{
 		V:           1,
-		Name:        name,
+		Name:        cfg.HostName,
 		HostSignPub: id.SignPubB64(),
 		HostBoxPub:  id.BoxPubB64(),
 		PairToken:   pairToken,
@@ -187,9 +289,18 @@ func runConsole(args []string) {
 		disabled[u] = true
 	}
 
+	baseNostr := mrsig.DefaultNostrRelays
+	if len(cfg.Signal.NostrRelays) > 0 {
+		baseNostr = cfg.Signal.NostrRelays
+	}
+	baseMQTT := mrsig.DefaultMQTTBrokers
+	if len(cfg.Signal.MQTTBrokers) > 0 {
+		baseMQTT = cfg.Signal.MQTTBrokers
+	}
+
 	var nostrRelays []string
 	if !*noNostr {
-		for _, u := range mrsig.DefaultNostrRelays {
+		for _, u := range baseNostr {
 			if !disabled[u] {
 				nostrRelays = append(nostrRelays, u)
 			}
@@ -197,45 +308,68 @@ func runConsole(args []string) {
 	}
 	var mqttBrokers []string
 	if !*noMQTT {
-		for _, u := range mrsig.DefaultMQTTBrokers {
+		for _, u := range baseMQTT {
 			if !disabled[u] {
 				mqttBrokers = append(mqttBrokers, u)
 			}
 		}
 	}
 
+	modeLabel := "Phase 2 (Signaling + WebRTC P2P/TURN)"
+	if *signalOnly {
+		modeLabel = "Phase 1 (--signal-only)"
+	}
+
 	fmt.Println("============================================================")
-	fmt.Printf("MiniRemote Host (Phase 1 --signal-only)\n")
-	fmt.Printf("Host Name : %s\n", name)
+	fmt.Printf("MiniRemote Host — %s\n", modeLabel)
+	fmt.Printf("Data Dir  : %s (identity %s)\n", *dataDir, map[bool]string{true: "NEW", false: "loaded"}[created])
+	fmt.Printf("Host Name : %s\n", cfg.HostName)
 	fmt.Printf("Host ID   : %s\n", id.HostID())
 	fmt.Printf("Topic     : %s\n", id.Topic())
-	fmt.Printf("Expires   : %s (10m)\n", time.Unix(pairExp, 0).Format(time.RFC3339))
+	fmt.Printf("Paired    : %d trusted controller(s)\n", len(trustedStore.List()))
+	fmt.Printf("Pair Exp  : %s (10m, for new devices)\n", time.Unix(pairExp, 0).Format(time.RFC3339))
 	fmt.Println("------------------------------------------------------------")
-	fmt.Printf("Pairing Code (paste into debug-signal.html):\n%s\n", pairCode)
+	fmt.Printf("Pairing Code (only needed for NEW devices):\n%s\n", pairCode)
 	fmt.Println("------------------------------------------------------------")
-	fmt.Println("QR Code (scan from phone in debug-signal.html):")
 	qrterminal.GenerateHalfBlock(pairCode, qrterminal.L, os.Stdout)
 	fmt.Println("============================================================")
 
-	// In-memory allowlist for this Phase 1 console session.
+	turnMgr := turn.NewManager(cfg.TURN, logger)
+	rtcAPI := peer.NewAPI(cfg)
+	hostTopic := id.Topic()
+
 	var (
-		mu          sync.RWMutex
-		trusted     = map[string][32]byte{}
-		tokenUsed   = false
-		hostTopic   = id.Topic()
+		pairMu    sync.Mutex
+		tokenUsed bool
+
+		sessMu   sync.Mutex
+		sessions = map[string]*peer.Session{}
 	)
 
-	verifier := mrsig.NewVerifier(id, func(pub string) ([32]byte, bool) {
-		mu.RLock()
-		defer mu.RUnlock()
-		k, ok := trusted[pub]
-		return k, ok
-	})
+	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var mux *mrsig.Multiplexer
+
+	sendEncrypted := func(peerSignPub string, peerBox [32]byte, payload any) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		env, err := mrsig.SealEnvelope(id, peerSignPub, peerBox, raw, nil)
+		if err != nil {
+			logger.Warn("seal envelope failed", "err", err)
+			return
+		}
+		ctrlTopic := identity.TopicFromPubB64(peerSignPub)
+		mqttReply := mrsig.MQTTTopicControllerIn(hostTopic, ctrlTopic)
+		if _, err := mux.Publish(ctx, ctrlTopic, mqttReply, env); err != nil {
+			logger.Warn("publish reply failed", "err", err)
+		}
+	}
+
 	mux = mrsig.NewMultiplexer(mrsig.MuxConfig{
 		NostrRelays:   nostrRelays,
 		MQTTBrokers:   mqttBrokers,
@@ -257,94 +391,207 @@ func runConsole(args []string) {
 				return
 			}
 
-			var base struct {
+			var msg struct {
 				Type       string `json:"type"`
 				PairToken  string `json:"pairToken"`
 				DeviceName string `json:"deviceName"`
 				CtrlBoxPub string `json:"ctrlBoxPub"`
 				SentAt     int64  `json:"sentAt"`
 				Seq        int    `json:"seq"`
+				SessionID  string `json:"sessionId"`
+				Caps       struct {
+					ForceRelay bool `json:"forceRelay"`
+				} `json:"caps"`
+				SDP       string                  `json:"sdp"`
+				Candidate webrtc.ICECandidateInit `json:"candidate"`
 			}
-			if err := json.Unmarshal(plain, &base); err != nil {
+			if err := json.Unmarshal(plain, &msg); err != nil {
 				logger.Debug("malformed plaintext json", "err", err)
 				return
 			}
 
-			ctrlTopic := identity.TopicFromPubB64(d.Envelope.From)
-			mqttReplyTopic := mrsig.MQTTTopicControllerIn(hostTopic, ctrlTopic)
-
-			switch base.Type {
+			switch msg.Type {
 			case "pair":
-				mu.Lock()
-				alreadyTrusted := false
-				if _, ok := trusted[d.Envelope.From]; ok {
-					alreadyTrusted = true
-				}
-				validTok := !tokenUsed && time.Now().Unix() <= pairExp && base.PairToken == pairToken
-				var replyPayload []byte
+				pairMu.Lock()
+				_, already := trustedStore.Lookup(d.Envelope.From)
+				validTok := !tokenUsed && time.Now().Unix() <= pairExp && msg.PairToken == pairToken
 				var peerBox [32]byte
-				if alreadyTrusted || validTok {
-					pk, decErr := identity.DecodePubKey32(base.CtrlBoxPub)
-					if decErr == nil {
-						trusted[d.Envelope.From] = pk
-						peerBox = pk
-						tokenUsed = true
-						replyPayload, _ = json.Marshal(map[string]any{
-							"type":     "paired",
-							"ok":       true,
-							"hostName": name,
-						})
-						logger.Info("controller paired", "device", base.DeviceName, "via", d.SourceKind, "url", d.SourceURL)
+				okPair := false
+				if already || validTok {
+					if pk, decErr := identity.DecodePubKey32(msg.CtrlBoxPub); decErr == nil {
+						if err := trustedStore.Add(config.TrustedPeer{
+							SignPub:    d.Envelope.From,
+							BoxPub:     msg.CtrlBoxPub,
+							DeviceName: msg.DeviceName,
+						}); err == nil {
+							peerBox = pk
+							tokenUsed = true
+							okPair = true
+							logger.Info("controller paired & persisted", "device", msg.DeviceName, "via", d.SourceKind)
+						}
 					}
 				} else {
-					logger.Warn("rejected pair attempt (invalid/expired/used token)", "device", base.DeviceName)
+					logger.Warn("rejected pair attempt (invalid/expired/used token)", "device", msg.DeviceName)
 				}
-				mu.Unlock()
+				pairMu.Unlock()
 
-				if len(replyPayload) > 0 {
-					replyEnv, err := mrsig.SealEnvelope(id, d.Envelope.From, peerBox, replyPayload, nil)
-					if err == nil {
-						_, _ = mux.Publish(ctx, ctrlTopic, mqttReplyTopic, replyEnv)
-					}
+				if okPair {
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":     "paired",
+						"ok":       true,
+						"hostName": cfg.HostName,
+					})
 				}
 
 			case "ping":
 				if !isTrusted {
 					return
 				}
-				mu.RLock()
-				peerBox, ok := trusted[d.Envelope.From]
-				mu.RUnlock()
+				peerBox, ok := trustedStore.Lookup(d.Envelope.From)
 				if !ok {
 					return
 				}
-				pongPayload, _ := json.Marshal(map[string]any{
+				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
 					"type":   "pong",
-					"sentAt": base.SentAt,
-					"seq":    base.Seq,
+					"sentAt": msg.SentAt,
+					"seq":    msg.Seq,
 					"hostTs": time.Now().UnixMilli(),
 					"rxKind": d.SourceKind,
 					"rxUrl":  d.SourceURL,
 				})
-				replyEnv, err := mrsig.SealEnvelope(id, d.Envelope.From, peerBox, pongPayload, nil)
-				if err != nil {
-					logger.Warn("seal pong failed", "err", err)
+				logger.Info("ping -> pong", "seq", msg.Seq, "rxVia", d.SourceKind)
+
+			case "hello":
+				if *signalOnly || !isTrusted || msg.SessionID == "" {
 					return
 				}
-				n, err := mux.Publish(ctx, ctrlTopic, mqttReplyTopic, replyEnv)
-				if err != nil {
-					logger.Warn("publish pong failed", "err", err)
+				peerBox, ok := trustedStore.Lookup(d.Envelope.From)
+				if !ok {
 					return
 				}
-				logger.Info("ping -> pong", "seq", base.Seq, "rxVia", d.SourceKind, "rxUrl", d.SourceURL, "txCount", n)
+				usageSnap := usageTracker.Snapshot(cfg.TURN.MonthlyBudgetMB, cfg.TURN.WarnAtPercent)
+				turnCtx, turnCancel := context.WithTimeout(ctx, 10*time.Second)
+				iceServers := turnMgr.GetICEServers(turnCtx, cfg.Network.STUNServers, &usageSnap)
+				turnCancel()
+
+				// Create Host Pion Session ready for incoming Offer
+				sess, err := peer.NewSession(
+					rtcAPI,
+					cfg,
+					usageTracker,
+					msg.SessionID,
+					d.Envelope.From,
+					iceServers,
+					msg.Caps.ForceRelay,
+					peer.Callbacks{
+						SendAnswer: func(sid, sdp string) error {
+							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+								"type":      "answer",
+								"sessionId": sid,
+								"sdp":       sdp,
+							})
+							return nil
+						},
+						SendCandidate: func(sid string, cand webrtc.ICECandidateInit) error {
+							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+								"type":      "ice",
+								"sessionId": sid,
+								"candidate": cand,
+							})
+							return nil
+						},
+						OnRelayChange: func(isRelay bool) {
+							logger.Info("active transport relay state changed", "session", msg.SessionID, "isRelay", isRelay)
+						},
+						OnClosed: func(sid string) {
+							sessMu.Lock()
+							delete(sessions, sid)
+							sessMu.Unlock()
+						},
+					},
+					logger,
+				)
+				if err != nil {
+					logger.Error("create WebRTC session failed", "err", err)
+					return
+				}
+
+				sessMu.Lock()
+				// Close any previous session from same or older controller cleanly
+				for oldID, oldSess := range sessions {
+					if oldID != msg.SessionID {
+						go oldSess.Close()
+						delete(sessions, oldID)
+					}
+				}
+				sessions[msg.SessionID] = sess
+				sessMu.Unlock()
+
+				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+					"type":       "welcome",
+					"sessionId":  msg.SessionID,
+					"iceServers": iceServers,
+					"turnUsage":  usageSnap,
+					"screen":     map[string]int{"w": 0, "h": 0},
+				})
+				logger.Info("hello -> welcome sent", "session", msg.SessionID, "iceServers", len(iceServers), "forceRelay", msg.Caps.ForceRelay)
+
+			case "offer":
+				if *signalOnly || !isTrusted || msg.SessionID == "" {
+					return
+				}
+				sessMu.Lock()
+				sess := sessions[msg.SessionID]
+				sessMu.Unlock()
+				if sess == nil {
+					logger.Warn("offer for unknown session", "session", msg.SessionID)
+					return
+				}
+				if err := sess.HandleOffer(msg.SDP); err != nil {
+					logger.Error("handle offer failed", "session", msg.SessionID, "err", err)
+				}
+
+			case "ice":
+				if *signalOnly || !isTrusted || msg.SessionID == "" {
+					return
+				}
+				sessMu.Lock()
+				sess := sessions[msg.SessionID]
+				sessMu.Unlock()
+				if sess == nil {
+					return
+				}
+				if err := sess.AddICECandidate(msg.Candidate); err != nil {
+					logger.Debug("add remote ice candidate failed", "session", msg.SessionID, "err", err)
+				}
+
+			case "bye":
+				if !isTrusted || msg.SessionID == "" {
+					return
+				}
+				sessMu.Lock()
+				sess := sessions[msg.SessionID]
+				delete(sessions, msg.SessionID)
+				sessMu.Unlock()
+				if sess != nil {
+					sess.Close()
+					logger.Info("session closed by remote bye", "session", msg.SessionID)
+				}
 			}
 		},
 	})
 
 	mux.Start(ctx)
-	defer mux.Stop()
+	defer func() {
+		sessMu.Lock()
+		for _, s := range sessions {
+			s.Close()
+		}
+		sessMu.Unlock()
+		mux.Stop()
+	}()
 
-	// Presence heartbeat: strictly capped at once per 30 seconds to avoid spamming relays.
+	// Presence heartbeat: max once per 30 seconds.
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -357,19 +604,14 @@ func runConsole(args []string) {
 				if err != nil {
 					continue
 				}
-				n, err := mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
-				if err != nil {
-					logger.Debug("presence skipped (no connected transports)")
-				} else {
-					logger.Debug("presence heartbeat sent", "transports", n)
-				}
+				_, _ = mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
 			}
 		}
 	}()
 
-	logger.Info("signaling host listening; press Ctrl+C to stop")
+	logger.Info("MiniRemote host listening; press Ctrl+C to stop")
 	<-ctx.Done()
-	logger.Info("shutting down signaling host...")
+	logger.Info("shutting down MiniRemote host...")
 }
 
 func splitCSV(s string) []string {

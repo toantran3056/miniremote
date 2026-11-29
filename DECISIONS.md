@@ -35,3 +35,19 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 | MQTT | `wss://test.mosquitto.org:8081` | OK | OK | 189 | **Giữ mặc định** |
 
 **Quyết định:** Danh sách mặc định ở cả Go (`host/internal/signal/defaults.go`) và TS (`web/src/signal/defaults.ts`) cập nhật còn 4 Nostr relays đạt (`nos.lol`, `nostr.mom`, `relay.snort.social`, `relay.primal.net`) + 3 MQTT brokers đạt (`broker.emqx.io`, `broker.hivemq.com`, `test.mosquitto.org`).
+
+---
+
+## 2026-11-29 — Phase 2: Gỡ OpenH264 DLL khỏi Git & Cấu hình TURN đa nhà cung cấp
+
+1. **Gỡ `openh264-2.7.0-win64.dll` khỏi Git (`git rm --cached`)**:
+   - **Lý do bản quyền:** Giấy phép bằng sáng chế H.264 miễn phí của Cisco (`http://www.openh264.org/BINARY_LICENSE.txt`) **chỉ áp dụng khi binary được tải trực tiếp từ máy chủ của Cisco** (`ciscobinary.openh264.org`), không áp dụng nếu phân phối lại trong repo Git.
+   - Đã thêm `host/third_party/openh264/*.dll` vào `.gitignore`, giữ lại file `.signed.sha256.txt` và `VERSION.txt`.
+   - `tools/build.ps1` (qua `tools/fetch-openh264.go`) tự động tải từ Cisco, giải nén bzip2 bằng Go stdlib và kiểm tra khớp SHA-256 `0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288` trước khi build; sai hash sẽ dừng build ngay lập tức.
+2. **TURN đa nhà cung cấp (chính: Metered.ca)**:
+   - Xác minh tài liệu chính thức `metered.ca/docs` (TURN Server REST API): `GET https://<appName>.metered.live/api/v1/turn/credentials?apiKey=<apiKey>` (tuỳ chọn `&region=<region>`), trả về mảng JSON `iceServers` (hỗ trợ cả `urls` dạng string lẫn `[]string`).
+   - Thiết kế interface `turn.Provider` gồm `metered` (cache theo 80% TTL), `static` (dự phòng), và `cloudflare` (khung sẵn, chưa bật).
+   - Bảo vệ hạn mức 500 MB/tháng: ghi đếm byte qua relay vào `%ProgramData%\MiniRemote\usage.json`, cảnh báo ở 80% (`warnAtPercent`), tuỳ chọn chặn khi vượt (`blockWhenExceeded`), và chuẩn bị cờ/hook `Session.IsRelay()` cho Phase 3/9 áp preset "Tiết kiệm".
+3. **Lưu Identity lâu dài (Phase 2)**:
+   - Host lưu tại `%ProgramData%\MiniRemote\` (`identity.json`, `trusted.json`, `config.json`, `usage.json`) dưới dạng JSON thường (Phase 6 sẽ bọc DPAPI).
+   - Controller lưu trong IndexedDB (`miniremote-v1`, object stores `identity` và `hosts`).

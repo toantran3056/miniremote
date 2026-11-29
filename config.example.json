@@ -1,0 +1,56 @@
+{
+  "hostName": "My-Windows-PC",
+  "network": {
+    "stunServers": [
+      "stun:stun.l.google.com:19302",
+      "stun:stun.cloudflare.com:3478"
+    ],
+    "ignoreInterfaces": [
+      "vEthernet",
+      "Hyper-V",
+      "WSL",
+      "VirtualBox",
+      "VMware",
+      "TAP",
+      "WireGuard",
+      "ZeroTier",
+      "Tailscale",
+      "VPN",
+      "Loopback"
+    ]
+  },
+  "turn": {
+    "monthlyBudgetMB": 500,
+    "warnAtPercent": 80,
+    "blockWhenExceeded": false,
+    "providers": [
+      {
+        "type": "metered",
+        "enabled": true,
+        "appName": "your-app-name.metered.live",
+        "apiKey": "REPLACE_WITH_YOUR_METERED_API_KEY",
+        "region": "",
+        "ttlSeconds": 3600
+      },
+      {
+        "type": "static",
+        "enabled": false,
+        "urls": [
+          "turn:global.relay.metered.ca:80",
+          "turn:global.relay.metered.ca:80?transport=tcp",
+          "turn:global.relay.metered.ca:443",
+          "turns:global.relay.metered.ca:443?transport=tcp"
+        ],
+        "username": "REPLACE_WITH_STATIC_USERNAME",
+        "credential": "REPLACE_WITH_STATIC_CREDENTIAL"
+      },
+      {
+        "type": "cloudflare",
+        "enabled": false,
+        "keyId": "OPTIONAL_CLOUDFLARE_KEY_ID",
+        "apiToken": "OPTIONAL_CLOUDFLARE_API_TOKEN",
+        "ttlSeconds": 3600
+      }
+    ]
+  }
+}

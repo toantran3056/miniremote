@@ -10,6 +10,7 @@ export default defineConfig({
       input: {
         main: resolve(import.meta.dirname, 'index.html'),
         debugSignal: resolve(import.meta.dirname, 'debug-signal.html'),
+        debugRtc: resolve(import.meta.dirname, 'debug-rtc.html'),
       },
     },
   },

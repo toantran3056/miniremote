@@ -5,9 +5,10 @@ dist/
 *.out
 *.test
 
-# OpenH264 large downloaded archives (keep extracted dll & headers tracked or reproducible)
+# OpenH264 binaries (downloaded directly from Cisco at build time per Cisco binary license)
 *.bz2
 *.zip
+host/third_party/openh264/*.dll
 
 # Node / Web
 web/node_modules/
