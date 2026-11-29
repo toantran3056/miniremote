@@ -41,6 +41,27 @@ var (
 		FPS:        20,
 		BitrateBPS: 600_000,
 	}
+	PresetSmooth720p60 = VideoPreset{
+		Name:       "smooth-720p60",
+		MaxW:       1280,
+		MaxH:       720,
+		FPS:        60,
+		BitrateBPS: 3_000_000,
+	}
+	PresetSharp1080p = VideoPreset{
+		Name:       "sharp-1080p",
+		MaxW:       1920,
+		MaxH:       1080,
+		FPS:        30,
+		BitrateBPS: 4_000_000,
+	}
+	PresetSaver = VideoPreset{
+		Name:       "saver-720p15",
+		MaxW:       1280,
+		MaxH:       720,
+		FPS:        15,
+		BitrateBPS: 500_000,
+	}
 )
 
 var resLadder = [][2]int{
@@ -75,6 +96,8 @@ type VideoStreamer struct {
 	// Control state
 	ctrlMu        sync.Mutex
 	preset        VideoPreset
+	userQuality   string // "auto", "smooth", "sharp", "saver"
+	isRelay       bool
 	presetChanged bool
 	forceKey      bool
 	markerActive  bool
@@ -122,12 +145,14 @@ func NewVideoStreamer(initialRelay bool, onStats func(HostPipelineStats), logger
 		preset = PresetRelaySaver
 	}
 	vs := &VideoStreamer{
-		Track:    track,
-		onStats:  onStats,
-		logger:   logger,
-		preset:   preset,
-		forceKey: true,
-		wakeCh:   make(chan struct{}, 1),
+		Track:       track,
+		onStats:     onStats,
+		logger:      logger,
+		preset:      preset,
+		userQuality: "auto",
+		isRelay:     initialRelay,
+		forceKey:    true,
+		wakeCh:      make(chan struct{}, 1),
 	}
 	vs.capTargetFPS.Store(int32(preset.FPS))
 	return vs, nil
@@ -159,19 +184,48 @@ func (vs *VideoStreamer) Stop() {
 	}
 }
 
-func (vs *VideoStreamer) SetRelayMode(isRelay bool) {
-	vs.ctrlMu.Lock()
-	want := PresetDirectP2P
-	if isRelay {
-		want = PresetRelaySaver
+func (vs *VideoStreamer) applyPresetLocked() {
+	var want VideoPreset
+	switch vs.userQuality {
+	case "smooth":
+		want = PresetSmooth720p60
+	case "sharp":
+		want = PresetSharp1080p
+	case "saver":
+		want = PresetSaver
+	default:
+		if vs.isRelay {
+			want = PresetRelaySaver
+		} else {
+			want = PresetDirectP2P
+		}
 	}
 	if vs.preset.Name != want.Name {
 		vs.preset = want
 		vs.presetChanged = true
 		vs.forceKey = true
 		vs.capTargetFPS.Store(int32(want.FPS))
-		vs.logger.Info("switching video preset", "preset", want.Name, "maxW", want.MaxW, "fps", want.FPS, "bitrate", want.BitrateBPS)
+		vs.logger.Info("switching video preset", "mode", vs.userQuality, "preset", want.Name, "maxW", want.MaxW, "fps", want.FPS, "bitrate", want.BitrateBPS)
 	}
+}
+
+func (vs *VideoStreamer) SetRelayMode(isRelay bool) {
+	vs.ctrlMu.Lock()
+	vs.isRelay = isRelay
+	vs.applyPresetLocked()
+	vs.ctrlMu.Unlock()
+}
+
+// SetQualityPreset switches the target quality mode ("auto", "smooth", "sharp", "saver").
+func (vs *VideoStreamer) SetQualityPreset(mode string) {
+	switch mode {
+	case "auto", "smooth", "sharp", "saver":
+	default:
+		mode = "auto"
+	}
+	vs.ctrlMu.Lock()
+	vs.userQuality = mode
+	vs.applyPresetLocked()
 	vs.ctrlMu.Unlock()
 }
 

@@ -123,3 +123,17 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Trên máy Intel UHD Graphics + NVIDIA RTX 3050 Ti, `D3D11CreateDevice` mặc định hoặc thiếu desktop handle gây lỗi `E_ACCESSDENIED (0x80070005)` khiến capture tụt về GDI.
    - Sửa bằng cách: (a) gắn luồng capture vào input desktop (`OpenInputDesktop` + `SetThreadDesktop`), (b) duyệt `IDXGIFactory1::EnumAdapters1` chọn đúng adapter đang lái màn hình chính (`AttachedToDesktop` chứa `(0,0)` — Intel UHD Graphics), (c) gọi `D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_BGRA_SUPPORT)`, (d) thử `IDXGIOutput5::DuplicateOutput1` rồi fallback `IDXGIOutput1::DuplicateOutput`, log rõ mã `HRESULT` nếu lỗi và giữ fallback GDI.
    - Kiểm tra `LastPresentTime == 0 && AccumulatedFrames == 0` để màn hình tĩnh trả `NoChange` (bitrate ≈ 0). Hiển thị `backend` (`dxgi`/`gdi`) trên dòng `Host:` của overlay.
+
+---
+
+## 2026-11-29 — Quyết định Phase 5 (Controller PWA & `mrhost.exe pair`)
+
+1. **Tổ chức app SPA (`index.html`) + giữ URL debug:**
+   - `index.html` là ứng dụng Controller chính với 4 màn hình (**Máy tính**, **Thêm máy**, **Màn điều khiển**, **Cài đặt**). Các trang `debug-signal.html` và `debug-rtc.html` được liên kết trực tiếp trong mục **Chẩn đoán** của Cài đặt và vẫn giữ URL cũ; `viewer.html` render lại cùng app chính để tránh trùng lặp mã.
+   - Lazy-load `qr-scanner` chỉ khi bấm **Quét mã QR bằng camera** để giữ phần UI chính nhỏ gọn (`app.js` 16.34 KB gzip, không thêm thư viện UI ngoài).
+2. **Presence nhẹ, xác thực bằng chữ ký Ed25519:**
+   - Host phát presence 1 lần sau 2 giây kể từ lúc khởi động, sau đó tối đa 1 lần/30 giây. Controller xác thực chữ ký Ed25519 của `env.from` (không cần giải mã `box`), coi máy là Offline sau **90 giây** không thấy tín hiệu, nhưng vẫn luôn cho phép bấm **Kết nối** thử.
+3. **`mrhost.exe pair` không cần khởi động lại Host:**
+   - Token ghép nối 1 lần (hết hạn 10 phút) được ghi nguyên tử vào `%ProgramData%\MiniRemote\pair_token.json`. Khi chạy `mrhost.exe pair` ở cửa sổ khác, tiến trình `run-console` đang chạy sẽ tự nhận và tiêu thụ token mới ngay lập tức (dùng 1 lần).
+4. **PWA cho GitHub Pages subpath (`/miniremote/`):**
+   - Dùng `vite-plugin-pwa` (`registerType: 'prompt'`) với `start_url: './'`, `scope: './'`, bộ icon PNG `192`, `512`, `maskable-512`, `apple-touch-icon-180` và xử lý `env(safe-area-inset-*)` cho tai thỏ / thanh home trên iOS.

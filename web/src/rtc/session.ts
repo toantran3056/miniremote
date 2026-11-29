@@ -120,6 +120,8 @@ export interface RtcClientOptions {
   host: SavedHost;
   forceRelay?: boolean;
   relayPolicy?: RelayPolicy;
+  nostrRelays?: string[];
+  mqttBrokers?: string[];
   wantVideo?: boolean;
   onVideoStream?: (stream: MediaStream) => void;
   onNotice?: (msg: string) => void;
@@ -224,8 +226,8 @@ export class RtcClient {
     this.emitState();
 
     this.mux = new SignalMultiplexer({
-      nostrRelays: DEFAULT_NOSTR_RELAYS,
-      mqttBrokers: DEFAULT_MQTT_BROKERS,
+      nostrRelays: this.opts.nostrRelays?.length ? this.opts.nostrRelays : DEFAULT_NOSTR_RELAYS,
+      mqttBrokers: this.opts.mqttBrokers?.length ? this.opts.mqttBrokers : DEFAULT_MQTT_BROKERS,
       nostrSubTopics: [this.opts.identity.topic, this.hostTopic],
       mqttSubTopics: [
         mqttTopicControllerIn(this.hostTopic, this.opts.identity.topic),
@@ -948,5 +950,15 @@ export class RtcClient {
     this.log(`Download xong: ${downloadMbps.toFixed(2)} Mbps (${downloadMs} ms)`);
 
     return { uploadMbps, downloadMbps, bytesEachWay, uploadMs, downloadMs };
+  }
+
+  sendQuality(preset: 'auto' | 'smooth' | 'sharp' | 'saver'): void {
+    if (this.ctlDC?.readyState === 'open') {
+      try {
+        this.ctlDC.send(JSON.stringify({ t: 'quality', preset }));
+      } catch {
+        // ignore
+      }
+    }
   }
 }

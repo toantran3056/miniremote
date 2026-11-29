@@ -1,8 +1,8 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** **Phase 4.1 — Sửa P2P khác subnet (mDNS QueryOnly), DXGI hybrid 2 GPU & tóm tắt NAT trong `diag`** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
-- **Phase tiếp theo:** Phase 5 — Web app Controller hoàn chỉnh (PWA) (chưa bắt đầu)
+- **Phase hiện tại:** **Phase 5 — Ứng dụng Controller hoàn chỉnh (PWA)** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase tiếp theo:** Phase 6 — Cài đặt & quản lý Host (localui, DPAPI) (chưa bắt đầu)
 
 ---
 
@@ -69,3 +69,19 @@
 - `go test -v ./...`: **PASS** cả 8 package (`capture`, `config`, `encode`, `input`, `netmap`, `peer`, `signal`, `turn`), xác nhận live `Capture backend=dxgi adapter="Intel(R) UHD Graphics" size=1920x1080`.
 - `npm.cmd test` (Vitest): **PASS** (11/11 tests).
 - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist`).
+
+---
+
+## Phase 5 — Ứng dụng Controller hoàn chỉnh (PWA) (2026-11-29)
+- **Kết quả Phase 4.1 (ĐÃ XÁC NHẬN):** Mọi tổ hợp (Host Wi-Fi Deco/modem × iPhone Wi-Fi modem/Deco/5G) đều nối **Trực tiếp (P2P)**; YouTube 1080p đạt **25 fps**, 2285 kbps, RTT 9 ms, decode 5.7 ms, dropped 0, jitter buffer 24.4 ms, Host `cap 3.6 ms (dxgi) · enc 13.1 ms · Intel Quick Sync H.264 MFT (HW)`.
+- **Ứng dụng Controller SPA (`web/index.html`, `web/src/app.tsx`):**
+  - 4 màn hình: **Máy tính** (Online/Offline theo presence 90s, "lần cuối thấy", nút Kết nối luôn bấm được, menu `⋯` Đổi tên / Xoá), **Thêm máy** (quét QR camera lazy-load + dán mã `mr1:...`), **Màn điều khiển** (thêm nút **Chất lượng**: Tự động / Mượt 720p60 / Nét 1080p / Tiết kiệm gửi qua `ctl`), **Cài đặt** (chính sách TURN, chế độ chuột mặc định, ngôn ngữ Tiếng Việt/English, danh sách Nostr/MQTT, mục Chẩn đoán mở `debug-signal.html` & `debug-rtc.html`, phiên bản `v0.5.0`).
+- **PWA (`vite-plugin-pwa`):**
+  - Manifest đầy đủ (`start_url: ./`, `scope: ./`, `display: standalone`), bộ icon PNG (`192`, `512`, `maskable-512`, `apple-touch-icon-180`) + SVG, Service Worker precache 29 entries, thông báo `"Có bản mới – Tải lại"`, safe-area iOS (`env(safe-area-inset-*)`), hướng dẫn cài đặt theo nền tảng và thông báo riêng cho iOS standalone khi danh sách trống.
+- **Ổn định phiên:** Screen Wake Lock API (tự xin lại khi quay lại foreground), tự kết nối lại signaling + WebRTC khi app ra nền rồi quay lại (`"Đang kết nối lại..."`), xoay ngang/dọc tự vừa khung.
+- **Host:** Thêm preset chất lượng (`auto`/`smooth`/`sharp`/`saver`) trong `host/internal/peer/streamer.go`, lệnh `mrhost.exe pair` tạo mã QR 1 lần hết hạn 10 phút qua `pair_token.json` không cần khởi động lại `run-console`, và gửi presence ngay sau 2s khởi động.
+
+**Kết quả kiểm tra tự động Phase 5:**
+- `go test -v ./...`: **PASS** cả 8 package (thêm `TestPairTokenOneTimeAndExpiry`).
+- `npm.cmd test` (Vitest): **PASS** (15/15 tests: `input`, `envelope`, `controller` — lưu/đọc/đổi tên/xoá máy, presence 90s + Ed25519, parse `mr1:...`, đổi chất lượng).
+- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` kèm `manifest.webmanifest`, `sw.js`, 5 icon; `app.js` 16.34 KB gzip).

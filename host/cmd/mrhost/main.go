@@ -45,7 +45,9 @@ func main() {
 		runDiag(os.Args[2:])
 	case "run-console":
 		runConsole(os.Args[2:])
-	case "service", "agent", "tray", "install", "uninstall", "pair":
+	case "pair":
+		runPair(os.Args[2:])
+	case "service", "agent", "tray", "install", "uninstall":
 		fmt.Printf("subcommand %q is scheduled for a later phase\n", os.Args[1])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
@@ -355,6 +357,9 @@ func runConsole(args []string) {
 		os.Exit(1)
 	}
 	pairExp := time.Now().Add(10 * time.Minute).Unix()
+	if err := config.WritePairToken(*dataDir, pairToken, pairExp); err != nil {
+		logger.Warn("failed to persist pair token", "err", err)
+	}
 	pairCode, err := identity.EncodePairingCode(identity.PairingCode{
 		V:           1,
 		Name:        cfg.HostName,
@@ -466,8 +471,7 @@ func runConsole(args []string) {
 	hostTopic := id.Topic()
 
 	var (
-		pairMu    sync.Mutex
-		tokenUsed bool
+		pairMu sync.Mutex
 
 		sessMu   sync.Mutex
 		sessions = map[string]*peer.Session{}
@@ -540,7 +544,7 @@ func runConsole(args []string) {
 			case "pair":
 				pairMu.Lock()
 				_, already := trustedStore.Lookup(d.Envelope.From)
-				validTok := !tokenUsed && time.Now().Unix() <= pairExp && msg.PairToken == pairToken
+				validTok := config.ConsumePairToken(*dataDir, msg.PairToken, time.Now().Unix())
 				var peerBox [32]byte
 				okPair := false
 				if already || validTok {
@@ -551,7 +555,6 @@ func runConsole(args []string) {
 							DeviceName: msg.DeviceName,
 						}); err == nil {
 							peerBox = pk
-							tokenUsed = true
 							okPair = true
 							logger.Info("controller paired & persisted", "device", msg.DeviceName, "via", d.SourceKind)
 						}
@@ -666,6 +669,11 @@ func runConsole(args []string) {
 								streamer.SetLatencyMarker(ts)
 							}
 						},
+						OnQuality: func(preset string) {
+							if streamer != nil {
+								streamer.SetQualityPreset(preset)
+							}
+						},
 						OnClosed: func(sid string) {
 							if streamer != nil {
 								streamer.Stop()
@@ -765,8 +773,21 @@ func runConsole(args []string) {
 		mux.Stop()
 	}()
 
-	// Presence heartbeat: max once per 30 seconds.
+	// Presence heartbeat: send once shortly after startup, then max once per 30 seconds.
 	go func() {
+		sendPresence := func() {
+			presEnv, err := mrsig.SealEnvelope(id, "", id.BoxPub, []byte(`{"type":"presence"}`), nil)
+			if err != nil {
+				return
+			}
+			_, _ = mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+			sendPresence()
+		}
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -774,11 +795,7 @@ func runConsole(args []string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				presEnv, err := mrsig.SealEnvelope(id, "", id.BoxPub, []byte(`{"type":"presence"}`), nil)
-				if err != nil {
-					continue
-				}
-				_, _ = mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
+				sendPresence()
 			}
 		}
 	}()
@@ -786,6 +803,66 @@ func runConsole(args []string) {
 	logger.Info("MiniRemote host listening; press Ctrl+C to stop")
 	<-ctx.Done()
 	logger.Info("shutting down MiniRemote host...")
+}
+
+func runPair(args []string) {
+	fs := flag.NewFlagSet("pair", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "directory for persistent identity, config, and pairing token")
+	hostName := fs.String("name", "", "display name override")
+	_ = fs.Parse(args)
+
+	if err := config.EnsureDataDir(*dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot access data directory %s: %v\n", *dataDir, err)
+		os.Exit(1)
+	}
+	cfg, err := config.LoadConfig(*dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+	if *hostName != "" {
+		cfg.HostName = *hostName
+	}
+	id, _, err := config.LoadOrCreateIdentity(*dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load/create identity: %v\n", err)
+		os.Exit(1)
+	}
+
+	pairToken, err := identity.RandomToken16()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to generate pair token: %v\n", err)
+		os.Exit(1)
+	}
+	pairExp := time.Now().Add(10 * time.Minute).Unix()
+	if err := config.WritePairToken(*dataDir, pairToken, pairExp); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to save pair token: %v\n", err)
+		os.Exit(1)
+	}
+
+	pairCode, err := identity.EncodePairingCode(identity.PairingCode{
+		V:           1,
+		Name:        cfg.HostName,
+		HostSignPub: id.SignPubB64(),
+		HostBoxPub:  id.BoxPubB64(),
+		PairToken:   pairToken,
+		Exp:         pairExp,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to encode pairing code: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("============================================================\n")
+	fmt.Printf("MiniRemote — Mã ghép nối mới (dùng 1 lần, hết hạn sau 10 phút)\n")
+	fmt.Printf("Host Name : %s\n", cfg.HostName)
+	fmt.Printf("Host ID   : %s\n", id.HostID())
+	fmt.Printf("Hết hạn   : %s\n", time.Unix(pairExp, 0).Format("15:04:05"))
+	fmt.Printf("Mã mr1    : %s\n", pairCode)
+	fmt.Printf("============================================================\n")
+	qrterminal.GenerateHalfBlock(pairCode, qrterminal.L, os.Stdout)
+	fmt.Println()
+	fmt.Println("Lưu ý: nếu mrhost.exe run-console đang chạy, mã này có hiệu lực ngay lập tức mà không cần khởi động lại.")
 }
 
 func splitCSV(s string) []string {

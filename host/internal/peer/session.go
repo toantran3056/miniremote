@@ -81,6 +81,7 @@ type Callbacks struct {
 	OnRelayChange   func(isRelay bool)
 	OnPLI           func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
 	OnLatencyMarker func(ts uint32)
+	OnQuality       func(preset string)
 	OnClosed        func(sessionID string)
 }
 
@@ -305,9 +306,10 @@ func (s *Session) handleCtlText(raw []byte) {
 		D     bool     `json:"d"`
 		Dx    float64  `json:"dx"`
 		Dy    float64  `json:"dy"`
-		Code  string   `json:"code"`
-		S     string   `json:"s"`
-		Keys  []string `json:"keys"`
+		Code   string   `json:"code"`
+		S      string   `json:"s"`
+		Keys   []string `json:"keys"`
+		Preset string   `json:"preset"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -350,6 +352,10 @@ func (s *Session) handleCtlText(raw []byte) {
 			"t":   "notice",
 			"msg": "Ctrl+Alt+Del cần chế độ Windows Service (Phase 8).",
 		})
+	case "quality":
+		if s.cb.OnQuality != nil {
+			s.cb.OnQuality(msg.Preset)
+		}
 	case "bw_up_start":
 		s.mu.Lock()
 		s.bwUpID = fmt.Sprint(msg.ID)

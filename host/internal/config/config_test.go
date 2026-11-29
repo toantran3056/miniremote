@@ -125,3 +125,23 @@ func TestUsageTrackerAndMonthRollover(t *testing.T) {
 		t.Fatalf("expected month rollover reset, got %+v", snapNext)
 	}
 }
+
+func TestPairTokenOneTimeAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	now := int64(1700000000)
+	if err := WritePairToken(dir, "tok-secret-123", now+600); err != nil {
+		t.Fatal(err)
+	}
+	if ConsumePairToken(dir, "wrong-token", now+10) {
+		t.Fatalf("wrong token must be rejected")
+	}
+	if ConsumePairToken(dir, "tok-secret-123", now+601) {
+		t.Fatalf("expired token must be rejected")
+	}
+	if !ConsumePairToken(dir, "tok-secret-123", now+30) {
+		t.Fatalf("valid token should succeed once")
+	}
+	if ConsumePairToken(dir, "tok-secret-123", now+31) {
+		t.Fatalf("reused token must be rejected")
+	}
+}

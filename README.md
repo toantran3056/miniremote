@@ -12,3 +12,9 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 
 ## Mẹo mạng
 Để ưu tiên kết nối trực tiếp (không cần máy chủ trung gian) khi điều khiển từ 4G/5G, nên nối máy Windows (Host) trực tiếp vào modem nhà mạng bằng Wi-Fi hoặc dây LAN (không bắt buộc).
+
+## Cài app điều khiển (PWA)
+Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:
+- **iPhone / iPad (Safari):** nhấn nút **Chia sẻ** (`↑`) ở thanh dưới → chọn **Thêm vào Màn hình chính** (*Add to Home Screen*) → nhấn **Thêm**. *(Lưu ý: iOS tách riêng dữ liệu của app ngoài Màn hình chính với Safari; lần đầu mở app hãy quét lại mã ghép nối 1 lần bằng `mrhost.exe pair`.)*
+- **Android (Chrome / Edge):** nhấn nút **Cài ứng dụng** hiện trên màn hình (hoặc menu `⋮` → **Cài đặt ứng dụng**).
+- **Windows / macOS (Edge / Chrome):** nhấn biểu tượng **Cài đặt ứng dụng** trên thanh địa chỉ hoặc nút **Cài ứng dụng** ngay trong trang web.

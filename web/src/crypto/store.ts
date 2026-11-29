@@ -114,3 +114,27 @@ export async function deleteHost(hostSignPub: string): Promise<void> {
     db.close();
   }
 }
+
+export async function renameHost(hostSignPub: string, newName: string): Promise<void> {
+  const trimmed = newName.trim();
+  if (!trimmed) return;
+  const db = await openDB();
+  try {
+    const existing = await new Promise<SavedHost | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE_HOSTS, 'readonly');
+      const req = tx.objectStore(STORE_HOSTS).get(hostSignPub);
+      req.onsuccess = () => resolve(req.result as SavedHost | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    if (!existing) return;
+    existing.name = trimmed;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_HOSTS, 'readwrite');
+      tx.objectStore(STORE_HOSTS).put(existing);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}

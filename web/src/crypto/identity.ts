@@ -78,7 +78,10 @@ export function encodePairingCode(code: PairingCode): string {
   return 'mr1:' + toBase64Url(utf8ToBytes(JSON.stringify(payload)));
 }
 
-export function decodePairingCode(input: string): PairingCode {
+export function decodePairingCode(
+  input: string,
+  opts?: { checkExpiry?: boolean; nowSec?: number },
+): PairingCode {
   const trimmed = input.trim().replace(/^mr1:/, '');
   const raw = fromBase64Url(trimmed);
   const parsed = JSON.parse(bytesToUtf8(raw)) as PairingCode;
@@ -89,6 +92,12 @@ export function decodePairingCode(input: string): PairingCode {
     !parsed.pairToken
   ) {
     throw new Error('incomplete pairing code');
+  }
+  if (opts?.checkExpiry && parsed.exp) {
+    const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+    if (nowSec > parsed.exp) {
+      throw new Error('pairing code expired');
+    }
   }
   return parsed;
 }

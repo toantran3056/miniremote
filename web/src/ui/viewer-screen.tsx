@@ -1,0 +1,1183 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { DeviceIdentity } from '../crypto/identity';
+import { type SavedHost, saveHost } from '../crypto/store';
+import { t } from '../features/i18n';
+import { WakeLockManager } from '../features/pwa';
+import { QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
+import type { AppSettings } from '../features/settings';
+import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
+import { attachMobileIme } from '../input/ime';
+import { type SimpleTouch, TouchGestureController, type TouchMode } from '../input/touch';
+import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
+import { RelayConsentModal } from './relay-modal';
+
+interface LatencyStats {
+  current: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  samples: number;
+}
+
+const STICKY_MODS: Array<{ label: string; code: string }> = [
+  { label: 'Ctrl', code: 'ControlLeft' },
+  { label: 'Alt', code: 'AltLeft' },
+  { label: 'Shift', code: 'ShiftLeft' },
+  { label: 'Win', code: 'MetaLeft' },
+];
+
+const SPECIAL_KEYS: Array<{ label: string; code?: string; combo?: string[]; sas?: boolean }> = [
+  { label: 'Esc', code: 'Escape' },
+  { label: 'Tab', code: 'Tab' },
+  { label: 'Del', code: 'Delete' },
+  { label: 'Home', code: 'Home' },
+  { label: 'End', code: 'End' },
+  { label: '←', code: 'ArrowLeft' },
+  { label: '↑', code: 'ArrowUp' },
+  { label: '↓', code: 'ArrowDown' },
+  { label: '→', code: 'ArrowRight' },
+  { label: 'Ctrl+C', combo: ['ControlLeft', 'KeyC'] },
+  { label: 'Ctrl+V', combo: ['ControlLeft', 'KeyV'] },
+  { label: 'Ctrl+Z', combo: ['ControlLeft', 'KeyZ'] },
+  { label: 'Alt+F4', combo: ['AltLeft', 'F4'] },
+  { label: 'Win+R', combo: ['MetaLeft', 'KeyR'] },
+  { label: 'Win+D', combo: ['MetaLeft', 'KeyD'] },
+  { label: 'Ctrl+Alt+Del', sas: true },
+  { label: 'F1', code: 'F1' },
+  { label: 'F2', code: 'F2' },
+  { label: 'F3', code: 'F3' },
+  { label: 'F4', code: 'F4' },
+  { label: 'F5', code: 'F5' },
+  { label: 'F6', code: 'F6' },
+  { label: 'F7', code: 'F7' },
+  { label: 'F8', code: 'F8' },
+  { label: 'F9', code: 'F9' },
+  { label: 'F10', code: 'F10' },
+  { label: 'F11', code: 'F11' },
+  { label: 'F12', code: 'F12' },
+];
+
+function decodeLatencyBarcode(video: HTMLVideoElement, canvas: HTMLCanvasElement): number | null {
+  if (video.readyState < 2 || video.videoWidth < 340 || video.videoHeight < 24) return null;
+  const cropW = 336;
+  const cropH = 24;
+  if (canvas.width !== cropW || canvas.height !== cropH) {
+    canvas.width = cropW;
+    canvas.height = cropH;
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, cropW, cropH, 0, 0, cropW, cropH);
+  const img = ctx.getImageData(0, 0, cropW, cropH).data;
+
+  const bits: number[] = [];
+  for (let b = 0; b < 40; b++) {
+    const cx = 8 + b * 8 + 2;
+    const cy = 8 + 2;
+    let lumaSum = 0;
+    for (let dy = 0; dy < 4; dy++) {
+      for (let dx = 0; dx < 4; dx++) {
+        const off = ((cy + dy) * cropW + (cx + dx)) * 4;
+        lumaSum += 0.299 * img[off] + 0.587 * img[off + 1] + 0.114 * img[off + 2];
+      }
+    }
+    bits.push(lumaSum / 16 > 127 ? 1 : 0);
+  }
+  if (bits[0] !== 1 || bits[1] !== 0 || bits[2] !== 1 || bits[3] !== 0) return null;
+
+  let ts = 0;
+  for (let i = 0; i < 32; i++) ts = ((ts << 1) | bits[4 + i]) >>> 0;
+  let rxChk = 0;
+  for (let i = 0; i < 4; i++) rxChk = (rxChk << 1) | bits[36 + i];
+
+  let expChk = 0;
+  for (let shift = 0; shift < 32; shift += 4) expChk ^= (ts >>> shift) & 0xf;
+  expChk ^= 0xa;
+  return rxChk === expChk ? ts : null;
+}
+
+function resolveInitialTouchMode(pref: AppSettings['defaultTouchMode']): TouchMode {
+  if (pref === 'trackpad' || pref === 'direct') return pref;
+  return window.innerWidth >= 768 ? 'direct' : 'trackpad';
+}
+
+export interface ViewerScreenProps {
+  identity: DeviceIdentity;
+  host: SavedHost;
+  settings: AppSettings;
+  onChangeQuality: (preset: QualityPreset) => void;
+  onBack: () => void;
+}
+
+export function ViewerScreen({
+  identity,
+  host,
+  settings,
+  onChangeQuality,
+  onBack,
+}: ViewerScreenProps) {
+  const [rtcState, setRtcState] = useState<RtcStateSnapshot | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [quality, setQuality] = useState<QualityPreset>(settings.qualityPreset);
+  const [toastMsg, setToastMsg] = useState('');
+
+  const [showOverlay, setShowOverlay] = useState(false);
+  const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
+  const [fabPos, setFabPos] = useState({ x: 12, y: 54 });
+  const fabDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  }>({ active: false, moved: false, startX: 0, startY: 0, origX: 12, origY: 54 });
+
+  const [touchMode, setTouchMode] = useState<TouchMode>(() =>
+    resolveInitialTouchMode(settings.defaultTouchMode),
+  );
+  const [viewTransform, setViewTransform] = useState({ scale: 1, panX: 0, panY: 0 });
+  const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number; visible: boolean }>({
+    x: 32768,
+    y: 32768,
+    visible: false,
+  });
+  const [imeOpen, setImeOpen] = useState(false);
+  const [stickyMods, setStickyMods] = useState<Record<string, boolean>>({});
+  const stickyModsRef = useRef<Record<string, boolean>>({});
+  stickyModsRef.current = stickyMods;
+
+  const [latencyActive, setLatencyActive] = useState(false);
+  const [latencyStats, setLatencyStats] = useState<LatencyStats>({
+    current: null,
+    avg: null,
+    min: null,
+    max: null,
+    samples: 0,
+  });
+
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const rtcRef = useRef<RtcClient | null>(null);
+  const rtcStateRef = useRef<RtcStateSnapshot | null>(null);
+  rtcStateRef.current = rtcState;
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const touchCtrlRef = useRef<TouchGestureController | null>(null);
+  const lastAppliedQualityRef = useRef<QualityPreset>(quality);
+  const qualityRef = useRef<QualityPreset>(quality);
+  qualityRef.current = quality;
+
+  const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
+  const mouseRafRef = useRef<number | null>(null);
+
+  const latencyCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latencySamplesRef = useRef<number[]>([]);
+  const latencyLoopRef = useRef<number | null>(null);
+  const lastDecodedMarkerRef = useRef<number>(0);
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? '' : prev));
+    }, 3500);
+  };
+
+  // Start / restart RTC client helper
+  const startRtcClient = (isReconnect: boolean) => {
+    rtcRef.current?.stop();
+    rtcRef.current = null;
+    if (isReconnect) setReconnecting(true);
+    setRtcState(null);
+
+    const client = new RtcClient({
+      identity,
+      host,
+      relayPolicy: settings.relayPolicy,
+      nostrRelays: settings.nostrRelays,
+      mqttBrokers: settings.mqttBrokers,
+      wantVideo: true,
+      onVideoStream: (stream) => {
+        mediaStreamRef.current = stream;
+        if (videoElRef.current) {
+          videoElRef.current.srcObject = stream;
+          void videoElRef.current.play().catch(() => {});
+        }
+      },
+      onNotice: (msg) => showToast(msg),
+      onStateChange: (st) => {
+        setRtcState(st);
+        if (st.ctlState === 'open') {
+          setReconnecting(false);
+          if (qualityRef.current !== 'auto' || lastAppliedQualityRef.current !== qualityRef.current) {
+            client.sendQuality(qualityRef.current);
+            lastAppliedQualityRef.current = qualityRef.current;
+          }
+        }
+      },
+      onLog: () => {},
+    });
+    rtcRef.current = client;
+    client.start();
+  };
+
+  // Mount: start RTC, persist lastConnectedAt, acquire Screen Wake Lock
+  useEffect(() => {
+    void saveHost({ ...host, lastConnectedAt: Date.now() });
+    startRtcClient(false);
+
+    const wakeLock = new WakeLockManager();
+    wakeLock.start();
+
+    return () => {
+      wakeLock.stop();
+      rtcRef.current?.sendCtl({ t: 'release' });
+      rtcRef.current?.stop();
+      rtcRef.current = null;
+      if (mouseRafRef.current !== null) cancelAnimationFrame(mouseRafRef.current);
+    };
+  }, [host.hostSignPub]);
+
+  // Foreground resume auto-reconnect + orientation/resize refit
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        rtcRef.current?.sendCtl({ t: 'release' });
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const st = rtcStateRef.current;
+        const needsReconnect =
+          !st ||
+          st.ctlState !== 'open' ||
+          st.iceState === 'disconnected' ||
+          st.iceState === 'failed' ||
+          st.iceState === 'closed';
+        if (needsReconnect) {
+          setReconnecting(true);
+          rtcRef.current?.handleForegroundResume();
+        } else {
+          rtcRef.current?.requestKeyframe();
+          if (videoElRef.current && mediaStreamRef.current) {
+            videoElRef.current.srcObject = mediaStreamRef.current;
+            void videoElRef.current.play().catch(() => {});
+          }
+        }
+      }
+    };
+
+    const onResizeOrOrient = () => {
+      // Reset zoom/pan on orientation change so video always fits the new viewport cleanly
+      setViewTransform({ scale: 1, panX: 0, panY: 0 });
+      setFabPos((p) => ({
+        x: Math.min(p.x, Math.max(8, window.innerWidth - 52)),
+        y: Math.min(p.y, Math.max(48, window.innerHeight - 52)),
+      }));
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('orientationchange', onResizeOrOrient);
+    window.addEventListener('resize', onResizeOrOrient);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('orientationchange', onResizeOrOrient);
+      window.removeEventListener('resize', onResizeOrOrient);
+    };
+  }, []);
+
+  // Re-attach video stream when element mounts
+  useEffect(() => {
+    if (videoElRef.current && mediaStreamRef.current) {
+      videoElRef.current.srcObject = mediaStreamRef.current;
+      void videoElRef.current.play().catch(() => {});
+    }
+  }, [rtcState?.ctlState]);
+
+  // Initialize touch gesture controller
+  useEffect(() => {
+    const ctrl = new TouchGestureController({
+      onMove: (normX, normY) => {
+        setVirtualCursor({ x: normX, y: normY, visible: true });
+        rtcRef.current?.sendMouseMove(normX, normY);
+      },
+      onButton: (btn, down) => {
+        rtcRef.current?.sendCtl({ t: 'mb', b: btn, d: down });
+      },
+      onWheel: (dx, dy) => {
+        rtcRef.current?.sendCtl({ t: 'wh', dx, dy });
+      },
+      onZoomPan: (scale, panX, panY) => {
+        setViewTransform({ scale, panX, panY });
+      },
+    });
+    ctrl.setMode(touchMode);
+    touchCtrlRef.current = ctrl;
+  }, []);
+
+  useEffect(() => {
+    touchCtrlRef.current?.setMode(touchMode);
+    if (touchMode !== 'trackpad') {
+      setVirtualCursor((v) => ({ ...v, visible: false }));
+    }
+  }, [touchMode]);
+
+  // Desktop keyboard capture & focus release
+  useEffect(() => {
+    const isTypingInIme = (e: KeyboardEvent) => e.target === imeInputRef.current;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTypingInIme(e)) return;
+      if (e.code === 'F11') return;
+      e.preventDefault();
+      if (e.repeat) return;
+      rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isTypingInIme(e)) return;
+      e.preventDefault();
+      rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: false });
+    };
+    const onBlur = () => {
+      rtcRef.current?.sendCtl({ t: 'release' });
+    };
+    const onFullscreenChange = () => {
+      const nav = navigator as Navigator & { keyboard?: { lock?: () => Promise<void>; unlock?: () => void } };
+      if (document.fullscreenElement) {
+        void nav.keyboard?.lock?.().catch(() => {});
+      } else {
+        nav.keyboard?.unlock?.();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, { passive: false });
+    window.addEventListener('keyup', onKeyUp, { passive: false });
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+    };
+  }, []);
+
+  // Mobile hidden textarea IME attachment
+  useEffect(() => {
+    if (!imeOpen || !imeInputRef.current) return;
+    const el = imeInputRef.current;
+    const detach = attachMobileIme(el, {
+      onText: (text) => {
+        const activeMods = Object.entries(stickyModsRef.current)
+          .filter(([, on]) => on)
+          .map(([code]) => code);
+        if (activeMods.length > 0 && text.length === 1) {
+          const ch = text.toUpperCase();
+          if (ch >= 'A' && ch <= 'Z') {
+            rtcRef.current?.sendCtl({ t: 'combo', keys: [...activeMods, `Key${ch}`] });
+            clearStickyMods();
+            return;
+          }
+        }
+        rtcRef.current?.sendCtl({ t: 'text', s: text });
+      },
+      onKey: (code) => {
+        const activeMods = Object.entries(stickyModsRef.current)
+          .filter(([, on]) => on)
+          .map(([c]) => c);
+        if (activeMods.length > 0) {
+          rtcRef.current?.sendCtl({ t: 'combo', keys: [...activeMods, code] });
+          clearStickyMods();
+        } else {
+          rtcRef.current?.sendCtl({ t: 'key', code, d: true });
+          rtcRef.current?.sendCtl({ t: 'key', code, d: false });
+        }
+      },
+    });
+    el.focus();
+    return () => detach();
+  }, [imeOpen]);
+
+  // Latency measurement loop
+  useEffect(() => {
+    if (!latencyActive) {
+      rtcRef.current?.sendLatencyMarker(0);
+      if (latencyLoopRef.current !== null) {
+        clearInterval(latencyLoopRef.current);
+        latencyLoopRef.current = null;
+      }
+      return;
+    }
+
+    if (!latencyCanvasRef.current) {
+      latencyCanvasRef.current = document.createElement('canvas');
+    }
+    latencySamplesRef.current = [];
+    lastDecodedMarkerRef.current = 0;
+    setLatencyStats({ current: null, avg: null, min: null, max: null, samples: 0 });
+
+    const emitMarker = () => {
+      const nowMs = Math.floor(performance.now()) >>> 0;
+      rtcRef.current?.sendLatencyMarker(nowMs === 0 ? 1 : nowMs);
+    };
+    emitMarker();
+    const sendTimer = setInterval(emitMarker, 500);
+
+    const processFrame = () => {
+      if (!videoElRef.current || !latencyCanvasRef.current) return;
+      const decoded = decodeLatencyBarcode(videoElRef.current, latencyCanvasRef.current);
+      if (decoded !== null && decoded !== lastDecodedMarkerRef.current) {
+        const nowMs = Math.floor(performance.now()) >>> 0;
+        const rtt = (nowMs - decoded) >>> 0;
+        if (rtt > 0 && rtt < 5000) {
+          lastDecodedMarkerRef.current = decoded;
+          const arr = latencySamplesRef.current;
+          arr.push(rtt);
+          if (arr.length > 40) arr.shift();
+          const sum = arr.reduce((a, b) => a + b, 0);
+          setLatencyStats({
+            current: rtt,
+            avg: Math.round(sum / arr.length),
+            min: Math.min(...arr),
+            max: Math.max(...arr),
+            samples: arr.length,
+          });
+        }
+      }
+    };
+
+    const vid = videoElRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+          cancelVideoFrameCallback?: (id: number) => void;
+        })
+      | null;
+    let rvfcId: number | null = null;
+    let stopped = false;
+
+    if (vid && typeof vid.requestVideoFrameCallback === 'function') {
+      const onFrame = () => {
+        if (stopped) return;
+        processFrame();
+        rvfcId = vid.requestVideoFrameCallback!(onFrame);
+      };
+      rvfcId = vid.requestVideoFrameCallback(onFrame);
+    } else {
+      latencyLoopRef.current = window.setInterval(processFrame, 33);
+    }
+
+    return () => {
+      stopped = true;
+      clearInterval(sendTimer);
+      if (rvfcId !== null && vid && typeof vid.cancelVideoFrameCallback === 'function') {
+        vid.cancelVideoFrameCallback(rvfcId);
+      }
+      if (latencyLoopRef.current !== null) {
+        clearInterval(latencyLoopRef.current);
+        latencyLoopRef.current = null;
+      }
+      rtcRef.current?.sendLatencyMarker(0);
+    };
+  }, [latencyActive]);
+
+  const clearStickyMods = () => {
+    for (const [code, on] of Object.entries(stickyModsRef.current)) {
+      if (on) rtcRef.current?.sendCtl({ t: 'key', code, d: false });
+    }
+    setStickyMods({});
+  };
+
+  const toggleStickyMod = (code: string) => {
+    setStickyMods((prev) => {
+      const next = !prev[code];
+      rtcRef.current?.sendCtl({ t: 'key', code, d: next });
+      return { ...prev, [code]: next };
+    });
+  };
+
+  const handleSpecialKey = (item: (typeof SPECIAL_KEYS)[number]) => {
+    if (item.sas) {
+      rtcRef.current?.sendCtl({ t: 'sas' });
+      return;
+    }
+    if (item.combo) {
+      rtcRef.current?.sendCtl({ t: 'combo', keys: item.combo });
+      return;
+    }
+    if (item.code) {
+      const activeMods = Object.entries(stickyModsRef.current)
+        .filter(([, on]) => on)
+        .map(([c]) => c);
+      if (activeMods.length > 0) {
+        rtcRef.current?.sendCtl({ t: 'combo', keys: [...activeMods, item.code] });
+        clearStickyMods();
+      } else {
+        rtcRef.current?.sendCtl({ t: 'key', code: item.code, d: true });
+        rtcRef.current?.sendCtl({ t: 'key', code: item.code, d: false });
+      }
+    }
+  };
+
+  const selectQuality = (preset: QualityPreset) => {
+    setQuality(preset);
+    setQualityMenuOpen(false);
+    onChangeQuality(preset);
+    rtcRef.current?.sendQuality(preset);
+    lastAppliedQualityRef.current = preset;
+    const opt = QUALITY_OPTIONS.find((o) => o.id === preset);
+    if (opt) {
+      showToast(`${t(settings.lang, 'quality')}: ${settings.lang === 'en' ? opt.labelEn : opt.labelVi}`);
+    }
+  };
+
+  const handleDisconnect = () => {
+    setLatencyActive(false);
+    setImeOpen(false);
+    clearStickyMods();
+    rtcRef.current?.sendCtl({ t: 'release' });
+    rtcRef.current?.stop();
+    rtcRef.current = null;
+    onBack();
+  };
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // iOS Safari may not support fullscreen API on non-video elements
+    }
+  };
+
+  const cycleTouchMode = () => {
+    setTouchMode((prev) => {
+      const next: TouchMode = prev === 'trackpad' ? 'direct' : prev === 'direct' ? 'zoom' : 'trackpad';
+      if (next === 'trackpad') {
+        showToast(settings.lang === 'en' ? 'Trackpad mode' : 'Chế độ Trackpad');
+      } else if (next === 'direct') {
+        showToast(settings.lang === 'en' ? 'Direct touch mode' : 'Chế độ Chạm trực tiếp');
+      } else {
+        showToast(settings.lang === 'en' ? 'Zoom / Pan mode' : 'Chế độ Phóng to / Kéo xem');
+      }
+      return next;
+    });
+  };
+
+  // Desktop mouse pointer handlers
+  const scheduleMouseMove = (clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    const vid = videoElRef.current;
+    if (!stage || !vid) return;
+    const norm = clientToVideoNorm(
+      clientX,
+      clientY,
+      stage.getBoundingClientRect(),
+      vid.videoWidth,
+      vid.videoHeight,
+      viewTransform.scale,
+      viewTransform.panX,
+      viewTransform.panY,
+    );
+    if (!norm) return;
+    pendingMouseRef.current = { x: norm.x, y: norm.y };
+    if (mouseRafRef.current === null) {
+      mouseRafRef.current = requestAnimationFrame(() => {
+        mouseRafRef.current = null;
+        if (pendingMouseRef.current) {
+          rtcRef.current?.sendMouseMove(pendingMouseRef.current.x, pendingMouseRef.current.y);
+          pendingMouseRef.current = null;
+        }
+      });
+    }
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    scheduleMouseMove(e.clientX, e.clientY);
+  };
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    scheduleMouseMove(e.clientX, e.clientY);
+    rtcRef.current?.sendCtl({ t: 'mb', b: e.button, d: true });
+  };
+  const onPointerUp = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    e.preventDefault();
+    rtcRef.current?.sendCtl({ t: 'mb', b: e.button, d: false });
+  };
+  const onWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    rtcRef.current?.sendCtl({ t: 'wh', dx: e.deltaX, dy: e.deltaY });
+  };
+
+  const mapTouches = (tl: TouchList): SimpleTouch[] => {
+    const out: SimpleTouch[] = [];
+    for (let i = 0; i < tl.length; i++) {
+      const tt = tl.item(i);
+      if (tt) out.push({ id: tt.identifier, clientX: tt.clientX, clientY: tt.clientY });
+    }
+    return out;
+  };
+  const onTouchStart = (e: TouchEvent) => {
+    if (!stageRef.current || !videoElRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    touchCtrlRef.current?.onStart(
+      mapTouches(e.touches),
+      rect,
+      videoElRef.current.videoWidth || rect.width,
+      videoElRef.current.videoHeight || rect.height,
+    );
+  };
+  const onTouchMove = (e: TouchEvent) => {
+    if (!stageRef.current || !videoElRef.current) return;
+    e.preventDefault();
+    const rect = stageRef.current.getBoundingClientRect();
+    touchCtrlRef.current?.onMove(
+      mapTouches(e.touches),
+      rect,
+      videoElRef.current.videoWidth || rect.width,
+      videoElRef.current.videoHeight || rect.height,
+    );
+  };
+  const onTouchEnd = (e: TouchEvent) => {
+    touchCtrlRef.current?.onEnd(mapTouches(e.touches));
+  };
+
+  const isOpen = rtcState?.ctlState === 'open';
+  const vStats = rtcState?.videoStats;
+  const currentQualityOpt = QUALITY_OPTIONS.find((o) => o.id === quality) ?? QUALITY_OPTIONS[0];
+
+  let cursorPx: { x: number; y: number } | null = null;
+  if (virtualCursor.visible && stageRef.current && videoElRef.current) {
+    const rect = stageRef.current.getBoundingClientRect();
+    cursorPx = videoNormToStagePx(
+      virtualCursor.x,
+      virtualCursor.y,
+      rect.width,
+      rect.height,
+      videoElRef.current.videoWidth || rect.width,
+      videoElRef.current.videoHeight || rect.height,
+    );
+  }
+
+  return (
+    <div style={styles.root}>
+      {/* Hidden textarea for mobile Vietnamese Telex/VNI IME */}
+      {imeOpen && (
+        <textarea
+          ref={imeInputRef}
+          aria-label="Mobile keyboard input"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellcheck={false}
+          style={styles.hiddenIme}
+        />
+      )}
+
+      {/* Video Stage */}
+      <div
+        ref={stageRef}
+        style={styles.stage}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerMove={onPointerMove}
+        onPointerDown={onPointerDown}
+        onPointerUp={onPointerUp}
+        onWheel={onWheel}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchEnd}
+      >
+        <video
+          ref={videoElRef}
+          autoPlay
+          playsInline
+          muted
+          style={{
+            ...styles.video,
+            transform: `translate(${viewTransform.panX}px, ${viewTransform.panY}px) scale(${viewTransform.scale})`,
+            transformOrigin: '0 0',
+          }}
+        />
+        {cursorPx && (
+          <div style={{ ...styles.virtualCursor, left: `${cursorPx.x}px`, top: `${cursorPx.y}px` }} />
+        )}
+      </div>
+
+      {/* Connecting / Reconnecting banner */}
+      {(!isOpen || reconnecting) && (
+        <div style={styles.connectingBanner}>
+          {reconnecting ? t(settings.lang, 'reconnecting') : t(settings.lang, 'connecting')} ({host.name})
+        </div>
+      )}
+
+      {/* Toast */}
+      {toastMsg && <div style={styles.toast}>{toastMsg}</div>}
+
+      {/* Relay Consent Modal */}
+      {rtcState?.relayPrompt && (
+        <RelayConsentModal
+          prompt={rtcState.relayPrompt}
+          onApprove={() => rtcRef.current?.approveRelay()}
+          onCancel={() => rtcRef.current?.cancelRelay()}
+          onCopyDiagLog={async () => {
+            const txt = rtcRef.current?.formatDiagLog() ?? '';
+            try {
+              await navigator.clipboard.writeText(txt);
+              showToast('Đã copy log chẩn đoán');
+            } catch {
+              // ignore
+            }
+          }}
+        />
+      )}
+
+      {/* Quality Selector Popover */}
+      {qualityMenuOpen && (
+        <div style={styles.qualityBackdrop} onClick={() => setQualityMenuOpen(false)}>
+          <div style={styles.qualityPopover} onClick={(e) => e.stopPropagation()}>
+            <div style={{ fontWeight: 700, fontSize: '0.9rem', marginBottom: 8 }}>
+              {t(settings.lang, 'quality')}
+            </div>
+            {QUALITY_OPTIONS.map((opt) => {
+              const active = opt.id === quality;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  style={{
+                    ...styles.qualityItem,
+                    background: active ? '#1e3a8a' : '#0f172a',
+                    borderColor: active ? '#38bdf8' : '#334155',
+                  }}
+                  onClick={() => selectQuality(opt.id)}
+                >
+                  <div style={{ fontWeight: 600, fontSize: '0.86rem' }}>
+                    {settings.lang === 'en' ? opt.labelEn : opt.labelVi} {active ? '✓' : ''}
+                  </div>
+                  <div style={{ fontSize: '0.73rem', color: '#94a3b8', marginTop: 2 }}>
+                    {settings.lang === 'en' ? opt.descEn : opt.descVi}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Top Toolbar (single-row, safe-area aware) or Draggable FAB */}
+      {toolbarCollapsed ? (
+        <button
+          type="button"
+          style={{ ...styles.fab, left: `${fabPos.x}px`, top: `${fabPos.y}px` }}
+          onPointerDown={(e) => {
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            fabDragRef.current = {
+              active: true,
+              moved: false,
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: fabPos.x,
+              origY: fabPos.y,
+            };
+          }}
+          onPointerMove={(e) => {
+            if (!fabDragRef.current.active) return;
+            const dx = e.clientX - fabDragRef.current.startX;
+            const dy = e.clientY - fabDragRef.current.startY;
+            if (Math.hypot(dx, dy) > 6) fabDragRef.current.moved = true;
+            setFabPos({
+              x: Math.max(8, Math.min(window.innerWidth - 48, fabDragRef.current.origX + dx)),
+              y: Math.max(8, Math.min(window.innerHeight - 48, fabDragRef.current.origY + dy)),
+            });
+          }}
+          onPointerUp={() => {
+            const wasMoved = fabDragRef.current.moved;
+            fabDragRef.current.active = false;
+            if (!wasMoved) setToolbarCollapsed(false);
+          }}
+          title="Mở thanh công cụ"
+        >
+          ☰
+        </button>
+      ) : (
+        <div style={styles.toolbar}>
+          <span
+            style={{
+              ...styles.badge,
+              background: !isOpen ? '#334155' : rtcState?.isRelay ? '#854d0e' : '#14532d',
+              color: !isOpen ? '#e2e8f0' : rtcState?.isRelay ? '#fef08a' : '#86efac',
+            }}
+          >
+            {!isOpen ? '...' : rtcState?.isRelay ? 'TURN' : 'P2P'}
+          </span>
+
+          <button type="button" style={styles.tbBtn} onClick={cycleTouchMode}>
+            {touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom'}
+          </button>
+
+          <button
+            type="button"
+            style={{ ...styles.tbBtn, background: qualityMenuOpen ? '#0284c7' : '#334155' }}
+            onClick={() => setQualityMenuOpen((v) => !v)}
+          >
+            {settings.lang === 'en' ? currentQualityOpt.shortEn : currentQualityOpt.shortVi}
+          </button>
+
+          <button
+            type="button"
+            style={{ ...styles.tbBtn, background: imeOpen ? '#0284c7' : '#334155' }}
+            onClick={() => setImeOpen((v) => !v)}
+            title="Bàn phím"
+          >
+            ⌨
+          </button>
+
+          <button
+            type="button"
+            style={{ ...styles.tbBtn, background: showOverlay ? '#0284c7' : '#334155' }}
+            onClick={() => setShowOverlay((v) => !v)}
+            title="Thông số"
+          >
+            ⓘ
+          </button>
+
+          <button
+            type="button"
+            style={{ ...styles.tbBtn, background: latencyActive ? '#0284c7' : '#334155' }}
+            onClick={() => {
+              const next = !latencyActive;
+              setLatencyActive(next);
+              if (next) setShowOverlay(true);
+            }}
+            title="Đo độ trễ"
+          >
+            ⏱
+          </button>
+
+          <button type="button" style={styles.tbBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
+            ⛶
+          </button>
+
+          <button type="button" style={styles.tbBtn} onClick={() => setToolbarCollapsed(true)} title="Thu gọn">
+            ▴
+          </button>
+
+          <button
+            type="button"
+            style={{ ...styles.tbBtn, background: '#991b1b' }}
+            onClick={handleDisconnect}
+            title="Ngắt kết nối"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Mobile Special Keys Bar */}
+      {imeOpen && (
+        <div style={styles.keyBar}>
+          {STICKY_MODS.map((m) => (
+            <button
+              key={m.code}
+              type="button"
+              style={{
+                ...styles.keyChip,
+                background: stickyMods[m.code] ? '#2563eb' : '#1e293b',
+                borderColor: stickyMods[m.code] ? '#60a5fa' : '#475569',
+              }}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                toggleStickyMod(m.code);
+              }}
+            >
+              {m.label}
+            </button>
+          ))}
+          {SPECIAL_KEYS.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              style={styles.keyChip}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                handleSpecialKey(item);
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Stats Overlay */}
+      {showOverlay && (
+        <div style={styles.overlay}>
+          <div>
+            <strong>
+              {!isOpen
+                ? reconnecting
+                  ? t(settings.lang, 'reconnecting')
+                  : t(settings.lang, 'connecting')
+                : rtcState?.isRelay
+                  ? 'Đang qua trung gian (TURN)'
+                  : 'Trực tiếp (P2P)'}
+            </strong>
+            {' · '}
+            {vStats?.width ? `${vStats.width}×${vStats.height}` : 'đang chờ hình...'}
+          </div>
+          <div>
+            FPS: <strong>{vStats?.fps ?? 0}</strong>
+            {' · '}Bitrate: <strong>{vStats?.bitrateKbps ?? 0} kbps</strong>
+          </div>
+          <div>
+            RTT: <strong>{rtcState?.dcRttMs ?? '-'} ms</strong>
+            {' · '}Decode: <strong>{vStats?.avgDecodeMs ?? '-'} ms</strong>
+            {' · '}Dropped: <strong>{vStats?.framesDropped ?? 0}</strong>
+          </div>
+          <div>
+            Jitter buffer: <strong>{vStats?.jitterBufferMs ?? '-'} ms</strong>{' '}
+            (jitterBufferTarget:{' '}
+            {rtcState?.jitterBufferTargetSupported === null
+              ? '...'
+              : rtcState?.jitterBufferTargetSupported
+                ? 'hỗ trợ'
+                : 'không hỗ trợ'}
+            )
+          </div>
+          {rtcState?.hostStats && (
+            <div style={{ color: '#a5f3fc' }}>
+              Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms (
+              <strong>{rtcState.hostStats.backend || 'gdi'}</strong>) · conv{' '}
+              <strong>{rtcState.hostStats.convMs}</strong> ms · enc{' '}
+              <strong>{rtcState.hostStats.encMs}</strong> ms · fps chụp/mã hoá{' '}
+              <strong>
+                {rtcState.hostStats.capFps}/{rtcState.hostStats.encFps}
+              </strong>{' '}
+              · bỏ <strong>{rtcState.hostStats.dropped}</strong> · encoder{' '}
+              <strong>{rtcState.hostStats.encoder}</strong>
+            </div>
+          )}
+          {latencyActive && (
+            <div style={{ marginTop: 4, borderTop: '1px solid #334155', paddingTop: 4, color: '#38bdf8' }}>
+              Độ trễ thật (khứ hồi):{' '}
+              <strong>{latencyStats.current !== null ? `${latencyStats.current} ms` : 'đang đọc...'}</strong>
+              {latencyStats.samples > 0 && (
+                <span>
+                  {' '}
+                  (TB: {latencyStats.avg} | Min: {latencyStats.min} | Max: {latencyStats.max})
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const styles: Record<string, Record<string, string | number>> = {
+  root: {
+    position: 'fixed',
+    inset: 0,
+    background: '#000',
+    overflow: 'hidden',
+    userSelect: 'none',
+    WebkitUserSelect: 'none',
+    fontFamily: 'system-ui, -apple-system, sans-serif',
+  },
+  stage: {
+    position: 'fixed',
+    inset: 0,
+    overflow: 'hidden',
+    touchAction: 'none',
+    background: '#000',
+  },
+  video: {
+    width: '100%',
+    height: '100%',
+    objectFit: 'contain',
+    background: '#000',
+    display: 'block',
+    pointerEvents: 'none',
+  },
+  virtualCursor: {
+    position: 'fixed',
+    width: 14,
+    height: 14,
+    marginLeft: -7,
+    marginTop: -7,
+    borderRadius: '50%',
+    border: '2px solid #fff',
+    background: 'rgba(37, 99, 235, 0.78)',
+    boxShadow: '0 0 6px rgba(0,0,0,0.8)',
+    pointerEvents: 'none',
+    zIndex: 25,
+  },
+  hiddenIme: {
+    position: 'fixed',
+    top: -200,
+    left: 0,
+    width: 1,
+    height: 1,
+    opacity: 0.01,
+    fontSize: 16,
+  },
+  connectingBanner: {
+    position: 'fixed',
+    top: '50%',
+    left: '50%',
+    transform: 'translate(-50%, -50%)',
+    background: 'rgba(15, 23, 42, 0.88)',
+    border: '1px solid #334155',
+    color: '#e2e8f0',
+    padding: '10px 18px',
+    borderRadius: 12,
+    fontSize: '0.9rem',
+    zIndex: 30,
+    pointerEvents: 'none',
+  },
+  toolbar: {
+    position: 'fixed',
+    top: 'calc(env(safe-area-inset-top, 0px) + 8px)',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    display: 'flex',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 5,
+    maxWidth: 'calc(100vw - 16px)',
+    overflowX: 'auto',
+    background: 'rgba(15, 23, 42, 0.88)',
+    backdropFilter: 'blur(8px)',
+    padding: '5px 8px',
+    borderRadius: 999,
+    border: '1px solid #334155',
+    zIndex: 40,
+  },
+  badge: {
+    fontSize: '0.72rem',
+    fontWeight: 700,
+    padding: '3px 7px',
+    borderRadius: 999,
+    whiteSpace: 'nowrap',
+  },
+  tbBtn: {
+    padding: '6px 9px',
+    borderRadius: 999,
+    border: 'none',
+    background: '#334155',
+    color: '#f8fafc',
+    fontSize: '0.78rem',
+    fontWeight: 600,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+  },
+  fab: {
+    position: 'fixed',
+    width: 44,
+    height: 44,
+    borderRadius: '50%',
+    border: '1px solid #475569',
+    background: 'rgba(15, 23, 42, 0.88)',
+    color: '#f8fafc',
+    fontSize: '1.15rem',
+    cursor: 'grab',
+    zIndex: 40,
+    touchAction: 'none',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  keyBar: {
+    position: 'fixed',
+    left: 0,
+    right: 0,
+    bottom: 'env(safe-area-inset-bottom, 0px)',
+    display: 'flex',
+    flexWrap: 'nowrap',
+    overflowX: 'auto',
+    gap: 6,
+    padding: '8px 10px',
+    background: 'rgba(15, 23, 42, 0.94)',
+    borderTop: '1px solid #334155',
+    zIndex: 45,
+  },
+  keyChip: {
+    padding: '8px 11px',
+    borderRadius: 8,
+    border: '1px solid #475569',
+    background: '#1e293b',
+    color: '#f8fafc',
+    fontSize: '0.8rem',
+    fontWeight: 600,
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+    cursor: 'pointer',
+  },
+  overlay: {
+    position: 'fixed',
+    top: 'calc(env(safe-area-inset-top, 0px) + 56px)',
+    left: 'calc(env(safe-area-inset-left, 0px) + 12px)',
+    background: 'rgba(15, 23, 42, 0.85)',
+    border: '1px solid #334155',
+    borderRadius: 10,
+    padding: '8px 12px',
+    fontSize: '0.78rem',
+    lineHeight: 1.5,
+    color: '#e2e8f0',
+    zIndex: 35,
+    pointerEvents: 'none',
+    maxWidth: 'calc(100vw - 24px)',
+  },
+  toast: {
+    position: 'fixed',
+    bottom: 'calc(env(safe-area-inset-bottom, 0px) + 58px)',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    background: 'rgba(30, 41, 59, 0.95)',
+    border: '1px solid #475569',
+    color: '#f8fafc',
+    padding: '8px 14px',
+    borderRadius: 999,
+    fontSize: '0.82rem',
+    zIndex: 50,
+    whiteSpace: 'nowrap',
+    pointerEvents: 'none',
+  },
+  qualityBackdrop: {
+    position: 'fixed',
+    inset: 0,
+    background: 'rgba(0,0,0,0.45)',
+    zIndex: 55,
+    display: 'flex',
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    paddingTop: 'calc(env(safe-area-inset-top, 0px) + 58px)',
+  },
+  qualityPopover: {
+    width: 'min(320px, calc(100vw - 32px))',
+    background: '#1e293b',
+    border: '1px solid #475569',
+    borderRadius: 14,
+    padding: 12,
+    color: '#f8fafc',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+  },
+  qualityItem: {
+    textAlign: 'left',
+    padding: '10px 12px',
+    borderRadius: 10,
+    border: '1px solid #334155',
+    color: '#f8fafc',
+    cursor: 'pointer',
+  },
+};
