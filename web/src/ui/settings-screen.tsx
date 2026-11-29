@@ -1,13 +1,9 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import type { DeviceIdentity } from '../crypto/identity';
-import type { SavedHost } from '../crypto/store';
+import { useState } from 'preact/hooks';
 import { type Lang, t } from '../features/i18n';
+import { QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
 import { APP_VERSION, type AppSettings, type DefaultTouchPref, defaultSettings } from '../features/settings';
-import { type InviteResult, type RemoteTrustedPeer, RtcClient } from '../rtc/session';
 
 export interface SettingsScreenProps {
-  identity: DeviceIdentity | null;
-  hosts: SavedHost[];
   settings: AppSettings;
   signalConnectedCount: number;
   signalTotalCount: number;
@@ -15,8 +11,6 @@ export interface SettingsScreenProps {
 }
 
 export function SettingsScreen({
-  identity,
-  hosts,
   settings,
   signalConnectedCount,
   signalTotalCount,
@@ -26,75 +20,8 @@ export function SettingsScreen({
   const [mqttText, setMqttText] = useState(() => settings.mqttBrokers.join('\n'));
   const [savedNotice, setSavedNotice] = useState(false);
 
-  // B6: Quick-connect management for Invite & Paired Devices
-  const [manageHostPub, setManageHostPub] = useState(() => hosts[0]?.hostSignPub ?? '');
-  const [manageBusy, setManageBusy] = useState(false);
-  const [manageError, setManageError] = useState('');
-  const [inviteRes, setInviteRes] = useState<InviteResult | null>(null);
-  const [inviteCopied, setInviteCopied] = useState(false);
-  const [peersData, setPeersData] = useState<{ selfPub: string; peers: RemoteTrustedPeer[] } | null>(null);
-  const quickClientRef = useRef<RtcClient | null>(null);
-
-  useEffect(() => {
-    if (!manageHostPub && hosts.length > 0) {
-      setManageHostPub(hosts[0].hostSignPub);
-    }
-  }, [hosts]);
-
-  useEffect(() => {
-    return () => {
-      quickClientRef.current?.stop();
-      quickClientRef.current = null;
-    };
-  }, []);
-
   const patch = (partial: Partial<AppSettings>) => {
     onUpdate({ ...settings, ...partial });
-  };
-
-  const runQuickAction = (action: 'invite' | 'peers' | 'revoke', revokePub?: string) => {
-    const host = hosts.find((h) => h.hostSignPub === manageHostPub);
-    if (!identity || !host) return;
-    setManageBusy(true);
-    setManageError('');
-    quickClientRef.current?.stop();
-
-    let sent = false;
-    const client = new RtcClient({
-      identity,
-      host,
-      nostrRelays: settings.nostrRelays,
-      mqttBrokers: settings.mqttBrokers,
-      wantVideo: false,
-      onInvited: (res) => {
-        setInviteRes(res);
-        setManageBusy(false);
-        client.stop();
-        quickClientRef.current = null;
-      },
-      onPeersList: (data) => {
-        setPeersData(data);
-        setManageBusy(false);
-        client.stop();
-        quickClientRef.current = null;
-      },
-      onStateChange: (st) => {
-        if (st.ctlState === 'open' && !sent) {
-          sent = true;
-          if (action === 'invite') client.requestInvite();
-          else if (action === 'peers') client.requestPeersList();
-          else if (action === 'revoke' && revokePub) client.revokePeer(revokePub);
-        } else if (st.connectPhase === 'failed') {
-          setManageError(st.errorMessage ?? 'Không kết nối được tới máy Windows.');
-          setManageBusy(false);
-          client.stop();
-          quickClientRef.current = null;
-        }
-      },
-      onLog: () => {},
-    });
-    quickClientRef.current = client;
-    client.start();
   };
 
   const handleSaveRelays = () => {
@@ -128,137 +55,6 @@ export function SettingsScreen({
     <div style={styles.wrap}>
       <h2 style={styles.h2}>{t(settings.lang, 'settingsTitle')}</h2>
 
-      {/* B6: Invite New Device & Manage Paired Devices */}
-      {hosts.length > 0 && (
-        <div style={styles.card}>
-          <div style={styles.sectionTitle}>🔐 {t(settings.lang, 'inviteTitle')}</div>
-          <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginBottom: 8 }}>
-            {t(settings.lang, 'inviteDesc')}
-          </div>
-          <select
-            style={{ ...styles.select, marginBottom: 10 }}
-            value={manageHostPub}
-            onChange={(e) => {
-              setManageHostPub((e.target as HTMLSelectElement).value);
-              setInviteRes(null);
-              setPeersData(null);
-              setManageError('');
-            }}
-          >
-            {hosts.map((h) => (
-              <option key={h.hostSignPub} value={h.hostSignPub}>
-                {h.name} ({h.hostId})
-              </option>
-            ))}
-          </select>
-
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              style={styles.primaryBtn}
-              disabled={manageBusy}
-              onClick={() => runQuickAction('invite')}
-            >
-              {manageBusy ? t(settings.lang, 'inviteGenerating') : t(settings.lang, 'inviteGenBtn')}
-            </button>
-            <button
-              type="button"
-              style={styles.secondaryBtn}
-              disabled={manageBusy}
-              onClick={() => runQuickAction('peers')}
-            >
-              {t(settings.lang, 'peersLoadBtn')}
-            </button>
-          </div>
-
-          {manageError && <div style={styles.errBox}>{manageError}</div>}
-
-          {inviteRes?.ok && inviteRes.code && (
-            <div style={styles.inviteBox}>
-              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginBottom: 6 }}>
-                Mã mời dùng 1 lần (hết hạn lúc{' '}
-                {inviteRes.exp ? new Date(inviteRes.exp * 1000).toLocaleTimeString() : '+10 phút'}):
-              </div>
-              <textarea
-                readOnly
-                rows={3}
-                style={{ ...styles.textarea, fontSize: '0.75rem' }}
-                value={inviteRes.code}
-              />
-              <button
-                type="button"
-                style={{ ...styles.secondaryBtn, marginTop: 8, width: '100%' }}
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(inviteRes.code!);
-                    setInviteCopied(true);
-                    setTimeout(() => setInviteCopied(false), 2000);
-                  } catch {
-                    // ignore
-                  }
-                }}
-              >
-                {inviteCopied ? `✓ ${t(settings.lang, 'inviteCopied')}` : t(settings.lang, 'inviteCopyCode')}
-              </button>
-            </div>
-          )}
-
-          {peersData && (
-            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ fontSize: '0.84rem', fontWeight: 700 }}>{t(settings.lang, 'peersTitle')}</div>
-              {peersData.peers.length === 0 ? (
-                <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>{t(settings.lang, 'peersEmpty')}</div>
-              ) : (
-                peersData.peers.map((p) => {
-                  const isSelf = p.signPub === peersData.selfPub;
-                  return (
-                    <div key={p.signPub} style={styles.peerRow}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: '0.86rem' }}>
-                          {p.deviceName || 'Thiết bị'}{' '}
-                          {isSelf && (
-                            <span style={{ color: '#4ade80', fontSize: '0.74rem' }}>
-                              ({t(settings.lang, 'peersThisDevice')})
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
-                          {p.pairedAt ? new Date(p.pairedAt).toLocaleDateString() : ''}
-                        </div>
-                      </div>
-                      {!isSelf && (
-                        <button
-                          type="button"
-                          style={styles.revokeBtn}
-                          disabled={manageBusy}
-                          onClick={() => runQuickAction('revoke', p.signPub)}
-                        >
-                          {t(settings.lang, 'peersRevoke')}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Default Touch Mode */}
-      <div style={styles.card}>
-        <div style={styles.sectionTitle}>{t(settings.lang, 'touchDefaultTitle')}</div>
-        <select
-          style={styles.select}
-          value={settings.defaultTouchMode}
-          onChange={(e) => patch({ defaultTouchMode: (e.target as HTMLSelectElement).value as DefaultTouchPref })}
-        >
-          <option value="auto">{t(settings.lang, 'touchAuto')}</option>
-          <option value="trackpad">{t(settings.lang, 'touchPad')}</option>
-          <option value="direct">{t(settings.lang, 'touchDirect')}</option>
-        </select>
-      </div>
-
       {/* Language */}
       <div style={styles.card}>
         <div style={styles.sectionTitle}>{t(settings.lang, 'langTitle')}</div>
@@ -280,70 +76,141 @@ export function SettingsScreen({
         </div>
       </div>
 
-      {/* Relays & Brokers */}
+      {/* Default Touch Mode */}
+      <div style={styles.card}>
+        <div style={styles.sectionTitle}>{t(settings.lang, 'touchDefaultTitle')}</div>
+        <select
+          style={styles.select}
+          value={settings.defaultTouchMode}
+          onChange={(e) => patch({ defaultTouchMode: (e.target as HTMLSelectElement).value as DefaultTouchPref })}
+        >
+          <option value="auto">{t(settings.lang, 'touchAuto')}</option>
+          <option value="trackpad">{t(settings.lang, 'touchPad')}</option>
+          <option value="direct">{t(settings.lang, 'touchDirect')}</option>
+        </select>
+      </div>
+
+      {/* Default Quality */}
       <div style={styles.card}>
         <div style={styles.sectionTitle}>
-          {t(settings.lang, 'signalListTitle')} ({signalConnectedCount}/{signalTotalCount})
+          {settings.lang === 'en' ? 'Default Quality' : 'Chất lượng mặc định'}
         </div>
-        <label style={styles.label}>{t(settings.lang, 'nostrLabel')}</label>
-        <textarea
-          rows={4}
-          style={styles.textarea}
-          value={nostrText}
-          onInput={(e) => setNostrText((e.target as HTMLTextAreaElement).value)}
-        />
-        <label style={styles.label}>{t(settings.lang, 'mqttLabel')}</label>
-        <textarea
-          rows={3}
-          style={styles.textarea}
-          value={mqttText}
-          onInput={(e) => setMqttText((e.target as HTMLTextAreaElement).value)}
-        />
-        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-          <button type="button" style={styles.primaryBtn} onClick={handleSaveRelays}>
-            {savedNotice ? '✓' : t(settings.lang, 'saveRelays')}
-          </button>
-          <button type="button" style={styles.secondaryBtn} onClick={handleResetRelays}>
-            {t(settings.lang, 'resetDefaults')}
-          </button>
-        </div>
+        <select
+          style={styles.select}
+          value={settings.qualityPreset}
+          onChange={(e) => patch({ qualityPreset: (e.target as HTMLSelectElement).value as QualityPreset })}
+        >
+          {QUALITY_OPTIONS.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {settings.lang === 'en' ? opt.labelEn : opt.labelVi}
+            </option>
+          ))}
+        </select>
       </div>
 
-      {/* Diagnostics */}
-      <div style={styles.card}>
-        <div style={styles.sectionTitle}>{t(settings.lang, 'diagTitle')}</div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <a href="./debug-signal.html" style={styles.linkBtn}>
-            📡 {t(settings.lang, 'diagSignal')} →
-          </a>
-          <a href="./debug-rtc.html" style={styles.linkBtn}>
-            🌐 {t(settings.lang, 'diagRtc')} →
-          </a>
-        </div>
-      </div>
+      {/* Advanced (collapsed by default) */}
+      <details style={styles.card}>
+        <summary style={styles.advSummary}>
+          {settings.lang === 'en' ? 'Advanced' : 'Nâng cao'}
+        </summary>
 
-      {/* Version */}
-      <div style={styles.versionRow}>
-        <span>{t(settings.lang, 'versionLabel')}</span>
-        <strong>MiniRemote v{APP_VERSION}</strong>
-      </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 14 }}>
+          {/* Touch Debug Toggle */}
+          <label style={styles.toggleRow}>
+            <span>{settings.lang === 'en' ? 'Show touch points (debug)' : 'Hiện điểm chạm (debug xoay)'}</span>
+            <input
+              type="checkbox"
+              checked={settings.showTouchDebug}
+              onChange={(e) => patch({ showTouchDebug: (e.target as HTMLInputElement).checked })}
+              style={{ width: 20, height: 20 }}
+            />
+          </label>
+
+          {/* Relays & Brokers */}
+          <div>
+            <div style={styles.sectionTitle}>
+              {t(settings.lang, 'signalListTitle')} ({signalConnectedCount}/{signalTotalCount})
+            </div>
+            <label style={styles.label}>{t(settings.lang, 'nostrLabel')}</label>
+            <textarea
+              rows={4}
+              style={styles.textarea}
+              value={nostrText}
+              onInput={(e) => setNostrText((e.target as HTMLTextAreaElement).value)}
+            />
+            <label style={styles.label}>{t(settings.lang, 'mqttLabel')}</label>
+            <textarea
+              rows={3}
+              style={styles.textarea}
+              value={mqttText}
+              onInput={(e) => setMqttText((e.target as HTMLTextAreaElement).value)}
+            />
+            <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+              <button type="button" style={styles.primaryBtn} onClick={handleSaveRelays}>
+                {savedNotice ? '✓' : t(settings.lang, 'saveRelays')}
+              </button>
+              <button type="button" style={styles.secondaryBtn} onClick={handleResetRelays}>
+                {t(settings.lang, 'resetDefaults')}
+              </button>
+            </div>
+          </div>
+
+          {/* Diagnostics */}
+          <div>
+            <div style={styles.sectionTitle}>{t(settings.lang, 'diagTitle')}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <a href="./debug-signal.html" style={styles.linkBtn}>
+                📡 {t(settings.lang, 'diagSignal')} →
+              </a>
+              <a href="./debug-rtc.html" style={styles.linkBtn}>
+                🌐 {t(settings.lang, 'diagRtc')} →
+              </a>
+            </div>
+          </div>
+
+          {/* Version */}
+          <div style={styles.versionRow}>
+            <span>{t(settings.lang, 'versionLabel')}</span>
+            <strong>MiniRemote v{APP_VERSION}</strong>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }
 
 const styles: Record<string, Record<string, string | number>> = {
-  wrap: { display: 'flex', flexDirection: 'column', gap: 12 },
+  wrap: { display: 'flex', flexDirection: 'column', gap: 14 },
   h2: { margin: 0, fontSize: '1.15rem', fontWeight: 700 },
   card: {
     background: '#1e293b',
     border: '1px solid #334155',
     borderRadius: 14,
-    padding: 14,
+    padding: 16,
     display: 'flex',
     flexDirection: 'column',
   },
+  advSummary: {
+    cursor: 'pointer',
+    fontWeight: 700,
+    fontSize: '0.94rem',
+    color: '#cbd5e1',
+    userSelect: 'none',
+  },
+  toggleRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    padding: '10px 12px',
+    borderRadius: 10,
+    background: '#0f172a',
+    border: '1px solid #334155',
+    fontSize: '0.9rem',
+    cursor: 'pointer',
+  },
   sectionTitle: { fontSize: '0.9rem', fontWeight: 700, marginBottom: 8, color: '#f8fafc' },
-  label: { fontSize: '0.8rem', color: '#94a3b8', marginTop: 8, marginBottom: 4 },
+  label: { display: 'block', fontSize: '0.8rem', color: '#94a3b8', marginTop: 8, marginBottom: 4 },
   select: {
     width: '100%',
     minHeight: 44,
@@ -413,44 +280,8 @@ const styles: Record<string, Record<string, string | number>> = {
   versionRow: {
     display: 'flex',
     justifyContent: 'space-between',
-    padding: '10px 4px',
+    padding: '6px 2px',
     fontSize: '0.84rem',
     color: '#94a3b8',
-  },
-  errBox: {
-    marginTop: 10,
-    padding: 10,
-    borderRadius: 8,
-    background: '#450a0a',
-    border: '1px solid #991b1b',
-    color: '#fecaca',
-    fontSize: '0.82rem',
-  },
-  inviteBox: {
-    marginTop: 10,
-    padding: 10,
-    borderRadius: 10,
-    background: '#0f172a',
-    border: '1px solid #1d4ed8',
-  },
-  peerRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    padding: '8px 10px',
-    borderRadius: 10,
-    background: '#0f172a',
-    border: '1px solid #334155',
-  },
-  revokeBtn: {
-    padding: '6px 10px',
-    borderRadius: 8,
-    border: '1px solid #991b1b',
-    background: '#450a0a',
-    color: '#fecaca',
-    fontSize: '0.78rem',
-    fontWeight: 600,
-    cursor: 'pointer',
   },
 };

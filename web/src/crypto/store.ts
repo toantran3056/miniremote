@@ -1,3 +1,4 @@
+import type { QualityPreset } from '../features/quality';
 import { fromHex, toHex } from './encoding';
 import { type DeviceIdentity, generateIdentity, identityFromSeeds } from './identity';
 
@@ -13,6 +14,7 @@ export interface SavedHost {
   name: string;
   pairedAt: number;
   lastConnectedAt?: number;
+  qualityPreset?: QualityPreset;
 }
 
 interface StoredIdentityRecord {

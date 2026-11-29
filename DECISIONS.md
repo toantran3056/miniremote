@@ -154,3 +154,17 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 4. **Bảo mật Host (DPAPI + ACL + Tray + LocalUI):**
    - Khoá Host lưu bằng Windows DPAPI (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE`) trong `identity.dpapi` với ACL chỉ cấp cho `SYSTEM`, `Administrators` và user hiện tại; tự động chuyển đổi `identity.json` cũ sang `identity.dpapi` rồi xoá file plaintext cũ.
    - Tray icon viết bằng Win32 API thuần (`Shell_NotifyIconW`, không phụ thuộc thư viện ngoài), mở `localui` (`127.0.0.1:<random-port>/?token=<random>`) có kiểm tra `Host` header (chống DNS rebinding), `Origin` và token (403 nếu sai).
+
+---
+
+## 2026-11-29 — Quyết định Phase 6.1 (Sửa Jitter Buffer > 1s, Cache Encoder, Preset 60fps & Tinh gọn UI)
+
+1. **Bỏ kẹp trên `Duration` RTP + giữ nhịp 1 giây khi màn hình tĩnh (`host/internal/peer/streamer.go`):**
+   - Nguyên nhân jitter buffer vọt > 1300 ms ở Phase 6: kẹp trên `Duration <= 100ms` khiến khi màn hình tĩnh > 500ms, RTP timestamp chạy chậm hơn wall-clock → bộ thu ước lượng jitter tăng vọt và bộ giải mã "ngủ quên".
+   - Khắc phục: bỏ hoàn toàn chặn trên (`ComputeSampleDuration` dùng đúng khoảng cách wall-clock thực, chỉ giữ sàn `1ms`), gửi 1 P-frame giữ nhịp rất nhỏ mỗi 1 giây khi màn hình đứng yên, và phía Controller tự hồi phục (`jitterBufferTarget = 0` + xin keyframe sau 2s > 150ms; ICE restart nếu kéo dài 6s).
+2. **Lưu kết quả benchmark encoder vào `config.json`:**
+   - Benchmark 1 lần đầu (4 frame sau 1 frame warmup) rồi lưu `encoder.preferred` + `encoder.reason` vào `config.json` để mọi phiên sau chọn nhất quán (không còn lúc QSV HW lúc OpenH264 SW) và hiện rõ lý do trên overlay.
+3. **Bộ preset tốc độ cao & mặc định 720p60 trên điện thoại:**
+   - Đổi thành 5 mức: `Siêu nhanh (540p60)`, `Nhanh (720p60)` (mặc định điện thoại), `Cân bằng (900p45)`, `Nét (1080p30)`, `Tự động` (chọn theo kích thước màn hình), lưu riêng cho từng máy trong IndexedDB. Giảm DXGI grab timeout xuống `8ms` khi target ≥ 45 fps.
+4. **Chống lệch điểm chạm sau xoay trên iPhone PWA:**
+   - Khoá `body.mr-viewing` (`position: fixed; inset: 0; height: 100dvh; overflow: hidden`), gọi `window.scrollTo(0, 0)` sau xoay, portal thanh lệnh & nút `☰` trực tiếp ra `document.body` (không nằm trong phần tử có `transform`/`filter`), và bổ sung chế độ debug **"Hiện điểm chạm"** trong `Cài đặt › Nâng cao`.

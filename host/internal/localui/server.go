@@ -27,6 +27,7 @@ type Backend struct {
 	RecentLogs    func() []string
 	CreatePair    func() (code string, exp int64, err error)
 	RevokePeer    func(signPub string) error
+	RenamePeer    func(signPub, newName string) error
 	DisconnectNow func()
 	RenameHost    func(newName string) error
 }
@@ -64,6 +65,7 @@ func Start(backend Backend) (*Server, error) {
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/pair", s.handlePair)
 	mux.HandleFunc("/api/revoke", s.handleRevoke)
+	mux.HandleFunc("/api/peer-rename", s.handlePeerRename)
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
 	mux.HandleFunc("/api/rename", s.handleRename)
 
@@ -144,12 +146,34 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	svg, _ := renderQRSVG(code)
+	svg, _ := RenderQRSVG(code)
 	writeJSON(w, map[string]any{
 		"code":  code,
 		"exp":   exp,
 		"qrSvg": svg,
 	})
+}
+
+func (s *Server) handlePeerRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		SignPub string `json:"signPub"`
+		Name    string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SignPub == "" || strings.TrimSpace(body.Name) == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if s.backend.RenamePeer != nil {
+		if err := s.backend.RenamePeer(body.SignPub, strings.TrimSpace(body.Name)); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +228,8 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func renderQRSVG(text string) (string, error) {
+// RenderQRSVG generates an inline SVG QR code for text using rsc.io/qr.
+func RenderQRSVG(text string) (string, error) {
 	code, err := qr.Encode(text, qr.L)
 	if err != nil {
 		return "", err
@@ -300,6 +325,11 @@ async function api(path, method='GET', body=null){
   if(!res.ok) throw new Error(await res.text());
   return res.json();
 }
+function fmtTs(v){
+  if(!v) return '';
+  const ms = v < 1e12 ? v * 1000 : v;
+  return new Date(ms).toLocaleString();
+}
 async function refresh(){
   const st = await api('/api/status');
   document.getElementById('hostId').textContent = st.hostId;
@@ -319,14 +349,20 @@ async function refresh(){
     pl.innerHTML = 'Chưa có thiết bị nào được ghép nối.';
   } else {
     pl.innerHTML = st.peers.map(p => {
-      const paired = p.pairedAt ? new Date(p.pairedAt*1000).toLocaleString() : '-';
-      const last = p.lastConnectedAt ? new Date(p.lastConnectedAt*1000).toLocaleString() : 'Chưa kết nối';
+      const paired = fmtTs(p.pairedAt) || '-';
+      const last = fmtTs(p.lastConnectedAt) || 'Chưa kết nối';
       const inv = p.invitedBy ? (' · Mời bởi: ' + p.invitedBy) : '';
-      return '<div class="peer"><div><strong>' + esc(p.deviceName||'Thiết bị') + '</strong><div class="mono">Ghép: ' + paired + ' · Gần nhất: ' + last + esc(inv) + '</div></div><button class="danger" onclick="revokePeer(\'' + esc(p.signPub) + '\')">Thu hồi</button></div>';
+      return '<div class="peer"><div><strong>' + esc(p.deviceName||'Thiết bị') + '</strong><div class="mono">Ghép: ' + paired + ' · Gần nhất: ' + last + esc(inv) + '</div></div><div class="row"><button class="sec" onclick="renamePeer(\'' + esc(p.signPub) + '\',\'' + esc(p.deviceName||'') + '\')">Đổi tên</button><button class="danger" onclick="revokePeer(\'' + esc(p.signPub) + '\')">Thu hồi</button></div></div>';
     }).join('');
   }
   const lb = document.getElementById('logsBox');
   lb.textContent = (st.logs && st.logs.length) ? st.logs.join('\n') : 'Chưa có nhật ký phiên.';
+}
+async function renamePeer(pub, cur){
+  const name = prompt('Nhập tên mới cho thiết bị:', cur);
+  if(!name || !name.trim()) return;
+  await api('/api/peer-rename','POST',{signPub: pub, name: name.trim()});
+  refresh();
 }
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 async function createPair(){

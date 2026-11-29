@@ -3,9 +3,10 @@ import { toBase64Url, utf8ToBytes } from '../crypto/encoding';
 import { decodePairingCode, generateIdentity, hostIdFromPub } from '../crypto/identity';
 import { deleteHost, listSavedHosts, renameHost, type SavedHost, saveHost } from '../crypto/store';
 import { sealEnvelope } from '../signal/envelope';
+import { formatUnixTimestamp, suggestDeviceName } from './device-name';
 import { clampFabPosition } from './layout';
 import { PRESENCE_OFFLINE_MS, PresenceTracker, verifyPresenceEnvelope } from './presence';
-import { buildQualityCommand, isQualityPreset, QUALITY_OPTIONS } from './quality';
+import { buildQualityCommand, isQualityPreset, QUALITY_OPTIONS, resolveEffectiveQuality } from './quality';
 
 // Minimal in-memory IndexedDB mock so store.ts CRUD can be tested in Node Vitest.
 function installMemoryIndexedDB(): void {
@@ -156,13 +157,34 @@ describe('Pairing code mr1:... parsing', () => {
 });
 
 describe('Quality preset switching', () => {
-  it('validates all 4 presets and builds ctl commands', () => {
-    expect(QUALITY_OPTIONS.map((o) => o.id)).toEqual(['auto', 'smooth', 'sharp', 'saver']);
+  it('validates all 5 presets and resolves auto by screen size', () => {
+    expect(QUALITY_OPTIONS.map((o) => o.id)).toEqual(['auto', 'ultra', 'fast', 'balanced', 'sharp']);
     for (const opt of QUALITY_OPTIONS) {
       expect(isQualityPreset(opt.id)).toBe(true);
-      expect(buildQualityCommand(opt.id)).toEqual({ t: 'quality', preset: opt.id });
     }
-    expect(isQualityPreset('ultra')).toBe(false);
+    expect(resolveEffectiveQuality('auto', 390)).toBe('fast');
+    expect(resolveEffectiveQuality('auto', 820)).toBe('balanced');
+    expect(resolveEffectiveQuality('auto', 1440)).toBe('sharp');
+    expect(buildQualityCommand('fast')).toEqual({ t: 'quality', preset: 'fast' });
+    expect(isQualityPreset('bogus')).toBe(false);
+  });
+});
+
+describe('Device naming & Unix timestamp formatting (Phase 6.1)', () => {
+  it('suggests clear device names from userAgent and standalone flag', () => {
+    const iphoneUA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
+    expect(suggestDeviceName(iphoneUA, true)).toBe('iPhone – PWA');
+    expect(suggestDeviceName(iphoneUA, false)).toBe('iPhone – Safari');
+
+    const winEdgeUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0';
+    expect(suggestDeviceName(winEdgeUA, false)).toBe('Windows – Edge');
+  });
+
+  it('formats Unix seconds without 1970 bug', () => {
+    const sec2026 = 1795950000; // Nov 2026 in seconds
+    const out = formatUnixTimestamp(sec2026, 'vi');
+    expect(out).toContain('2026');
+    expect(out).not.toContain('1970');
   });
 });
 

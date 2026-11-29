@@ -41,10 +41,17 @@ type NetworkConfig struct {
 	ICEPort          int      `json:"icePort,omitempty"`
 }
 
+type EncoderConfig struct {
+	Preferred string  `json:"preferred,omitempty"` // "mf-hw" or "openh264"
+	Reason    string  `json:"reason,omitempty"`
+	BenchMs   float64 `json:"benchMs,omitempty"`
+}
+
 type Config struct {
 	HostName string        `json:"hostName,omitempty"`
 	Signal   SignalConfig  `json:"signal,omitempty"`
 	Network  NetworkConfig `json:"network,omitempty"`
+	Encoder  EncoderConfig `json:"encoder,omitempty"`
 }
 
 // DefaultConfig returns a Config populated with safe defaults.
@@ -95,6 +102,9 @@ func LoadConfig(dir string) (*Config, error) {
 	}
 	if loaded.Network.ICEPort >= 40000 && loaded.Network.ICEPort <= 60000 {
 		cfg.Network.ICEPort = loaded.Network.ICEPort
+	}
+	if loaded.Encoder.Preferred != "" {
+		cfg.Encoder = loaded.Encoder
 	}
 	return cfg, nil
 }
@@ -169,6 +179,28 @@ func SaveHostName(dir, hostName string) error {
 		_ = json.Unmarshal(b, &rawMap)
 	}
 	rawMap["hostName"] = hostName
+	out, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// SaveEncoderChoice persists the startup encoder benchmark decision into config.json.
+func SaveEncoderChoice(dir string, ec EncoderConfig) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	p := ConfigPath(dir)
+	rawMap := map[string]any{}
+	if b, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(b, &rawMap)
+	}
+	rawMap["encoder"] = ec
 	out, err := json.MarshalIndent(rawMap, "", "  ")
 	if err != nil {
 		return err

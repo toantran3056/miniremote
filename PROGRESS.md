@@ -1,7 +1,7 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** **Phần A (Sửa lỗi xoay màn hình, Bỏ TURN, Kết nối P2P bền) + Phần B (Phase 6 — Ghép nối & Bảo mật)** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase hiện tại:** **Phase 6.1 — Sửa Jitter Buffer > 1s, Cache Encoder, Preset 60fps, Fix xoay iOS & Tinh gọn UI** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
 - **Phase tiếp theo:** Phase 7 — Clipboard & truyền file (chưa bắt đầu)
 
 ---
@@ -106,4 +106,19 @@
 **Kết quả kiểm tra tự động (Phần A + Phase 6):**
 - `go test -v ./...`: **PASS** cả 8 package (`capture`, `config` gồm `TestDPAPIEncryptDecryptAndLegacyMigration` & `TestLegacyConfigIgnoresTurnField`, `encode`, `input`, `localui` gồm `TestLocalUISecurityAndEndpoints`, `netmap`, `peer`, `signal` gồm `TestStrangerRevokedReplayAndRateLimit`).
 - `npm.cmd test` (Vitest): **PASS** (17/17 tests, gồm `Rotation & FAB clamping (A1)`).
+- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` PWA).
+
+---
+
+## Phase 6.1 — Sửa Jitter Buffer > 1s, Cache Encoder, Preset 60fps & Tinh gọn UI (2026-11-29)
+- **Sửa Jitter Buffer > 1s:** Bỏ kẹp trên `100ms` ở `host/internal/peer/streamer.go` (`ComputeSampleDuration` dùng đúng wall-clock thực, thêm `TestSparseFrameRTPTimestampDuration` kiểm chứng 1 fps / 0.2 fps / 5s); thêm P-frame giữ nhịp mỗi 1 giây khi màn hình đứng yên; Controller tự hồi phục khi jitter buffer > 150 ms trong 2 giây liên tiếp (hiển thị số lần tự hồi phục trên overlay).
+- **Nhất quán encoder:** Lưu kết quả benchmark (`preferred` + `reason`) vào `config.json` qua `NewBestEncoderWithCache` + `SaveEncoderChoice`; hiển thị lý do chọn encoder trên overlay.
+- **Preset tốc độ cao:** `Siêu nhanh (540p60)`, `Nhanh (720p60)` (mặc định điện thoại), `Cân bằng (900p45)`, `Nét (1080p30)`, `Tự động` (chọn theo màn hình Controller), lưu riêng từng máy trong IndexedDB; giảm DXGI grab timeout xuống `8ms` cho 60 fps.
+- **Chống lệch chạm khi xoay iPhone PWA:** `body.mr-viewing` (`position: fixed; inset: 0; height: 100dvh; overflow: hidden`) + `window.scrollTo(0, 0)` sau xoay + portal toolbar/`☰` trực tiếp ra `document.body`; thêm công tắc **"Hiện điểm chạm"** trong `Cài đặt › Nâng cao`.
+- **Phím tắt & Mời thiết bị & Danh sách thiết bị tin cậy:** Thêm `Ctrl+Shift+Esc` (mở Task Manager) vào thanh phím đặc biệt; mã mời hiện **QR SVG + mã chữ + nút Chia sẻ (`navigator.share`) + Copy + giải thích**; sửa lỗi ngày `22/1/1970` (chuyển giây → ms bằng `formatUnixTimestamp` trên cả Controller & `localui`); tự gợi ý tên thiết bị rõ ràng (`iPhone – PWA`, `Windows – Edge`...) cho sửa khi ghép nối và đổi tên sau; hiển thị "Lần kết nối cuối".
+- **Tinh gọn giao diện:** Tiêu đề `"MiniRemote"`, cột desktop tối đa `560px`, chuyển **Mời thiết bị mới** & **Thiết bị được phép** vào menu `⋯` của từng máy; Cài đặt chỉ còn Ngôn ngữ, Chế độ chuột, Chất lượng mặc định + mục **Nâng cao** thu gọn mặc định.
+
+**Kết quả kiểm tra tự động Phase 6.1:**
+- `go test -v ./...`: **PASS** cả 8 package (thêm `TestSparseFrameRTPTimestampDuration`).
+- `npm.cmd test` (Vitest): **PASS** (19/19 tests, thêm test preset 60fps, `suggestDeviceName`, `formatUnixTimestamp`).
 - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` PWA).

@@ -168,28 +168,75 @@ func (e *MFHardwareEncoder) Close() error {
 	return nil
 }
 
-// NewBestEncoder tries Media Foundation Hardware H.264 first (with self-test and
-// a 3-frame latency check < 15 ms/frame); falls back to 4-slice OpenH264 if HW is
-// unavailable or slower than real-time budget on CPU-memory upload.
-func NewBestEncoder(cfg Config) (Encoder, error) {
+// EncoderChoice records the benchmark decision so encoder selection is consistent across sessions.
+type EncoderChoice struct {
+	Preferred string  // "mf-hw" or "openh264"
+	Reason    string
+	BenchMs   float64
+}
+
+// NewBestEncoderWithCache uses the cached encoder choice if available; otherwise runs a
+// one-time benchmark and returns both the opened encoder and the decision to persist.
+func NewBestEncoderWithCache(cfg Config, cached EncoderChoice) (Encoder, EncoderChoice, error) {
+	if cached.Preferred == "mf-hw" {
+		if hw, err := NewMFHardwareEncoder(cfg); err == nil {
+			return hw, cached, nil
+		}
+		sw, err := NewOpenH264Encoder(cfg)
+		return sw, EncoderChoice{Preferred: "openh264", Reason: "HW lỗi khởi tạo -> OpenH264"}, err
+	}
+	if cached.Preferred == "openh264" {
+		sw, err := NewOpenH264Encoder(cfg)
+		return sw, cached, err
+	}
+
+	// First-run benchmark: try Media Foundation Hardware H.264 with 4-frame average (discarding frame 0 warmup)
 	if hw, err := NewMFHardwareEncoder(cfg); err == nil {
 		w, h := EvenDim(cfg.Width), EvenDim(cfg.Height)
 		probe := make([]byte, I420Size(w, h))
 		for i := w * h; i < len(probe); i++ {
 			probe[i] = 128
 		}
+		// Warmup frame
+		_, _, _ = hw.Encode(probe, 0)
+		const runs = 4
 		t0 := time.Now()
-		for i := 0; i < 3; i++ {
+		for i := 0; i < runs; i++ {
 			probe[i*13] = byte(i + 1)
-			_, _, _ = hw.Encode(probe, int64((i+2)*33))
+			_, _, _ = hw.Encode(probe, int64((i+1)*33))
 		}
-		avgMs := float64(time.Since(t0).Milliseconds()) / 3.0
-		if avgMs < 15.0 {
+		avgMs := float64(time.Since(t0).Microseconds()) / (float64(runs) * 1000.0)
+		if avgMs <= 15.0 {
 			hw.hasFirstKey = false
 			hw.pendingKey = true
-			return hw, nil
+			ch := EncoderChoice{
+				Preferred: "mf-hw",
+				Reason:    fmt.Sprintf("HW đạt: %.1f ms <= 15 ms", avgMs),
+				BenchMs:   avgMs,
+			}
+			return hw, ch, nil
 		}
 		_ = hw.Close()
+		sw, swErr := NewOpenH264Encoder(cfg)
+		ch := EncoderChoice{
+			Preferred: "openh264",
+			Reason:    fmt.Sprintf("HW bị loại: %.1f ms > 15 ms", avgMs),
+			BenchMs:   avgMs,
+		}
+		return sw, ch, swErr
+	} else {
+		sw, swErr := NewOpenH264Encoder(cfg)
+		ch := EncoderChoice{
+			Preferred: "openh264",
+			Reason:    "HW không khả dụng",
+		}
+		return sw, ch, swErr
 	}
-	return NewOpenH264Encoder(cfg)
+}
+
+// NewBestEncoder tries Media Foundation Hardware H.264 first (with self-test and
+// a latency check <= 15 ms/frame); falls back to 4-slice OpenH264.
+func NewBestEncoder(cfg Config) (Encoder, error) {
+	enc, _, err := NewBestEncoderWithCache(cfg, EncoderChoice{})
+	return enc, err
 }

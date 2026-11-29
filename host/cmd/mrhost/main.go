@@ -442,6 +442,10 @@ func runConsole(args []string) {
 		RecentLogs:    func() []string { return config.ReadRecentSessionLogs(*dataDir, 40) },
 		CreatePair:    func() (string, int64, error) { return mintPairCode("") },
 		RevokePeer:    revokeAndDisconnect,
+		RenamePeer: func(signPub, newName string) error {
+			trustedStore.Rename(signPub, newName)
+			return nil
+		},
 		DisconnectNow: disconnectAll,
 		RenameHost: func(newName string) error {
 			cfgMu.Lock()
@@ -691,12 +695,31 @@ func runConsole(args []string) {
 				var streamer *peer.VideoStreamer
 				var sess *peer.Session
 				if wantVideo {
+					cfgMu.RLock()
+					cachedEnc := encode.EncoderChoice{
+						Preferred: cfg.Encoder.Preferred,
+						Reason:    cfg.Encoder.Reason,
+						BenchMs:   cfg.Encoder.BenchMs,
+					}
+					cfgMu.RUnlock()
 					var sErr error
-					streamer, sErr = peer.NewVideoStreamer(func(st peer.HostPipelineStats) {
-						if sess != nil {
-							sess.SendHostStats(st)
-						}
-					}, logger)
+					streamer, sErr = peer.NewVideoStreamer(
+						cachedEnc,
+						func(ch encode.EncoderChoice) {
+							ec := config.EncoderConfig{Preferred: ch.Preferred, Reason: ch.Reason, BenchMs: ch.BenchMs}
+							cfgMu.Lock()
+							cfg.Encoder = ec
+							cfgMu.Unlock()
+							_ = config.SaveEncoderChoice(*dataDir, ec)
+							logger.Info("saved encoder benchmark choice to config.json", "preferred", ch.Preferred, "reason", ch.Reason)
+						},
+						func(st peer.HostPipelineStats) {
+							if sess != nil {
+								sess.SendHostStats(st)
+							}
+						},
+						logger,
+					)
 					if sErr != nil {
 						logger.Error("create video streamer failed", "err", sErr)
 					}
@@ -756,16 +779,25 @@ func runConsole(args []string) {
 								streamer.SetQualityPreset(preset)
 							}
 						},
-						OnInvite: func(pPub string) (string, int64, error) {
+						OnInvite: func(pPub string) (string, int64, string, error) {
 							inviter := trustedStore.GetName(pPub)
 							logger.Info("remote invite requested", "by", inviter)
-							return mintPairCode(inviter)
+							code, exp, err := mintPairCode(inviter)
+							if err != nil {
+								return "", 0, "", err
+							}
+							qrSvg, _ := localui.RenderQRSVG(code)
+							return code, exp, qrSvg, nil
 						},
 						OnPeersList: func() []config.TrustedPeer {
 							return trustedStore.List()
 						},
 						OnPeerRevoke: func(_ string, targetPub string) error {
 							return revokeAndDisconnect(targetPub)
+						},
+						OnPeerRename: func(targetPub, newName string) error {
+							trustedStore.Rename(targetPub, newName)
+							return nil
 						},
 						OnClosed: func(sid string) {
 							if streamer != nil {

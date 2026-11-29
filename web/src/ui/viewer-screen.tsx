@@ -1,10 +1,11 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DeviceIdentity } from '../crypto/identity';
 import { type SavedHost, saveHost } from '../crypto/store';
 import { t } from '../features/i18n';
 import { clampFabPosition, getSafeAreaInsets, getViewportSize } from '../features/layout';
 import { WakeLockManager } from '../features/pwa';
-import { QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
+import { QUALITY_OPTIONS, type QualityPreset, resolveEffectiveQuality } from '../features/quality';
 import type { AppSettings } from '../features/settings';
 import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
 import { attachMobileIme } from '../input/ime';
@@ -42,6 +43,7 @@ const SPECIAL_KEYS: Array<{ label: string; code?: string; combo?: string[]; sas?
   { label: 'Alt+F4', combo: ['AltLeft', 'F4'] },
   { label: 'Win+R', combo: ['MetaLeft', 'KeyR'] },
   { label: 'Win+D', combo: ['MetaLeft', 'KeyD'] },
+  { label: 'Ctrl+Shift+Esc', combo: ['ControlLeft', 'ShiftLeft', 'Escape'] },
   { label: 'Ctrl+Alt+Del', sas: true },
   { label: 'F1', code: 'F1' },
   { label: 'F2', code: 'F2' },
@@ -119,8 +121,19 @@ export function ViewerScreen({
   const [rtcState, setRtcState] = useState<RtcStateSnapshot | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
-  const [quality, setQuality] = useState<QualityPreset>(settings.qualityPreset);
+  const [quality, setQuality] = useState<QualityPreset>(host.qualityPreset ?? settings.qualityPreset);
   const [toastMsg, setToastMsg] = useState('');
+  const [touchDebug, setTouchDebug] = useState<{
+    x: number;
+    y: number;
+    scrollX: number;
+    scrollY: number;
+    vvOffsetTop: number;
+    vvPageTop: number;
+    vvScale: number;
+    innerW: number;
+    innerH: number;
+  } | null>(null);
 
   const [showOverlay, setShowOverlay] = useState(false);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
@@ -211,9 +224,10 @@ export function ViewerScreen({
         setRtcState(st);
         if (st.ctlState === 'open') {
           setReconnecting(false);
-          if (qualityRef.current !== 'auto' || lastAppliedQualityRef.current !== qualityRef.current) {
-            client.sendQuality(qualityRef.current);
-            lastAppliedQualityRef.current = qualityRef.current;
+          const eff = resolveEffectiveQuality(qualityRef.current);
+          if (lastAppliedQualityRef.current !== eff) {
+            client.sendQuality(eff);
+            lastAppliedQualityRef.current = eff;
           }
         }
       },
@@ -223,8 +237,11 @@ export function ViewerScreen({
     client.start();
   };
 
-  // Mount: start RTC, persist lastConnectedAt, acquire Screen Wake Lock
+  // Mount: lock body viewport for iOS PWA rotation stability, start RTC, acquire Screen Wake Lock
   useEffect(() => {
+    document.body.classList.add('mr-viewing');
+    window.scrollTo(0, 0);
+    lastAppliedQualityRef.current = '' as QualityPreset;
     void saveHost({ ...host, lastConnectedAt: Date.now() });
     startRtcClient(false);
 
@@ -232,6 +249,7 @@ export function ViewerScreen({
     wakeLock.start();
 
     return () => {
+      document.body.classList.remove('mr-viewing');
       wakeLock.stop();
       rtcRef.current?.sendCtl({ t: 'release' });
       rtcRef.current?.stop();
@@ -239,6 +257,41 @@ export function ViewerScreen({
       if (mouseRafRef.current !== null) cancelAnimationFrame(mouseRafRef.current);
     };
   }, [host.hostSignPub]);
+
+  // Debug touch point overlay (Cài đặt > Nâng cao > Hiện điểm chạm)
+  useEffect(() => {
+    if (!settings.showTouchDebug) {
+      setTouchDebug(null);
+      return;
+    }
+    const record = (x: number, y: number) => {
+      const vv = window.visualViewport;
+      setTouchDebug({
+        x: Math.round(x),
+        y: Math.round(y),
+        scrollX: Math.round(window.scrollX),
+        scrollY: Math.round(window.scrollY),
+        vvOffsetTop: Math.round(vv?.offsetTop ?? 0),
+        vvPageTop: Math.round(vv?.pageTop ?? 0),
+        vvScale: Number((vv?.scale ?? 1).toFixed(2)),
+        innerW: Math.round(window.innerWidth),
+        innerH: Math.round(window.innerHeight),
+      });
+    };
+    const onTouch = (e: TouchEvent) => {
+      const tt = e.touches[0] ?? e.changedTouches[0];
+      if (tt) record(tt.clientX, tt.clientY);
+    };
+    const onPtr = (e: PointerEvent) => record(e.clientX, e.clientY);
+    window.addEventListener('touchstart', onTouch, { capture: true, passive: true });
+    window.addEventListener('touchmove', onTouch, { capture: true, passive: true });
+    window.addEventListener('pointerdown', onPtr, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('touchstart', onTouch, { capture: true });
+      window.removeEventListener('touchmove', onTouch, { capture: true });
+      window.removeEventListener('pointerdown', onPtr, { capture: true });
+    };
+  }, [settings.showTouchDebug]);
 
   // Foreground resume auto-reconnect + orientation/resize refit
   useEffect(() => {
@@ -269,7 +322,8 @@ export function ViewerScreen({
     };
 
     const syncViewportLayout = () => {
-      // Reset zoom/pan on orientation change so video always fits the new viewport cleanly
+      // Reset any phantom iOS PWA scroll offset & zoom/pan after rotation
+      window.scrollTo(0, 0);
       setViewTransform({ scale: 1, panX: 0, panY: 0 });
       const vp = getViewportSize();
       const safe = getSafeAreaInsets();
@@ -531,8 +585,10 @@ export function ViewerScreen({
     setQuality(preset);
     setQualityMenuOpen(false);
     onChangeQuality(preset);
-    rtcRef.current?.sendQuality(preset);
-    lastAppliedQualityRef.current = preset;
+    void saveHost({ ...host, qualityPreset: preset });
+    const eff = resolveEffectiveQuality(preset);
+    rtcRef.current?.sendQuality(eff);
+    lastAppliedQualityRef.current = eff;
     const opt = QUALITY_OPTIONS.find((o) => o.id === preset);
     if (opt) {
       showToast(`${t(settings.lang, 'quality')}: ${settings.lang === 'en' ? opt.labelEn : opt.labelVi}`);
@@ -816,126 +872,171 @@ export function ViewerScreen({
         </div>
       )}
 
-      {/* Top Toolbar (single-row, safe-area aware, no transform translateX for iOS rotation stability) or Draggable FAB */}
-      {toolbarCollapsed ? (
-        <button
-          type="button"
-          style={{ ...styles.fab, left: `${fabPos.x}px`, top: `${fabPos.y}px` }}
-          onTouchStart={(e) => e.stopPropagation()}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-            fabDragRef.current = {
-              active: true,
-              moved: false,
-              startX: e.clientX,
-              startY: e.clientY,
-              origX: fabPos.x,
-              origY: fabPos.y,
-            };
-          }}
-          onPointerMove={(e) => {
-            if (!fabDragRef.current.active) return;
-            const dx = e.clientX - fabDragRef.current.startX;
-            const dy = e.clientY - fabDragRef.current.startY;
-            if (Math.hypot(dx, dy) > 6) fabDragRef.current.moved = true;
-            setFabPos(
-              clampFabPosition(
-                { x: fabDragRef.current.origX + dx, y: fabDragRef.current.origY + dy },
-                getViewportSize(),
-                getSafeAreaInsets(),
-              ),
-            );
-          }}
-          onPointerUp={(e) => {
-            e.stopPropagation();
-            const wasMoved = fabDragRef.current.moved;
-            fabDragRef.current.active = false;
-            if (!wasMoved) setToolbarCollapsed(false);
-          }}
-          title="Mở thanh công cụ"
-        >
-          ☰
-        </button>
-      ) : (
-        <div style={styles.toolbarWrap}>
-          <div
-            style={styles.toolbar}
+      {/* Top Toolbar or Draggable FAB — portaled directly to document.body (zero transformed ancestors for iOS PWA) */}
+      {createPortal(
+        toolbarCollapsed ? (
+          <button
+            type="button"
+            style={{ ...styles.fab, left: `${fabPos.x}px`, top: `${fabPos.y}px` }}
             onTouchStart={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              fabDragRef.current = {
+                active: true,
+                moved: false,
+                startX: e.clientX,
+                startY: e.clientY,
+                origX: fabPos.x,
+                origY: fabPos.y,
+              };
+            }}
+            onPointerMove={(e) => {
+              if (!fabDragRef.current.active) return;
+              const dx = e.clientX - fabDragRef.current.startX;
+              const dy = e.clientY - fabDragRef.current.startY;
+              if (Math.hypot(dx, dy) > 6) fabDragRef.current.moved = true;
+              setFabPos(
+                clampFabPosition(
+                  { x: fabDragRef.current.origX + dx, y: fabDragRef.current.origY + dy },
+                  getViewportSize(),
+                  getSafeAreaInsets(),
+                ),
+              );
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+              const wasMoved = fabDragRef.current.moved;
+              fabDragRef.current.active = false;
+              if (!wasMoved) setToolbarCollapsed(false);
+            }}
+            title="Mở thanh công cụ"
           >
-            <span
-              style={{
-                ...styles.badge,
-                background: !isOpen ? '#334155' : '#14532d',
-                color: !isOpen ? '#e2e8f0' : '#86efac',
-              }}
+            ☰
+          </button>
+        ) : (
+          <div style={styles.toolbarWrap}>
+            <div
+              style={styles.toolbar}
+              onTouchStart={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
             >
-              {!isOpen ? '...' : 'P2P'}
-            </span>
+              <span
+                style={{
+                  ...styles.badge,
+                  background: !isOpen ? '#334155' : '#14532d',
+                  color: !isOpen ? '#e2e8f0' : '#86efac',
+                }}
+              >
+                {!isOpen ? '...' : 'P2P'}
+              </span>
 
-            <button type="button" style={styles.tbBtn} onClick={cycleTouchMode}>
-              {touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom'}
-            </button>
+              <button type="button" style={styles.tbBtn} onClick={cycleTouchMode}>
+                {touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom'}
+              </button>
 
-            <button
-              type="button"
-              style={{ ...styles.tbBtn, background: qualityMenuOpen ? '#0284c7' : '#334155' }}
-              onClick={() => setQualityMenuOpen((v) => !v)}
-            >
-              {settings.lang === 'en' ? currentQualityOpt.shortEn : currentQualityOpt.shortVi}
-            </button>
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: qualityMenuOpen ? '#0284c7' : '#334155' }}
+                onClick={() => setQualityMenuOpen((v) => !v)}
+              >
+                {settings.lang === 'en' ? currentQualityOpt.shortEn : currentQualityOpt.shortVi}
+              </button>
 
-            <button
-              type="button"
-              style={{ ...styles.tbBtn, background: imeOpen ? '#0284c7' : '#334155' }}
-              onClick={() => setImeOpen((v) => !v)}
-              title="Bàn phím"
-            >
-              ⌨
-            </button>
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: imeOpen ? '#0284c7' : '#334155' }}
+                onClick={() => setImeOpen((v) => !v)}
+                title="Bàn phím"
+              >
+                ⌨
+              </button>
 
-            <button
-              type="button"
-              style={{ ...styles.tbBtn, background: showOverlay ? '#0284c7' : '#334155' }}
-              onClick={() => setShowOverlay((v) => !v)}
-              title="Thông số"
-            >
-              ⓘ
-            </button>
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: showOverlay ? '#0284c7' : '#334155' }}
+                onClick={() => setShowOverlay((v) => !v)}
+                title="Thông số"
+              >
+                ⓘ
+              </button>
 
-            <button
-              type="button"
-              style={{ ...styles.tbBtn, background: latencyActive ? '#0284c7' : '#334155' }}
-              onClick={() => {
-                const next = !latencyActive;
-                setLatencyActive(next);
-                if (next) setShowOverlay(true);
-              }}
-              title="Đo độ trễ"
-            >
-              ⏱
-            </button>
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: latencyActive ? '#0284c7' : '#334155' }}
+                onClick={() => {
+                  const next = !latencyActive;
+                  setLatencyActive(next);
+                  if (next) setShowOverlay(true);
+                }}
+                title="Đo độ trễ"
+              >
+                ⏱
+              </button>
 
-            <button type="button" style={styles.tbBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
-              ⛶
-            </button>
+              <button type="button" style={styles.tbBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
+                ⛶
+              </button>
 
-            <button type="button" style={styles.tbBtn} onClick={() => setToolbarCollapsed(true)} title="Thu gọn">
-              ▴
-            </button>
+              <button type="button" style={styles.tbBtn} onClick={() => setToolbarCollapsed(true)} title="Thu gọn">
+                ▴
+              </button>
 
-            <button
-              type="button"
-              style={{ ...styles.tbBtn, background: '#991b1b' }}
-              onClick={handleDisconnect}
-              title="Ngắt kết nối"
-            >
-              ✕
-            </button>
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: '#991b1b' }}
+                onClick={handleDisconnect}
+                title="Ngắt kết nối"
+              >
+                ✕
+              </button>
+            </div>
           </div>
-        </div>
+        ),
+        document.body,
       )}
+
+      {/* Touch Debug Point Overlay (Cài đặt > Nâng cao > Hiện điểm chạm) */}
+      {settings.showTouchDebug &&
+        touchDebug &&
+        createPortal(
+          <>
+            <div
+              style={{
+                position: 'fixed',
+                left: `${touchDebug.x - 10}px`,
+                top: `${touchDebug.y - 10}px`,
+                width: 20,
+                height: 20,
+                borderRadius: '50%',
+                background: 'rgba(239, 68, 68, 0.85)',
+                border: '2px solid #fff',
+                pointerEvents: 'none',
+                zIndex: 2000,
+              }}
+            />
+            <div
+              style={{
+                position: 'fixed',
+                bottom: 'calc(env(safe-area-inset-bottom, 0px) + 8px)',
+                left: 'calc(env(safe-area-inset-left, 0px) + 8px)',
+                background: 'rgba(0,0,0,0.82)',
+                color: '#fca5a5',
+                padding: '4px 8px',
+                borderRadius: 6,
+                fontSize: '0.72rem',
+                fontFamily: 'monospace',
+                pointerEvents: 'none',
+                zIndex: 2000,
+              }}
+            >
+              touch({touchDebug.x},{touchDebug.y}) · scroll({touchDebug.scrollX},{touchDebug.scrollY}) · vv(offTop=
+              {touchDebug.vvOffsetTop},pageTop={touchDebug.vvPageTop},scale={touchDebug.vvScale}) · inner(
+              {touchDebug.innerW}×{touchDebug.innerH})
+            </div>
+          </>,
+          document.body,
+        )}
 
       {/* Mobile Special Keys Bar */}
       {imeOpen && (
@@ -999,13 +1100,13 @@ export function ViewerScreen({
             {' · '}Dropped: <strong>{vStats?.framesDropped ?? 0}</strong>
           </div>
           <div>
-            Jitter buffer: <strong>{vStats?.jitterBufferMs ?? '-'} ms</strong>{' '}
-            (jitterBufferTarget:{' '}
+            Jitter buffer: <strong>{vStats?.jitterBufferMs ?? '-'} ms</strong> · tự hồi phục:{' '}
+            <strong>{rtcState?.jbRecoveries ?? 0}</strong> (target:{' '}
             {rtcState?.jitterBufferTargetSupported === null
               ? '...'
               : rtcState?.jitterBufferTargetSupported
                 ? 'hỗ trợ'
-                : 'không hỗ trợ'}
+                : 'không'}
             )
           </div>
           {rtcState?.hostStats && (
@@ -1017,8 +1118,9 @@ export function ViewerScreen({
               <strong>
                 {rtcState.hostStats.capFps}/{rtcState.hostStats.encFps}
               </strong>{' '}
-              · bỏ <strong>{rtcState.hostStats.dropped}</strong> · encoder{' '}
+              · bỏ <strong>{rtcState.hostStats.dropped}</strong> ·{' '}
               <strong>{rtcState.hostStats.encoder}</strong>
+              {rtcState.hostStats.encReason ? ` (${rtcState.hostStats.encReason})` : ''}
             </div>
           )}
           {latencyActive && (

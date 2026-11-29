@@ -37,6 +37,7 @@ export interface HostPipelineStats {
   dropped: number;
   backend: string;
   encoder: string;
+  encReason?: string;
   width: number;
   height: number;
 }
@@ -45,14 +46,16 @@ export interface RemoteTrustedPeer {
   signPub: string;
   boxPub: string;
   deviceName: string;
-  pairedAt: string;
-  lastConnectedAt?: string;
+  pairedAt: number;
+  lastConnectedAt?: number;
+  invitedBy?: string;
 }
 
 export interface InviteResult {
   ok: boolean;
   code?: string;
   exp?: number;
+  qrSvg?: string;
   error?: string;
 }
 
@@ -76,6 +79,7 @@ export interface RtcStateSnapshot {
   videoStats: VideoInboundStats | null;
   hostStats: HostPipelineStats | null;
   jitterBufferTargetSupported: boolean | null;
+  jbRecoveries: number;
   dcRttMs: number | null;
   timings: SetupTimings;
   endpoints: EndpointStatus[];
@@ -141,6 +145,7 @@ export class RtcClient {
   private pingSeq = 0;
   private pingSentAt = new Map<number, number>();
   private videoReceiver: RTCRtpReceiver | null = null;
+  private highJbConsecutiveSec = 0;
 
   // Bandwidth test hooks (for debug-rtc)
   private bwUpReadyResolve: (() => void) | null = null;
@@ -178,6 +183,7 @@ export class RtcClient {
       videoStats: null,
       hostStats: null,
       jitterBufferTargetSupported: null,
+      jbRecoveries: 0,
       dcRttMs: null,
       timings: { signalingMs: null, iceMs: null, dtlsMs: null, dcMs: null, totalMs: null },
       endpoints: [],
@@ -301,7 +307,7 @@ export class RtcClient {
     this.sendCtl({ t: 'kf' });
   }
 
-  sendQuality(preset: 'auto' | 'smooth' | 'sharp' | 'saver'): void {
+  sendQuality(preset: 'auto' | 'ultra' | 'fast' | 'balanced' | 'sharp'): void {
     this.sendCtl({ t: 'quality', preset });
   }
 
@@ -315,6 +321,10 @@ export class RtcClient {
 
   revokePeer(pub: string): void {
     this.sendCtl({ t: 'peer_revoke', pub });
+  }
+
+  renamePeer(pub: string, name: string): void {
+    this.sendCtl({ t: 'peer_rename', pub, name });
   }
 
   formatDiagLog(extraLogs: string[] = []): string {
@@ -720,7 +730,27 @@ export class RtcClient {
       this.state.remoteCandidates = diag.remoteCandidates;
       this.state.candidatePairs = diag.candidatePairs;
       if (diag.activePair) this.state.candidatePair = diag.activePair;
-      if (diag.video) this.state.videoStats = diag.video;
+      if (diag.video) {
+        this.state.videoStats = diag.video;
+        // Auto jitter-buffer recovery: if jitterBufferMs > 150ms for 2 consecutive seconds,
+        // re-apply jitterBufferTarget=0 + request keyframe; if persistent for 6s, ICE restart.
+        if (diag.video.jitterBufferMs !== null && diag.video.jitterBufferMs > 150) {
+          this.highJbConsecutiveSec++;
+          if (this.highJbConsecutiveSec === 2) {
+            this.state.jbRecoveries++;
+            this.applyLowLatencyJitterTarget();
+            this.requestKeyframe();
+            this.log(`Tự hồi phục Jitter Buffer (${diag.video.jitterBufferMs} ms): đặt lại target=0 + xin keyframe.`);
+          } else if (this.highJbConsecutiveSec >= 6) {
+            this.state.jbRecoveries++;
+            this.highJbConsecutiveSec = 0;
+            this.log(`Jitter Buffer cao kéo dài (${diag.video.jitterBufferMs} ms): làm mới phiên êm...`);
+            void this.triggerIceRestart();
+          }
+        } else {
+          this.highJbConsecutiveSec = 0;
+        }
+      }
       const dtlsState = this.pc.sctp?.transport?.state;
       if (dtlsState) {
         this.state.dtlsState = dtlsState;
@@ -771,6 +801,7 @@ export class RtcClient {
           dropped: Number(msg.dropped ?? 0),
           backend: String(msg.backend ?? '?'),
           encoder: String(msg.encoder ?? '?'),
+          encReason: msg.encReason ? String(msg.encReason) : undefined,
           width: Number(msg.width ?? 0),
           height: Number(msg.height ?? 0),
         };
@@ -785,6 +816,7 @@ export class RtcClient {
           ok: Boolean(msg.ok),
           code: msg.code ? String(msg.code) : undefined,
           exp: msg.exp ? Number(msg.exp) : undefined,
+          qrSvg: msg.qrSvg ? String(msg.qrSvg) : undefined,
           error: msg.error ? String(msg.error) : undefined,
         });
         break;

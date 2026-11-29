@@ -81,9 +81,10 @@ type Callbacks struct {
 	OnPLI           func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
 	OnLatencyMarker func(ts uint32)
 	OnQuality       func(preset string)
-	OnInvite        func(peerPub string) (code string, exp int64, err error)
+	OnInvite        func(peerPub string) (code string, exp int64, qrSvg string, err error)
 	OnPeersList     func() []config.TrustedPeer
 	OnPeerRevoke    func(actorPub, targetPub string) error
+	OnPeerRename    func(targetPub, newName string) error
 	OnClosed        func(sessionID string)
 }
 
@@ -300,6 +301,7 @@ func (s *Session) handleCtlText(raw []byte) {
 		Keys   []string `json:"keys"`
 		Preset string   `json:"preset"`
 		Pub    string   `json:"pub"`
+		Name   string   `json:"name"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -348,11 +350,11 @@ func (s *Session) handleCtlText(raw []byte) {
 		}
 	case "invite":
 		if s.cb.OnInvite != nil {
-			code, exp, err := s.cb.OnInvite(s.PeerPub)
+			code, exp, qrSvg, err := s.cb.OnInvite(s.PeerPub)
 			if err != nil {
 				s.sendCtlJSON(map[string]any{"t": "invited", "ok": false, "error": err.Error()})
 			} else {
-				s.sendCtlJSON(map[string]any{"t": "invited", "ok": true, "code": code, "exp": exp})
+				s.sendCtlJSON(map[string]any{"t": "invited", "ok": true, "code": code, "exp": exp, "qrSvg": qrSvg})
 			}
 		}
 	case "peers_list":
@@ -368,6 +370,16 @@ func (s *Session) handleCtlText(raw []byte) {
 			if err := s.cb.OnPeerRevoke(s.PeerPub, msg.Pub); err != nil {
 				s.sendCtlJSON(map[string]any{"t": "notice", "msg": err.Error()})
 			} else if s.cb.OnPeersList != nil {
+				s.sendCtlJSON(map[string]any{
+					"t":       "peers",
+					"selfPub": s.PeerPub,
+					"peers":   s.cb.OnPeersList(),
+				})
+			}
+		}
+	case "peer_rename":
+		if s.cb.OnPeerRename != nil && msg.Pub != "" && strings.TrimSpace(msg.Name) != "" {
+			if err := s.cb.OnPeerRename(msg.Pub, strings.TrimSpace(msg.Name)); err == nil && s.cb.OnPeersList != nil {
 				s.sendCtlJSON(map[string]any{
 					"t":       "peers",
 					"selfPub": s.PeerPub,
@@ -735,9 +747,10 @@ func (s *Session) SendHostStats(st HostPipelineStats) {
 		"capFps":   st.CapFPS,
 		"encFps":   st.EncFPS,
 		"dropped":  st.Dropped,
-		"backend":  st.Backend,
-		"encoder":  st.Encoder,
-		"width":    st.Width,
-		"height":   st.Height,
+		"backend":   st.Backend,
+		"encoder":   st.Encoder,
+		"encReason": st.EncReason,
+		"width":     st.Width,
+		"height":    st.Height,
 	})
 }

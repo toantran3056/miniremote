@@ -27,33 +27,33 @@ type VideoPreset struct {
 }
 
 var (
-	PresetDirectP2P = VideoPreset{
-		Name:       "p2p-1080p",
-		MaxW:       1920,
-		MaxH:       1080,
-		FPS:        30,
-		BitrateBPS: 2_500_000,
+	PresetUltra540p60 = VideoPreset{
+		Name:       "ultra-540p60",
+		MaxW:       960,
+		MaxH:       540,
+		FPS:        60,
+		BitrateBPS: 1_200_000,
 	}
-	PresetSmooth720p60 = VideoPreset{
-		Name:       "smooth-720p60",
+	PresetFast720p60 = VideoPreset{
+		Name:       "fast-720p60",
 		MaxW:       1280,
 		MaxH:       720,
 		FPS:        60,
+		BitrateBPS: 2_000_000,
+	}
+	PresetBalanced900p = VideoPreset{
+		Name:       "balanced-900p45",
+		MaxW:       1600,
+		MaxH:       900,
+		FPS:        45,
 		BitrateBPS: 3_000_000,
 	}
 	PresetSharp1080p = VideoPreset{
-		Name:       "sharp-1080p",
+		Name:       "sharp-1080p30",
 		MaxW:       1920,
 		MaxH:       1080,
 		FPS:        30,
 		BitrateBPS: 4_000_000,
-	}
-	PresetSaver = VideoPreset{
-		Name:       "saver-720p15",
-		MaxW:       1280,
-		MaxH:       720,
-		FPS:        15,
-		BitrateBPS: 500_000,
 	}
 )
 
@@ -61,35 +61,56 @@ var resLadder = [][2]int{
 	{1920, 1080},
 	{1600, 900},
 	{1280, 720},
+	{960, 540},
+}
+
+// ComputeSampleDuration calculates the true wall-clock Duration to pass to Pion's
+// TrackLocalStaticSample.WriteSample so RTP timestamps stay locked to wall clock even
+// across sparse frames (1 fps, 0.2 fps, 5s idle gaps). No upper clamp is applied!
+func ComputeSampleDuration(prevCap, curCap time.Time, targetFPS int) time.Duration {
+	if prevCap.IsZero() {
+		if targetFPS <= 0 {
+			targetFPS = 30
+		}
+		return time.Second / time.Duration(targetFPS)
+	}
+	d := curCap.Sub(prevCap)
+	if d < time.Millisecond {
+		return time.Millisecond
+	}
+	return d
 }
 
 // HostPipelineStats is sent to Controller every second over the ctl DataChannel.
 type HostPipelineStats struct {
-	CapMs    float64 `json:"capMs"`
-	ConvMs   float64 `json:"convMs"`
-	EncMs    float64 `json:"encMs"`
-	WriteMs  float64 `json:"writeMs"`
-	AvgBytes int     `json:"avgBytes"`
-	CapFPS   int     `json:"capFps"`
-	EncFPS   int     `json:"encFps"`
-	Dropped  int     `json:"dropped"`
-	Backend  string  `json:"backend"`
-	Encoder  string  `json:"encoder"`
-	Width    int     `json:"width"`
-	Height   int     `json:"height"`
+	CapMs     float64 `json:"capMs"`
+	ConvMs    float64 `json:"convMs"`
+	EncMs     float64 `json:"encMs"`
+	WriteMs   float64 `json:"writeMs"`
+	AvgBytes  int     `json:"avgBytes"`
+	CapFPS    int     `json:"capFps"`
+	EncFPS    int     `json:"encFps"`
+	Dropped   int     `json:"dropped"`
+	Backend   string  `json:"backend"`
+	Encoder   string  `json:"encoder"`
+	EncReason string  `json:"encReason,omitempty"`
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
 }
 
 // VideoStreamer runs capture and encode on 2 separate goroutines connected by a
 // single-slot latest-frame-wins handoff (zero queueing).
 type VideoStreamer struct {
-	Track   *webrtc.TrackLocalStaticSample
-	onStats func(HostPipelineStats)
-	logger  *slog.Logger
+	Track           *webrtc.TrackLocalStaticSample
+	onStats         func(HostPipelineStats)
+	onEncoderChoice func(encode.EncoderChoice)
+	encChoice       encode.EncoderChoice
+	logger          *slog.Logger
 
 	// Control state
 	ctrlMu        sync.Mutex
 	preset        VideoPreset
-	userQuality   string // "auto", "smooth", "sharp", "saver"
+	userQuality   string // "auto", "ultra", "fast", "balanced", "sharp"
 	presetChanged bool
 	forceKey      bool
 	markerActive  bool
@@ -124,7 +145,12 @@ type VideoStreamer struct {
 }
 
 // NewVideoStreamer creates a VideoStreamer with an H.264 TrackLocalStaticSample.
-func NewVideoStreamer(onStats func(HostPipelineStats), logger *slog.Logger) (*VideoStreamer, error) {
+func NewVideoStreamer(
+	cachedChoice encode.EncoderChoice,
+	onEncoderChoice func(encode.EncoderChoice),
+	onStats func(HostPipelineStats),
+	logger *slog.Logger,
+) (*VideoStreamer, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -132,15 +158,17 @@ func NewVideoStreamer(onStats func(HostPipelineStats), logger *slog.Logger) (*Vi
 	if err != nil {
 		return nil, err
 	}
-	preset := PresetDirectP2P
+	preset := PresetFast720p60
 	vs := &VideoStreamer{
-		Track:       track,
-		onStats:     onStats,
-		logger:      logger,
-		preset:      preset,
-		userQuality: "auto",
-		forceKey:    true,
-		wakeCh:      make(chan struct{}, 1),
+		Track:           track,
+		onStats:         onStats,
+		onEncoderChoice: onEncoderChoice,
+		encChoice:       cachedChoice,
+		logger:          logger,
+		preset:          preset,
+		userQuality:     "fast",
+		forceKey:        true,
+		wakeCh:          make(chan struct{}, 1),
 	}
 	vs.capTargetFPS.Store(int32(preset.FPS))
 	return vs, nil
@@ -175,14 +203,16 @@ func (vs *VideoStreamer) Stop() {
 func (vs *VideoStreamer) applyPresetLocked() {
 	var want VideoPreset
 	switch vs.userQuality {
-	case "smooth":
-		want = PresetSmooth720p60
+	case "ultra":
+		want = PresetUltra540p60
+	case "fast", "smooth":
+		want = PresetFast720p60
+	case "balanced":
+		want = PresetBalanced900p
 	case "sharp":
 		want = PresetSharp1080p
-	case "saver":
-		want = PresetSaver
 	default:
-		want = PresetDirectP2P
+		want = PresetFast720p60
 	}
 	if vs.preset.Name != want.Name {
 		vs.preset = want
@@ -193,12 +223,12 @@ func (vs *VideoStreamer) applyPresetLocked() {
 	}
 }
 
-// SetQualityPreset switches the target quality mode ("auto", "smooth", "sharp", "saver").
+// SetQualityPreset switches the target quality mode ("ultra", "fast", "balanced", "sharp", "auto").
 func (vs *VideoStreamer) SetQualityPreset(mode string) {
 	switch mode {
-	case "auto", "smooth", "sharp", "saver":
+	case "ultra", "fast", "balanced", "sharp", "auto", "smooth":
 	default:
-		mode = "auto"
+		mode = "fast"
 	}
 	vs.ctrlMu.Lock()
 	vs.userQuality = mode
@@ -240,6 +270,7 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 	}
 
 	lastGrab := time.Now()
+	hasCapturedOnce := false
 	for ctx.Err() == nil {
 		fps := int(vs.capTargetFPS.Load())
 		if fps < 5 {
@@ -248,11 +279,16 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		minInterval := time.Second / time.Duration(fps)
 
 		vs.ctrlMu.Lock()
-		forceEmit := vs.forceKey
+		forceKey := vs.forceKey
 		vs.forceKey = false
 		vs.ctrlMu.Unlock()
 
-		if !forceEmit {
+		// Idle keep-alive: emit 1 tiny P-frame every 1s while screen is completely static
+		// so the receiver decoder never freezes and jitter buffer stays < 40 ms.
+		keepAlive := hasCapturedOnce && !forceKey && time.Since(lastGrab) >= time.Second
+		forceGrab := forceKey || keepAlive
+
+		if !forceGrab {
 			if wait := minInterval - time.Since(lastGrab); wait > 0 {
 				select {
 				case <-ctx.Done():
@@ -262,8 +298,12 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 			}
 		}
 
+		grabTimeout := 16
+		if fps >= 45 {
+			grabTimeout = 8
+		}
 		t0 := time.Now()
-		bgra, w, h, changed, err := capInst.Grab(16, true, forceEmit)
+		bgra, w, h, changed, err := capInst.Grab(grabTimeout, true, forceGrab)
 		capDur := time.Since(t0)
 		if err != nil {
 			vs.logger.Debug("capture grab error (retrying)", "err", err)
@@ -271,9 +311,9 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 			continue
 		}
 		if !changed || bgra == nil || w <= 0 || h <= 0 {
-			// Screen idle: do not hand off to encoder (0 bitrate).
 			continue
 		}
+		hasCapturedOnce = true
 		capturedAt := time.Now()
 		lastGrab = capturedAt
 
@@ -299,7 +339,7 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		vs.slotW = w
 		vs.slotH = h
 		vs.slotCapturedAt = capturedAt
-		if forceEmit {
+		if forceKey {
 			vs.slotForceKey = true
 		}
 		vs.slotReady = true
@@ -415,18 +455,19 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 
 			if vs.onStats != nil {
 				vs.onStats(HostPipelineStats{
-					CapMs:    round1(avgCap),
-					ConvMs:   round1(avgConv),
-					EncMs:    round1(avgEnc),
-					WriteMs:  round1(avgWrite),
-					AvgBytes: avgBytes,
-					CapFPS:   capC,
-					EncFPS:   encC,
-					Dropped:  drops,
-					Backend:  capBackend,
-					Encoder:  encName,
-					Width:    encW,
-					Height:   encH,
+					CapMs:     round1(avgCap),
+					ConvMs:    round1(avgConv),
+					EncMs:     round1(avgEnc),
+					WriteMs:   round1(avgWrite),
+					AvgBytes:  avgBytes,
+					CapFPS:    capC,
+					EncFPS:    encC,
+					Dropped:   drops,
+					Backend:   capBackend,
+					Encoder:   encName,
+					EncReason: vs.encChoice.Reason,
+					Width:     encW,
+					Height:    encH,
 				})
 			}
 
@@ -463,22 +504,30 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 					_ = enc.Close()
 					enc = nil
 				}
-				newEnc, err := encode.NewBestEncoder(encode.Config{
+				newEnc, choice, err := encode.NewBestEncoderWithCache(encode.Config{
 					Width:      dstW,
 					Height:     dstH,
 					FPS:        preset.FPS,
 					BitrateBPS: preset.BitrateBPS,
-				})
+				}, vs.encChoice)
 				if err != nil {
 					vs.logger.Error("video encoder init failed", "err", err)
 					time.Sleep(300 * time.Millisecond)
 					continue
 				}
+				if vs.encChoice.Preferred == "" && choice.Preferred != "" {
+					vs.encChoice = choice
+					if vs.onEncoderChoice != nil {
+						vs.onEncoderChoice(choice)
+					}
+				} else if choice.Reason != "" {
+					vs.encChoice = choice
+				}
 				enc = newEnc
 				encName = enc.Name()
 				encW, encH = dstW, dstH
-				vs.logger.Info("video encoder ready", "encoder", encName, "src", [2]int{srcW, srcH},
-					"dst", [2]int{dstW, dstH}, "fps", preset.FPS, "bitrate", preset.BitrateBPS)
+				vs.logger.Info("video encoder ready", "encoder", encName, "reason", vs.encChoice.Reason,
+					"src", [2]int{srcW, srcH}, "dst", [2]int{dstW, dstH}, "fps", preset.FPS, "bitrate", preset.BitrateBPS)
 			}
 
 			if forceKey {
@@ -511,18 +560,9 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 				continue
 			}
 
-			// 3. True capture-to-capture sample Duration clamped tightly to avoid artificial RTP jitter
-			var sampleDur time.Duration
-			if prevCapTime.IsZero() {
-				sampleDur = time.Second / time.Duration(preset.FPS)
-			} else {
-				sampleDur = capturedAt.Sub(prevCapTime)
-				if sampleDur < 5*time.Millisecond {
-					sampleDur = 5 * time.Millisecond
-				} else if sampleDur > 100*time.Millisecond {
-					sampleDur = time.Second / time.Duration(preset.FPS)
-				}
-			}
+			// 3. True wall-clock sample Duration (NO upper clamp) so RTP timestamps stay
+			// locked to wall clock across sparse/idle frames and never inflate receiver jitter buffer.
+			sampleDur := ComputeSampleDuration(prevCapTime, capturedAt, preset.FPS)
 			prevCapTime = capturedAt
 
 			tWrite := time.Now()

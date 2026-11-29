@@ -21,6 +21,7 @@ import { mqttTopicPresence } from './signal/defaults';
 import { SignalMultiplexer } from './signal/mux';
 import type { EndpointStatus } from './signal/nostr';
 import { AddHostScreen } from './ui/add-host';
+import { HostManageModal } from './ui/host-manage-modal';
 import { SettingsScreen } from './ui/settings-screen';
 import { ViewerScreen } from './ui/viewer-screen';
 
@@ -33,6 +34,7 @@ export function App() {
   const [tab, setTab] = useState<Tab>('hosts');
   const [activeHost, setActiveHost] = useState<SavedHost | null>(null);
   const [menuHostPub, setMenuHostPub] = useState<string | null>(null);
+  const [manageModal, setManageModal] = useState<{ mode: 'invite' | 'peers'; host: SavedHost } | null>(null);
 
   // Presence state
   const presenceRef = useRef(new PresenceTracker());
@@ -275,6 +277,26 @@ export function App() {
                             <button
                               type="button"
                               style={styles.menuItem}
+                              onClick={() => {
+                                setMenuHostPub(null);
+                                setManageModal({ mode: 'invite', host: h });
+                              }}
+                            >
+                              🔗 {t(settings.lang, 'inviteTitle')}
+                            </button>
+                            <button
+                              type="button"
+                              style={styles.menuItem}
+                              onClick={() => {
+                                setMenuHostPub(null);
+                                setManageModal({ mode: 'peers', host: h });
+                              }}
+                            >
+                              📱 {settings.lang === 'en' ? 'Allowed Devices' : 'Thiết bị được phép'}
+                            </button>
+                            <button
+                              type="button"
+                              style={styles.menuItem}
                               onClick={() => void handleRenameHost(h)}
                             >
                               ✏️ {t(settings.lang, 'rename')}
@@ -325,8 +347,6 @@ export function App() {
         {/* TAB 3: SETTINGS */}
         {tab === 'settings' && (
           <SettingsScreen
-            identity={identity}
-            hosts={hosts}
             settings={settings}
             signalConnectedCount={connectedEndpoints}
             signalTotalCount={endpoints.length || settings.nostrRelays.length + settings.mqttBrokers.length}
@@ -334,6 +354,16 @@ export function App() {
           />
         )}
       </main>
+
+      {manageModal && identity && (
+        <HostManageModal
+          mode={manageModal.mode}
+          host={manageModal.host}
+          identity={identity}
+          settings={settings}
+          onClose={() => setManageModal(null)}
+        />
+      )}
 
       {/* Bottom Navigation Bar (safe-area aware, >=48px tap targets) */}
       <nav style={styles.navBar}>
@@ -396,13 +426,13 @@ const styles: Record<string, Record<string, string | number>> = {
   main: {
     flex: 1,
     width: '100%',
-    maxWidth: 620,
+    maxWidth: 560,
     margin: '0 auto',
     boxSizing: 'border-box',
-    paddingTop: 14,
-    paddingLeft: 'calc(env(safe-area-inset-left, 0px) + 14px)',
-    paddingRight: 'calc(env(safe-area-inset-right, 0px) + 14px)',
-    paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 84px)',
+    paddingTop: 18,
+    paddingLeft: 'calc(env(safe-area-inset-left, 0px) + 16px)',
+    paddingRight: 'calc(env(safe-area-inset-right, 0px) + 16px)',
+    paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 92px)',
   },
   navBar: {
     position: 'fixed',
@@ -411,7 +441,7 @@ const styles: Record<string, Record<string, string | number>> = {
     bottom: 0,
     zIndex: 25,
     display: 'flex',
-    justifyContent: 'space-around',
+    justifyContent: 'center',
     background: 'rgba(15, 23, 42, 0.96)',
     backdropFilter: 'blur(10px)',
     borderTop: '1px solid #1e293b',
@@ -419,14 +449,16 @@ const styles: Record<string, Record<string, string | number>> = {
   },
   navItem: {
     flex: 1,
-    minHeight: 56,
+    maxWidth: 186,
+    minHeight: 58,
+    padding: '6px 4px',
     border: 'none',
     background: 'transparent',
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 3,
+    gap: 4,
     cursor: 'pointer',
   },
   updateBtn: {

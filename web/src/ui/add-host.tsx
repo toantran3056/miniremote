@@ -9,7 +9,9 @@ import {
   topicFromPubB64,
 } from '../crypto/identity';
 import { type SavedHost, saveHost } from '../crypto/store';
+import { suggestDeviceName } from '../features/device-name';
 import { t } from '../features/i18n';
+import { isStandaloneMode } from '../features/pwa';
 import type { AppSettings } from '../features/settings';
 import { mqttTopicControllerIn, mqttTopicHostIn } from '../signal/defaults';
 import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
@@ -23,6 +25,7 @@ export interface AddHostScreenProps {
 }
 
 export function AddHostScreen({ identity, settings, onAdded, onCancel }: AddHostScreenProps) {
+  const [deviceName, setDeviceName] = useState(() => suggestDeviceName(navigator.userAgent, isStandaloneMode()));
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -124,7 +127,7 @@ export function AddHostScreen({ identity, settings, onAdded, onCancel }: AddHost
         JSON.stringify({
           type: 'pair',
           pairToken: code.pairToken,
-          deviceName: `MiniRemote (${navigator.platform || 'Web'})`,
+          deviceName: deviceName.trim() || suggestDeviceName(navigator.userAgent, isStandaloneMode()),
           ctrlBoxPub: identity.boxPubB64,
         }),
       );
@@ -155,6 +158,16 @@ export function AddHostScreen({ identity, settings, onAdded, onCancel }: AddHost
       <h2 style={styles.h2}>{t(settings.lang, 'addTitle')}</h2>
 
       <div style={styles.card}>
+        <label style={{ ...styles.label, marginTop: 0 }}>
+          {settings.lang === 'en' ? 'This device name' : 'Tên thiết bị này'}
+        </label>
+        <input
+          type="text"
+          style={{ ...styles.textarea, fontFamily: 'inherit', marginBottom: 12 }}
+          value={deviceName}
+          onInput={(e) => setDeviceName((e.target as HTMLInputElement).value)}
+        />
+
         <button
           type="button"
           style={styles.primaryBtn}

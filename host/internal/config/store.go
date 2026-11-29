@@ -264,6 +264,19 @@ func (ts *TrustedStore) Revoke(signPub string) bool {
 	return true
 }
 
+func (ts *TrustedStore) Rename(signPub, newName string) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	p, ok := ts.peers[signPub]
+	if !ok {
+		return false
+	}
+	p.DeviceName = newName
+	ts.peers[signPub] = p
+	_ = ts.saveLocked()
+	return true
+}
+
 func (ts *TrustedStore) saveLocked() error {
 	list := make([]TrustedPeer, 0, len(ts.peers))
 	for _, p := range ts.peers {
