@@ -468,15 +468,15 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 				continue
 			}
 
-			// 3. True capture-to-capture sample Duration for accurate RTP timestamps
+			// 3. True capture-to-capture sample Duration clamped tightly to avoid artificial RTP jitter
 			var sampleDur time.Duration
 			if prevCapTime.IsZero() {
 				sampleDur = time.Second / time.Duration(preset.FPS)
 			} else {
 				sampleDur = capturedAt.Sub(prevCapTime)
-				if sampleDur <= 0 {
-					sampleDur = time.Millisecond
-				} else if sampleDur > 2*time.Second {
+				if sampleDur < 5*time.Millisecond {
+					sampleDur = 5 * time.Millisecond
+				} else if sampleDur > 100*time.Millisecond {
 					sampleDur = time.Second / time.Duration(preset.FPS)
 				}
 			}

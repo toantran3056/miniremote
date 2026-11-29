@@ -15,6 +15,9 @@ import {
   type SavedHost,
   saveHost,
 } from '../crypto/store';
+import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
+import { attachMobileIme } from '../input/ime';
+import { type SimpleTouch, TouchGestureController, type TouchMode } from '../input/touch';
 import {
   getSavedRelayPolicy,
   type RelayPolicy,
@@ -40,14 +43,45 @@ interface LatencyStats {
   samples: number;
 }
 
-/**
- * Decodes the 40-bit 8x8 px black/white latency barcode at (8, 8) from the video element.
- * Returns the decoded uint32 timestamp if sync header + 4-bit XOR checksum match, else null.
- */
-function decodeLatencyBarcode(
-  video: HTMLVideoElement,
-  canvas: HTMLCanvasElement,
-): number | null {
+const STICKY_MODS: Array<{ label: string; code: string }> = [
+  { label: 'Ctrl', code: 'ControlLeft' },
+  { label: 'Alt', code: 'AltLeft' },
+  { label: 'Shift', code: 'ShiftLeft' },
+  { label: 'Win', code: 'MetaLeft' },
+];
+
+const SPECIAL_KEYS: Array<{ label: string; code?: string; combo?: string[]; sas?: boolean }> = [
+  { label: 'Esc', code: 'Escape' },
+  { label: 'Tab', code: 'Tab' },
+  { label: 'Del', code: 'Delete' },
+  { label: 'Home', code: 'Home' },
+  { label: 'End', code: 'End' },
+  { label: '←', code: 'ArrowLeft' },
+  { label: '↑', code: 'ArrowUp' },
+  { label: '↓', code: 'ArrowDown' },
+  { label: '→', code: 'ArrowRight' },
+  { label: 'Ctrl+C', combo: ['ControlLeft', 'KeyC'] },
+  { label: 'Ctrl+V', combo: ['ControlLeft', 'KeyV'] },
+  { label: 'Ctrl+Z', combo: ['ControlLeft', 'KeyZ'] },
+  { label: 'Alt+F4', combo: ['AltLeft', 'F4'] },
+  { label: 'Win+R', combo: ['MetaLeft', 'KeyR'] },
+  { label: 'Win+D', combo: ['MetaLeft', 'KeyD'] },
+  { label: 'Ctrl+Alt+Del', sas: true },
+  { label: 'F1', code: 'F1' },
+  { label: 'F2', code: 'F2' },
+  { label: 'F3', code: 'F3' },
+  { label: 'F4', code: 'F4' },
+  { label: 'F5', code: 'F5' },
+  { label: 'F6', code: 'F6' },
+  { label: 'F7', code: 'F7' },
+  { label: 'F8', code: 'F8' },
+  { label: 'F9', code: 'F9' },
+  { label: 'F10', code: 'F10' },
+  { label: 'F11', code: 'F11' },
+  { label: 'F12', code: 'F12' },
+];
+
+function decodeLatencyBarcode(video: HTMLVideoElement, canvas: HTMLCanvasElement): number | null {
   if (video.readyState < 2 || video.videoWidth < 340 || video.videoHeight < 24) return null;
   const cropW = 336;
   const cropH = 24;
@@ -60,7 +94,6 @@ function decodeLatencyBarcode(
   ctx.drawImage(video, 0, 0, cropW, cropH, 0, 0, cropW, cropH);
   const img = ctx.getImageData(0, 0, cropW, cropH).data;
 
-  // Sample center 4x4 of each 8x8 cell starting at (8, 8)
   const bits: number[] = [];
   for (let b = 0; b < 40; b++) {
     const cx = 8 + b * 8 + 2;
@@ -74,28 +107,21 @@ function decodeLatencyBarcode(
     }
     bits.push(lumaSum / 16 > 127 ? 1 : 0);
   }
-
-  // Verify sync header: 1, 0, 1, 0
-  if (bits[0] !== 1 || bits[1] !== 0 || bits[2] !== 1 || bits[3] !== 0) {
-    return null;
-  }
+  if (bits[0] !== 1 || bits[1] !== 0 || bits[2] !== 1 || bits[3] !== 0) return null;
 
   let ts = 0;
-  for (let i = 0; i < 32; i++) {
-    ts = ((ts << 1) | bits[4 + i]) >>> 0;
-  }
+  for (let i = 0; i < 32; i++) ts = ((ts << 1) | bits[4 + i]) >>> 0;
   let rxChk = 0;
-  for (let i = 0; i < 4; i++) {
-    rxChk = (rxChk << 1) | bits[36 + i];
-  }
+  for (let i = 0; i < 4; i++) rxChk = (rxChk << 1) | bits[36 + i];
 
   let expChk = 0;
-  for (let shift = 0; shift < 32; shift += 4) {
-    expChk ^= (ts >>> shift) & 0xf;
-  }
+  for (let shift = 0; shift < 32; shift += 4) expChk ^= (ts >>> shift) & 0xf;
   expChk ^= 0xa;
-  if (rxChk !== expChk) return null;
-  return ts;
+  return rxChk === expChk ? ts : null;
+}
+
+function defaultTouchMode(): TouchMode {
+  return window.innerWidth >= 768 ? 'direct' : 'trackpad';
 }
 
 function ViewerApp() {
@@ -108,13 +134,21 @@ function ViewerApp() {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [toastMsg, setToastMsg] = useState('');
 
   const [viewing, setViewing] = useState(false);
   const [rtcState, setRtcState] = useState<RtcStateSnapshot | null>(null);
-  const [showStats, setShowStats] = useState(true);
+  const [showStats, setShowStats] = useState(false);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
+  const [pillPos, setPillPos] = useState({ x: 12, y: 12 });
 
-  // Latency measurement state (B6)
+  // Input UI state
+  const [touchMode, setTouchMode] = useState<TouchMode>(() => defaultTouchMode());
+  const [showKbdBar, setShowKbdBar] = useState(false);
+  const [stickyMods, setStickyMods] = useState<Record<string, boolean>>({});
+  const [virtualCursor, setVirtualCursor] = useState({ x: 32768, y: 32768, visible: false });
+
+  // Latency measurement state
   const [latencyActive, setLatencyActive] = useState(false);
   const [latencyStats, setLatencyStats] = useState<LatencyStats>({
     current: null,
@@ -124,28 +158,86 @@ function ViewerApp() {
     samples: 0,
   });
 
-  // Local pinch-zoom & pan state
+  // Local zoom & pan state
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const touchRef = useRef<{
-    mode: 'none' | 'pan' | 'pinch';
-    startX: number;
-    startY: number;
-    origPanX: number;
-    origPanY: number;
-    startDist: number;
-    origZoom: number;
-    lastTap: number;
-  }>({ mode: 'none', startX: 0, startY: 0, origPanX: 0, origPanY: 0, startDist: 1, origZoom: 1, lastTap: 0 });
 
   const clientRef = useRef<RtcClient | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const qrVideoRef = useRef<HTMLVideoElement | null>(null);
   const scannerRef = useRef<QrScanner | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latencySamplesRef = useRef<number[]>([]);
   const lastDecodedTsRef = useRef<number>(0);
+
+  // Coalesced mouse move via requestAnimationFrame
+  const pendingMouseRef = useRef<{ x: number; y: number } | null>(null);
+  const mouseRafRef = useRef<number>(0);
+
+  // Draggable collapsed pill ref
+  const pillDragRef = useRef<{ dragging: boolean; moved: boolean; startX: number; startY: number; origX: number; origY: number }>({
+    dragging: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    origX: 12,
+    origY: 12,
+  });
+
+  const stickyRef = useRef<Record<string, boolean>>({});
+  stickyRef.current = stickyMods;
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg((cur) => (cur === msg ? '' : cur)), 3200);
+  };
+
+  const scheduleMouseMove = (nx: number, ny: number) => {
+    pendingMouseRef.current = { x: nx, y: ny };
+    if (!mouseRafRef.current) {
+      mouseRafRef.current = requestAnimationFrame(() => {
+        mouseRafRef.current = 0;
+        const pt = pendingMouseRef.current;
+        if (pt) {
+          pendingMouseRef.current = null;
+          clientRef.current?.sendMouseMove(pt.x, pt.y);
+        }
+      });
+    }
+  };
+
+  // Touch gesture state machine
+  const touchCtrlRef = useRef<TouchGestureController | null>(null);
+  if (!touchCtrlRef.current) {
+    touchCtrlRef.current = new TouchGestureController(
+      {
+        onMove: (nx, ny) => {
+          setVirtualCursor({ x: nx, y: ny, visible: true });
+          scheduleMouseMove(nx, ny);
+        },
+        onButton: (b, d) => {
+          clientRef.current?.sendCtl({ t: 'mb', b, d });
+        },
+        onWheel: (dx, dy) => {
+          clientRef.current?.sendCtl({ t: 'wh', dx, dy });
+        },
+        onZoomPan: (z, px, py) => {
+          setZoom(z);
+          setPan({ x: px, y: py });
+        },
+      },
+      defaultTouchMode(),
+    );
+  }
+
+  useEffect(() => {
+    touchCtrlRef.current?.setMode(touchMode);
+    if (touchMode !== 'trackpad') {
+      setVirtualCursor((v) => ({ ...v, visible: false }));
+    }
+  }, [touchMode]);
 
   useEffect(() => {
     void (async () => {
@@ -163,17 +255,103 @@ function ViewerApp() {
     const onVis = () => {
       if (document.visibilityState === 'visible') {
         clientRef.current?.handleForegroundResume();
+      } else {
+        clientRef.current?.sendCtl({ t: 'release' });
       }
     };
+    const onBlur = () => {
+      clientRef.current?.sendCtl({ t: 'release' });
+    };
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('blur', onBlur);
+      if (mouseRafRef.current) cancelAnimationFrame(mouseRafRef.current);
       clientRef.current?.stop();
       scannerRef.current?.destroy();
     };
   }, []);
 
-  // Latency measurement loop (B6)
+  // Desktop keyboard capture + navigator.keyboard.lock() in fullscreen
+  useEffect(() => {
+    if (!viewing) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (document.activeElement === imeInputRef.current) return;
+      if (!clientRef.current) return;
+      e.preventDefault();
+      if (!e.repeat) {
+        clientRef.current.sendCtl({ t: 'key', code: e.code, d: true });
+      } else {
+        clientRef.current.sendCtl({ t: 'key', code: e.code, d: true });
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (document.activeElement === imeInputRef.current) return;
+      if (!clientRef.current) return;
+      e.preventDefault();
+      clientRef.current.sendCtl({ t: 'key', code: e.code, d: false });
+    };
+
+    const onFsChange = () => {
+      const kb = (navigator as unknown as { keyboard?: { lock?: () => Promise<void>; unlock?: () => void } }).keyboard;
+      if (document.fullscreenElement) {
+        void kb?.lock?.().catch(() => {});
+      } else {
+        kb?.unlock?.();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      document.removeEventListener('fullscreenchange', onFsChange);
+      const kb = (navigator as unknown as { keyboard?: { unlock?: () => void } }).keyboard;
+      kb?.unlock?.();
+    };
+  }, [viewing]);
+
+  // Attach mobile IME handler to hidden textarea
+  useEffect(() => {
+    if (!viewing || !imeInputRef.current) return;
+    const consumeStickyWrap = (fn: () => void) => {
+      const armed = Object.keys(stickyRef.current).filter((k) => stickyRef.current[k]);
+      for (const m of armed) clientRef.current?.sendCtl({ t: 'key', code: m, d: true });
+      fn();
+      for (let i = armed.length - 1; i >= 0; i--) {
+        clientRef.current?.sendCtl({ t: 'key', code: armed[i], d: false });
+      }
+      if (armed.length > 0) setStickyMods({});
+    };
+
+    return attachMobileIme(imeInputRef.current, {
+      onText: (text) => {
+        const armed = Object.keys(stickyRef.current).filter((k) => stickyRef.current[k]);
+        if (armed.length > 0 && text.length === 1 && /^[a-zA-Z0-9]$/.test(text)) {
+          const code = /^[0-9]$/.test(text) ? `Digit${text}` : `Key${text.toUpperCase()}`;
+          consumeStickyWrap(() => {
+            clientRef.current?.sendCtl({ t: 'key', code, d: true });
+            clientRef.current?.sendCtl({ t: 'key', code, d: false });
+          });
+          return;
+        }
+        clientRef.current?.sendCtl({ t: 'text', s: text });
+      },
+      onKey: (code) => {
+        consumeStickyWrap(() => {
+          clientRef.current?.sendCtl({ t: 'key', code, d: true });
+          clientRef.current?.sendCtl({ t: 'key', code, d: false });
+        });
+      },
+    });
+  }, [viewing]);
+
+  // Latency measurement loop using requestVideoFrameCallback
   useEffect(() => {
     if (!latencyActive || !viewing) {
       clientRef.current?.sendLatencyMarker(0);
@@ -190,9 +368,7 @@ function ViewerApp() {
     sendNow();
     const sendTimer = setInterval(sendNow, 500);
 
-    if (!canvasRef.current) {
-      canvasRef.current = document.createElement('canvas');
-    }
+    if (!canvasRef.current) canvasRef.current = document.createElement('canvas');
     let stopped = false;
     let rafId = 0;
     let vfcId = 0;
@@ -223,10 +399,12 @@ function ViewerApp() {
       }
     };
 
-    const vid = videoElRef.current as (HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: () => void) => number;
-      cancelVideoFrameCallback?: (id: number) => void;
-    }) | null;
+    const vid = videoElRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+          cancelVideoFrameCallback?: (id: number) => void;
+        })
+      | null;
 
     if (vid && typeof vid.requestVideoFrameCallback === 'function') {
       const onVfc = () => {
@@ -300,9 +478,7 @@ function ViewerApp() {
         if (err) setErrorMsg(err);
         resolve();
       };
-      const timeout = setTimeout(() => {
-        finish('Hết thời gian chờ phản hồi ghép nối (15s).');
-      }, 15_000);
+      const timeout = setTimeout(() => finish('Hết thời gian chờ phản hồi ghép nối (15s).'), 15_000);
 
       const mux = new SignalMultiplexer({
         nostrRelays: DEFAULT_NOSTR_RELAYS,
@@ -410,6 +586,7 @@ function ViewerApp() {
           void v.play().catch(() => {});
         }
       },
+      onNotice: (msg) => showToast(msg),
       onStateChange: (st) => setRtcState(st),
       onLog: () => {},
     });
@@ -421,6 +598,7 @@ function ViewerApp() {
 
   const disconnectViewer = () => {
     setLatencyActive(false);
+    setShowKbdBar(false);
     clientRef.current?.stop();
     clientRef.current = null;
     if (videoElRef.current) videoElRef.current.srcObject = null;
@@ -429,69 +607,126 @@ function ViewerApp() {
 
   const toggleFullscreen = async () => {
     try {
-      if (!document.fullscreenElement) {
-        await stageRef.current?.requestFullscreen();
-      } else {
-        await document.exitFullscreen();
-      }
+      if (!document.fullscreenElement) await stageRef.current?.requestFullscreen();
+      else await document.exitFullscreen();
     } catch {
-      // iOS Safari may not support Fullscreen API on div; ignore gracefully
+      // ignore on iOS Safari
     }
   };
 
-  // Touch pinch-zoom & local pan handlers
-  const onTouchStart = (e: TouchEvent) => {
-    const t = touchRef.current;
-    if (e.touches.length === 1) {
-      const now = Date.now();
-      if (now - t.lastTap < 280) {
-        setZoom(1);
-        setPan({ x: 0, y: 0 });
-        t.lastTap = 0;
-        return;
-      }
-      t.lastTap = now;
-      t.mode = 'pan';
-      t.startX = e.touches[0].clientX;
-      t.startY = e.touches[0].clientY;
-      t.origPanX = pan.x;
-      t.origPanY = pan.y;
-    } else if (e.touches.length === 2) {
-      t.mode = 'pinch';
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      t.startDist = Math.hypot(dx, dy) || 1;
-      t.origZoom = zoom;
+  const cycleTouchMode = () => {
+    setTouchMode((cur) => (cur === 'trackpad' ? 'direct' : cur === 'direct' ? 'zoom' : 'trackpad'));
+  };
+
+  const toggleVirtualKeyboard = () => {
+    const next = !showKbdBar;
+    setShowKbdBar(next);
+    if (next) {
+      setTimeout(() => imeInputRef.current?.focus(), 30);
+    } else {
+      imeInputRef.current?.blur();
     }
+  };
+
+  const sendSpecialKey = (item: (typeof SPECIAL_KEYS)[number]) => {
+    if (item.sas) {
+      clientRef.current?.sendCtl({ t: 'sas' });
+      return;
+    }
+    if (item.combo) {
+      clientRef.current?.sendCtl({ t: 'combo', keys: item.combo });
+      return;
+    }
+    if (item.code) {
+      const armed = Object.keys(stickyMods).filter((k) => stickyMods[k]);
+      for (const m of armed) clientRef.current?.sendCtl({ t: 'key', code: m, d: true });
+      clientRef.current?.sendCtl({ t: 'key', code: item.code, d: true });
+      clientRef.current?.sendCtl({ t: 'key', code: item.code, d: false });
+      for (let i = armed.length - 1; i >= 0; i--) {
+        clientRef.current?.sendCtl({ t: 'key', code: armed[i], d: false });
+      }
+      if (armed.length > 0) setStickyMods({});
+    }
+  };
+
+  // Desktop pointer handlers (mouse only; touch handled by TouchGestureController)
+  const handlePointerMove = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse' || !stageRef.current || !videoElRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    const pt = clientToVideoNorm(
+      e.clientX,
+      e.clientY,
+      rect,
+      videoElRef.current.videoWidth || rect.width,
+      videoElRef.current.videoHeight || rect.height,
+      zoom,
+      pan.x,
+      pan.y,
+    );
+    scheduleMouseMove(pt.x, pt.y);
+  };
+
+  const handlePointerDown = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    e.preventDefault();
+    handlePointerMove(e);
+    clientRef.current?.sendCtl({ t: 'mb', b: e.button, d: true });
+  };
+
+  const handlePointerUp = (e: PointerEvent) => {
+    if (e.pointerType !== 'mouse') return;
+    e.preventDefault();
+    clientRef.current?.sendCtl({ t: 'mb', b: e.button, d: false });
+  };
+
+  const handleWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    // Standard browser deltaY > 0 scrolls down -> Windows WHEEL_DELTA is negative for down
+    const dy = -Math.sign(e.deltaY) * Math.min(240, Math.max(40, Math.abs(e.deltaY)));
+    const dx = Math.sign(e.deltaX) * Math.min(240, Math.max(0, Math.abs(e.deltaX)));
+    clientRef.current?.sendCtl({ t: 'wh', dx, dy });
+  };
+
+  // Touch handlers delegating to TouchGestureController
+  const mapTouches = (list: TouchList): SimpleTouch[] => {
+    const out: SimpleTouch[] = [];
+    for (let i = 0; i < list.length; i++) {
+      out.push({ id: list[i].identifier, clientX: list[i].clientX, clientY: list[i].clientY });
+    }
+    return out;
+  };
+
+  const onTouchStart = (e: TouchEvent) => {
+    if (!stageRef.current || !videoElRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    touchCtrlRef.current?.onStart(
+      mapTouches(e.touches),
+      rect,
+      videoElRef.current.videoWidth || rect.width,
+      videoElRef.current.videoHeight || rect.height,
+    );
   };
 
   const onTouchMove = (e: TouchEvent) => {
-    const t = touchRef.current;
-    if (t.mode === 'pan' && e.touches.length === 1 && zoom > 1) {
-      e.preventDefault();
-      setPan({
-        x: t.origPanX + (e.touches[0].clientX - t.startX),
-        y: t.origPanY + (e.touches[0].clientY - t.startY),
-      });
-    } else if (t.mode === 'pinch' && e.touches.length === 2) {
-      e.preventDefault();
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy) || 1;
-      const nextZoom = Math.max(1, Math.min(4, t.origZoom * (dist / t.startDist)));
-      setZoom(nextZoom);
-      if (nextZoom <= 1.02) setPan({ x: 0, y: 0 });
-    }
+    if (!stageRef.current || !videoElRef.current) return;
+    e.preventDefault();
+    const rect = stageRef.current.getBoundingClientRect();
+    touchCtrlRef.current?.onMove(
+      mapTouches(e.touches),
+      rect,
+      videoElRef.current.videoWidth || rect.width,
+      videoElRef.current.videoHeight || rect.height,
+    );
   };
 
-  const onTouchEnd = () => {
-    touchRef.current.mode = 'none';
+  const onTouchEnd = (e: TouchEvent) => {
+    touchCtrlRef.current?.onEnd(mapTouches(e.touches));
   };
 
   if (!viewing) {
     return (
       <div style={styles.lobby}>
-        <h1 style={{ margin: '0 0 6px 0', fontSize: '1.35rem' }}>MiniRemote — Xem màn hình</h1>
+        <h1 style={{ margin: '0 0 6px 0', fontSize: '1.35rem' }}>MiniRemote — Điều khiển từ xa</h1>
         <div style={{ fontSize: '0.84rem', color: '#94a3b8', marginBottom: 16 }}>
           Dữ liệu ghép nối được lưu riêng cho từng trình duyệt ·{' '}
           <a href="./debug-rtc.html" style={{ color: '#60a5fa' }}>
@@ -532,7 +767,7 @@ function ViewerApp() {
 
               <div style={{ marginTop: 12 }}>
                 <button style={styles.btnPrimary} onClick={connectViewer}>
-                  Kết nối & Xem màn hình
+                  Kết nối & Điều khiển
                 </button>
               </div>
             </>
@@ -581,39 +816,107 @@ function ViewerApp() {
   }
 
   const vStats = rtcState?.videoStats;
+  const isOpen = rtcState?.ctlState === 'open';
+  const modeLabel = touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom';
+
+  // Compute virtual cursor pixel position on stage
+  let cursorPx: { x: number; y: number } | null = null;
+  if (virtualCursor.visible && touchMode === 'trackpad' && stageRef.current && videoElRef.current) {
+    const r = stageRef.current.getBoundingClientRect();
+    cursorPx = videoNormToStagePx(
+      virtualCursor.x,
+      virtualCursor.y,
+      r.width,
+      r.height,
+      videoElRef.current.videoWidth || r.width,
+      videoElRef.current.videoHeight || r.height,
+    );
+  }
 
   return (
-    <div
-      ref={stageRef}
-      style={styles.stage}
-      onTouchStart={onTouchStart}
-      onTouchMove={onTouchMove}
-      onTouchEnd={onTouchEnd}
-    >
+    <div style={styles.root}>
+      {/* Hidden textarea for mobile virtual keyboard / Vietnamese IME */}
+      <textarea
+        ref={imeInputRef}
+        aria-label="Bàn phím ảo"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellcheck={false}
+        style={{
+          position: 'fixed',
+          top: -9999,
+          left: -9999,
+          width: 1,
+          height: 1,
+          opacity: 0,
+        }}
+      />
+
       {rtcState?.relayPrompt && (
         <RelayConsentModal
           prompt={rtcState.relayPrompt}
           onApprove={() => clientRef.current?.approveRelay()}
-          onCancel={() => {
-            clientRef.current?.cancelRelay();
+          onCancel={() => clientRef.current?.cancelRelay()}
+          onCopyDiagLog={async () => {
+            const text = clientRef.current?.formatDiagLog() ?? '';
+            try {
+              await navigator.clipboard.writeText(text);
+            } catch {
+              // ignore
+            }
           }}
         />
       )}
 
-      <video
-        ref={videoElRef}
-        muted
-        autoPlay
-        playsInline
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'contain',
-          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          transformOrigin: 'center center',
-          touchAction: 'none',
-        }}
-      />
+      {/* Video interactive stage */}
+      <div
+        ref={stageRef}
+        style={styles.stage}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerMove={handlePointerMove}
+        onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUp}
+        onWheel={handleWheel}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+      >
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            position: 'relative',
+            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            transformOrigin: 'center center',
+            touchAction: 'none',
+          }}
+        >
+          <video
+            ref={videoElRef}
+            muted
+            autoPlay
+            playsInline
+            style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block', pointerEvents: 'none' }}
+          />
+          {cursorPx && (
+            <div
+              style={{
+                position: 'absolute',
+                left: cursorPx.x,
+                top: cursorPx.y,
+                width: 16,
+                height: 16,
+                borderRadius: '50%',
+                border: '2px solid #fff',
+                background: 'rgba(37, 99, 235, 0.55)',
+                boxShadow: '0 0 4px rgba(0,0,0,0.9)',
+                transform: 'translate(-50%, -50%)',
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+        </div>
+      </div>
 
       {/* Cancelled direct connection overlay */}
       {rtcState?.cancelledDirect && (
@@ -634,57 +937,132 @@ function ViewerApp() {
         </div>
       )}
 
-      {/* Floating top toolbar */}
-      <div style={styles.toolbar}>
-        <button
-          style={styles.toolBtn}
-          onClick={() => setToolbarCollapsed((v) => !v)}
-          title="Thu gọn / Mở rộng"
-        >
-          {toolbarCollapsed ? '☰' : '✕'}
-        </button>
+      {/* Toast notice */}
+      {toastMsg && <div style={styles.toast}>{toastMsg}</div>}
 
-        {!toolbarCollapsed && (
-          <>
-            <span style={{ fontSize: '0.82rem', fontWeight: 600, marginRight: 4 }}>
-              {selectedHost?.name}
-            </span>
-            {rtcState?.ctlState === 'open' ? (
-              rtcState.isRelay ? (
-                <span style={styles.relayBadge}>Đang qua trung gian</span>
-              ) : (
-                <span style={styles.directBadge}>Trực tiếp</span>
-              )
+      {/* Single-row compact toolbar OR draggable collapsed floating pill */}
+      {toolbarCollapsed ? (
+        <button
+          style={{
+            ...styles.floatingPill,
+            left: pillPos.x,
+            top: pillPos.y,
+          }}
+          onPointerDown={(e) => {
+            pillDragRef.current = {
+              dragging: true,
+              moved: false,
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: pillPos.x,
+              origY: pillPos.y,
+            };
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const d = pillDragRef.current;
+            if (!d.dragging) return;
+            const dx = e.clientX - d.startX;
+            const dy = e.clientY - d.startY;
+            if (Math.hypot(dx, dy) > 6) d.moved = true;
+            setPillPos({
+              x: Math.max(6, Math.min(window.innerWidth - 52, d.origX + dx)),
+              y: Math.max(6, Math.min(window.innerHeight - 52, d.origY + dy)),
+            });
+          }}
+          onPointerUp={() => {
+            const d = pillDragRef.current;
+            d.dragging = false;
+            if (!d.moved) setToolbarCollapsed(false);
+          }}
+        >
+          ☰
+        </button>
+      ) : (
+        <div style={styles.toolbar}>
+          <button style={styles.toolBtn} onClick={() => setToolbarCollapsed(true)} title="Thu gọn">
+            ✕
+          </button>
+          {isOpen ? (
+            rtcState?.isRelay ? (
+              <span style={styles.relayBadge}>Trung gian</span>
             ) : (
-              <span style={styles.connectingBadge}>
-                {rtcState?.iceState === 'checking' ? 'Đang kết nối...' : (rtcState?.signalingState ?? '...')}
-              </span>
-            )}
-            <button style={styles.toolBtn} onClick={() => setShowStats((v) => !v)}>
-              {showStats ? 'Ẩn chỉ số' : 'Chỉ số'}
-            </button>
+              <span style={styles.directBadge}>P2P</span>
+            )
+          ) : (
+            <span style={styles.connectingBadge}>…</span>
+          )}
+          <button style={styles.toolBtn} onClick={cycleTouchMode} title="Chế độ cảm ứng: Pad / Chạm / Zoom">
+            {modeLabel}
+          </button>
+          <button
+            style={showKbdBar ? styles.toolBtnActive : styles.toolBtn}
+            onClick={toggleVirtualKeyboard}
+            title="Bàn phím ảo & phím đặc biệt"
+          >
+            ⌨
+          </button>
+          <button
+            style={showStats ? styles.toolBtnActive : styles.toolBtn}
+            onClick={() => setShowStats((v) => !v)}
+            title="Chỉ số"
+          >
+            📊
+          </button>
+          <button
+            style={latencyActive ? styles.toolBtnActive : styles.toolBtn}
+            disabled={!isOpen}
+            onClick={() => setLatencyActive((v) => !v)}
+            title="Đo độ trễ"
+          >
+            ⏱
+          </button>
+          <button style={styles.toolBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
+            ⛶
+          </button>
+          <button style={styles.toolBtnDanger} onClick={disconnectViewer}>
+            Ngắt
+          </button>
+        </div>
+      )}
+
+      {/* Horizontal scrollable special keys bar */}
+      {showKbdBar && (
+        <div style={styles.kbdBar}>
+          <button
+            style={styles.toolBtnActive}
+            onClick={() => imeInputRef.current?.focus()}
+          >
+            Gõ chữ
+          </button>
+          {STICKY_MODS.map((m) => (
             <button
-              style={latencyActive ? styles.toolBtnActive : styles.toolBtn}
-              disabled={rtcState?.ctlState !== 'open'}
-              onClick={() => setLatencyActive((v) => !v)}
+              key={m.code}
+              style={stickyMods[m.code] ? styles.toolBtnActive : styles.toolBtn}
+              onClick={() => setStickyMods((prev) => ({ ...prev, [m.code]: !prev[m.code] }))}
             >
-              {latencyActive ? 'Dừng đo trễ' : 'Đo độ trễ'}
+              {m.label}
             </button>
-            <button style={styles.toolBtn} onClick={() => void toggleFullscreen()}>
-              Toàn MH
+          ))}
+          {SPECIAL_KEYS.map((k) => (
+            <button key={k.label} style={styles.toolBtn} onClick={() => sendSpecialKey(k)}>
+              {k.label}
             </button>
-            <button style={styles.toolBtnDanger} onClick={disconnectViewer}>
-              Ngắt
-            </button>
-          </>
-        )}
-      </div>
+          ))}
+        </div>
+      )}
 
       {/* Stats & Latency overlay */}
       {showStats && (
-        <div style={styles.statsOverlay}>
+        <div style={{ ...styles.statsOverlay, bottom: showKbdBar ? 58 : 'max(10px, env(safe-area-inset-bottom))' }}>
           <div>
-            <strong>{rtcState?.isRelay ? 'Qua trung gian (TURN)' : 'Trực tiếp (P2P)'}</strong>
+            <strong>
+              {!isOpen
+                ? 'Đang kết nối...'
+                : rtcState?.isRelay
+                  ? 'Đang qua trung gian (TURN)'
+                  : 'Trực tiếp (P2P)'}
+            </strong>
             {' · '}
             {vStats?.width ? `${vStats.width}×${vStats.height}` : 'đang chờ hình...'}
           </div>
@@ -698,8 +1076,7 @@ function ViewerApp() {
             {' · '}Dropped: <strong>{vStats?.framesDropped ?? 0}</strong>
           </div>
           <div>
-            Jitter buffer: <strong>{vStats?.jitterBufferMs ?? '-'} ms</strong>
-            {' '}
+            Jitter buffer: <strong>{vStats?.jitterBufferMs ?? '-'} ms</strong>{' '}
             (jitterBufferTarget:{' '}
             {rtcState?.jitterBufferTargetSupported === null
               ? '...'
@@ -710,15 +1087,14 @@ function ViewerApp() {
           </div>
           {rtcState?.hostStats && (
             <div style={{ color: '#a5f3fc' }}>
-              Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms
-              {' · '}conv <strong>{rtcState.hostStats.convMs}</strong> ms
-              {' · '}enc <strong>{rtcState.hostStats.encMs}</strong> ms
-              {' · '}fps chụp/mã hoá{' '}
+              Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms · conv{' '}
+              <strong>{rtcState.hostStats.convMs}</strong> ms · enc{' '}
+              <strong>{rtcState.hostStats.encMs}</strong> ms · fps chụp/mã hoá{' '}
               <strong>
                 {rtcState.hostStats.capFps}/{rtcState.hostStats.encFps}
-              </strong>
-              {' · '}bỏ <strong>{rtcState.hostStats.dropped}</strong>
-              {' · '}encoder <strong>{rtcState.hostStats.encoder}</strong>
+              </strong>{' '}
+              · bỏ <strong>{rtcState.hostStats.dropped}</strong> · encoder{' '}
+              <strong>{rtcState.hostStats.encoder}</strong>
             </div>
           )}
           {latencyActive && (
@@ -740,6 +1116,14 @@ function ViewerApp() {
 }
 
 const styles: Record<string, Record<string, string | number>> = {
+  root: {
+    position: 'fixed',
+    inset: 0,
+    background: '#000',
+    overflow: 'hidden',
+    userSelect: 'none',
+    fontFamily: 'system-ui, -apple-system, sans-serif',
+  },
   lobby: {
     fontFamily: 'system-ui, -apple-system, sans-serif',
     background: '#0f172a',
@@ -816,10 +1200,8 @@ const styles: Record<string, Record<string, string | number>> = {
   stage: {
     position: 'fixed',
     inset: 0,
-    background: '#000',
     overflow: 'hidden',
-    userSelect: 'none',
-    fontFamily: 'system-ui, -apple-system, sans-serif',
+    touchAction: 'none',
   },
   toolbar: {
     position: 'fixed',
@@ -827,84 +1209,140 @@ const styles: Record<string, Record<string, string | number>> = {
     left: '50%',
     transform: 'translateX(-50%)',
     display: 'flex',
+    flexWrap: 'nowrap',
     alignItems: 'center',
-    gap: 6,
-    padding: '6px 10px',
+    gap: 5,
+    padding: '5px 8px',
     borderRadius: 10,
-    background: 'rgba(15, 23, 42, 0.82)',
+    background: 'rgba(15, 23, 42, 0.85)',
     backdropFilter: 'blur(6px)',
     border: '1px solid rgba(148, 163, 184, 0.25)',
     zIndex: 50,
     maxWidth: '96vw',
-    flexWrap: 'wrap',
+    overflowX: 'auto',
+    whiteSpace: 'nowrap',
+  },
+  floatingPill: {
+    position: 'fixed',
+    width: 42,
+    height: 42,
+    borderRadius: '50%',
+    background: 'rgba(15, 23, 42, 0.85)',
+    color: '#f8fafc',
+    border: '1px solid rgba(148, 163, 184, 0.4)',
+    fontSize: '1.1rem',
+    cursor: 'grab',
+    zIndex: 55,
+    touchAction: 'none',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  kbdBar: {
+    position: 'fixed',
+    bottom: 'max(4px, env(safe-area-inset-bottom))',
+    left: 4,
+    right: 4,
+    display: 'flex',
+    flexWrap: 'nowrap',
+    gap: 5,
+    padding: '6px 8px',
+    borderRadius: 10,
+    background: 'rgba(15, 23, 42, 0.92)',
+    border: '1px solid rgba(148, 163, 184, 0.3)',
+    overflowX: 'auto',
+    whiteSpace: 'nowrap',
+    zIndex: 52,
   },
   toolBtn: {
     background: '#334155',
     color: '#f8fafc',
     border: 'none',
     borderRadius: 6,
-    padding: '6px 10px',
+    padding: '6px 9px',
     fontSize: '0.78rem',
     fontWeight: 600,
     cursor: 'pointer',
+    flexShrink: 0,
   },
   toolBtnActive: {
     background: '#0284c7',
     color: '#fff',
     border: 'none',
     borderRadius: 6,
-    padding: '6px 10px',
+    padding: '6px 9px',
     fontSize: '0.78rem',
     fontWeight: 600,
     cursor: 'pointer',
+    flexShrink: 0,
   },
   toolBtnDanger: {
     background: '#dc2626',
     color: '#fff',
     border: 'none',
     borderRadius: 6,
-    padding: '6px 10px',
+    padding: '6px 9px',
     fontSize: '0.78rem',
     fontWeight: 600,
     cursor: 'pointer',
+    flexShrink: 0,
   },
   relayBadge: {
     background: '#d97706',
     color: '#fff',
-    fontSize: '0.74rem',
+    fontSize: '0.72rem',
     fontWeight: 700,
-    padding: '3px 7px',
+    padding: '3px 6px',
     borderRadius: 6,
+    flexShrink: 0,
   },
   directBadge: {
     background: '#16a34a',
     color: '#fff',
-    fontSize: '0.74rem',
+    fontSize: '0.72rem',
     fontWeight: 700,
-    padding: '3px 7px',
+    padding: '3px 6px',
     borderRadius: 6,
+    flexShrink: 0,
   },
   connectingBadge: {
     background: '#475569',
     color: '#e2e8f0',
-    fontSize: '0.74rem',
+    fontSize: '0.72rem',
     fontWeight: 600,
-    padding: '3px 7px',
+    padding: '3px 6px',
     borderRadius: 6,
+    flexShrink: 0,
   },
   statsOverlay: {
     position: 'fixed',
-    bottom: 'max(10px, env(safe-area-inset-bottom))',
     left: 10,
-    background: 'rgba(2, 6, 23, 0.78)',
+    background: 'rgba(2, 6, 23, 0.8)',
     border: '1px solid rgba(148, 163, 184, 0.25)',
     borderRadius: 8,
     padding: '8px 10px',
-    fontSize: '0.76rem',
+    fontSize: '0.75rem',
     lineHeight: 1.45,
     color: '#e2e8f0',
     zIndex: 40,
     pointerEvents: 'none',
+    maxWidth: '92vw',
+  },
+  toast: {
+    position: 'fixed',
+    top: 58,
+    left: '50%',
+    transform: 'translateX(-50%)',
+    background: 'rgba(30, 41, 59, 0.95)',
+    color: '#fbbf24',
+    border: '1px solid #d97706',
+    borderRadius: 8,
+    padding: '8px 14px',
+    fontSize: '0.84rem',
+    fontWeight: 600,
+    zIndex: 70,
+    maxWidth: '90vw',
+    textAlign: 'center',
   },
   centerOverlay: {
     position: 'fixed',

@@ -121,6 +121,7 @@ export interface RtcClientOptions {
   relayPolicy?: RelayPolicy;
   wantVideo?: boolean;
   onVideoStream?: (stream: MediaStream) => void;
+  onNotice?: (msg: string) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -162,10 +163,14 @@ export class RtcClient {
   private bwDownReceived = 0;
   private bwDownStart = 0;
 
+  private videoReceiver: RTCRtpReceiver | null = null;
+  private onNotice?: (msg: string) => void;
+
   private state: RtcStateSnapshot;
 
   constructor(opts: RtcClientOptions) {
     this.opts = opts;
+    this.onNotice = opts.onNotice;
     this.hostBoxPub = decodePubKey32(opts.host.hostBoxPub);
     this.hostTopic = topicFromPubB64(opts.host.hostSignPub);
     this.verifier = new EnvelopeVerifier({
@@ -307,6 +312,50 @@ export class RtcClient {
     } else if (ice === 'disconnected' || !ctlOk) {
       void this.triggerIceRestart();
     }
+  }
+
+  /** Sends binary absolute mouse move [u8 type=1][u16 x][u16 y] on unreliable `mouse` channel. */
+  sendMouseMove(xNorm: number, yNorm: number): void {
+    if (this.mouseDC?.readyState !== 'open') return;
+    const x = Math.max(0, Math.min(65535, Math.round(xNorm)));
+    const y = Math.max(0, Math.min(65535, Math.round(yNorm)));
+    const buf = new ArrayBuffer(5);
+    const v = new DataView(buf);
+    v.setUint8(0, 1);
+    v.setUint16(1, x, false);
+    v.setUint16(3, y, false);
+    this.mouseDC.send(buf);
+  }
+
+  /** Sends a JSON control/input command on reliable `ctl` channel. */
+  sendCtl(payload: Record<string, unknown>): void {
+    if (this.ctlDC?.readyState !== 'open') return;
+    this.ctlDC.send(JSON.stringify(payload));
+  }
+
+  /** Formats full diagnostic text (candidates, candidate pairs, timings) for Copy Log. */
+  formatDiagLog(extraLogs: string[] = []): string {
+    return [
+      `=== MiniRemote ICE Diagnostics ===`,
+      `Host: ${this.opts.host.name} (${this.opts.host.hostId})`,
+      `States: sig=${this.state.signalingState} ice=${this.state.iceState} dtls=${this.state.dtlsState} ctl=${this.state.ctlState}`,
+      `Active Pair: ${JSON.stringify(this.state.candidatePair ?? null)}`,
+      `Timings(ms): ${JSON.stringify(this.state.timings)}`,
+      `--- Local Candidates (${this.state.localCandidates.length}) ---`,
+      ...this.state.localCandidates.map(
+        (c) => `  [local] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+      ),
+      `--- Remote Candidates (${this.state.remoteCandidates.length}) ---`,
+      ...this.state.remoteCandidates.map(
+        (c) => `  [remote] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+      ),
+      `--- Candidate Pairs (${this.state.candidatePairs.length}) ---`,
+      ...this.state.candidatePairs.map(
+        (p) =>
+          `  ${p.selected ? '*' : ' '} ${p.localLabel} <-> ${p.remoteLabel} | state=${p.state} nom=${p.nominated} req=${p.requestsSent} resp=${p.responsesReceived} rtt=${p.rttMs ?? '-'}ms`,
+      ),
+      ...(extraLogs.length > 0 ? ['--- Logs ---', ...extraLogs] : []),
+    ].join('\n');
   }
 
   /** Sends a latency timestamp marker on ctl DataChannel for Phase 3 B6 glass-to-glass measurement. */
@@ -506,22 +555,27 @@ export class RtcClient {
     if (this.opts.wantVideo) {
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.ontrack = (ev) => {
-        // Minimize browser jitter buffer for lowest latency when supported
-        const receiver = ev.receiver as unknown as Record<string, unknown>;
-        let jbtSupported = false;
-        try {
-          if ('jitterBufferTarget' in receiver) {
-            receiver.jitterBufferTarget = 0;
-            jbtSupported = true;
-          } else if ('playoutDelayHint' in receiver) {
-            receiver.playoutDelayHint = 0;
-            jbtSupported = true;
+        this.videoReceiver = ev.receiver;
+        const applyLowJitter = () => {
+          const receiver = ev.receiver as unknown as Record<string, unknown>;
+          let jbtSupported = false;
+          try {
+            if ('jitterBufferTarget' in receiver) {
+              receiver.jitterBufferTarget = 0;
+              jbtSupported = true;
+            } else if ('playoutDelayHint' in receiver) {
+              receiver.playoutDelayHint = 0;
+              jbtSupported = true;
+            }
+          } catch {
+            jbtSupported = false;
           }
-        } catch {
-          jbtSupported = false;
-        }
-        this.state.jitterBufferTargetSupported = jbtSupported;
-        this.emitState();
+          this.state.jitterBufferTargetSupported = jbtSupported;
+          this.emitState();
+        };
+        applyLowJitter();
+        ev.track.onunmute = () => applyLowJitter();
+        setTimeout(() => applyLowJitter(), 1000);
         const stream = ev.streams?.[0] ?? new MediaStream([ev.track]);
         this.log('Đã nhận video track từ Host.');
         this.opts.onVideoStream?.(stream);
@@ -548,6 +602,15 @@ export class RtcClient {
         if (this.disconnectTimer) {
           clearTimeout(this.disconnectTimer);
           this.disconnectTimer = null;
+        }
+        if (this.videoReceiver) {
+          try {
+            const r = this.videoReceiver as unknown as Record<string, unknown>;
+            if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
+            else if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
+          } catch {
+            // ignore
+          }
         }
         if (!this.tIceConn) {
           this.tIceConn = performance.now();
@@ -789,6 +852,10 @@ export class RtcClient {
           height: Number(msg.height ?? 0),
         };
         this.emitState();
+        break;
+      }
+      case 'notice': {
+        if (msg.msg) this.onNotice?.(String(msg.msg));
         break;
       }
       case 'bw_up_ready':

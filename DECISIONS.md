@@ -90,3 +90,18 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 5. **Controller (`viewer.tsx`):**
    - Đọc mã khối đo độ trễ trong `requestVideoFrameCallback` (Safari ≥ 15.4 / Chrome / Edge) để chính xác theo khung hình hiển thị.
    - Overlay hiển thị thêm `jitterBufferDelay / jitterBufferEmittedCount`, trạng thái hỗ trợ `jitterBufferTarget` của trình duyệt, và dòng `Host:` chi tiết từng khâu (`cap`, `conv`, `enc`, `fps chụp/mã hoá`, `bỏ`, `encoder`).
+
+---
+
+## 2026-11-29 — Kết luận dứt điểm đường 5G (A5) & Quyết định Phase 4
+
+1. **Kết luận chẩn đoán đường 5G — Trường hợp (2) (Double-NAT chặn chiều vào):**
+   - Chạy kiểm thử RFC 5780 (`CHANGE-REQUEST`) từ chính cổng UDP `51250` đã mở UPnP trên Deco (`stun.freeswitch.org:3478`):
+     - `Inbound : Chiều vào: BỊ CHẶN (Address-and-Port-Dependent Filtering; có thể có 2 lớp NAT)`
+   - **Kết luận:** UPnP chỉ mở được trên router trong (TP-Link Deco `192.168.68.1`), còn modem/NAT lớp ngoài vẫn lọc chiều vào (`Address-and-Port-Dependent`). Kết hợp với CGNAT của mạng 5G, hai đầu không thể đục NAT trực tiếp nếu không can thiệp modem.
+   - **Quyết định theo nguyên tắc "Bật là chạy" & A5(2):** Không cố thêm các mẹo phá NAT vô ích và không yêu cầu người dùng chỉnh modem/router; giữ nguyên hộp thoại xin phép dùng máy chủ trung gian Metered.ca sau 8 giây (đã bổ sung nút **Copy log chẩn đoán** ngay trong hộp thoại).
+2. **Tách chế độ phóng to/kéo xem cục bộ (Zoom) khỏi cử chỉ chuột cảm ứng (Phase 4 B3):**
+   - Trên màn hình cảm ứng, nút chuyển chế độ trên toolbar xoay vòng **Pad** (trackpad, mặc định điện thoại) → **Chạm** (chạm trực tiếp, mặc định tablet) → **Zoom** (pinch-zoom + kéo xem cục bộ + double-tap reset).
+   - **Lý do:** Trong chế độ Trackpad, 2 ngón được dùng cho click phải và cuộn trang nên tách riêng chế độ `Zoom` giúp không bao giờ bị xung đột cử chỉ.
+3. **Bàn phím ảo tiếng Việt (Telex/VNI) trên iOS/Android:**
+   - Dùng `<textarea>` ẩn với 1 ký tự khoảng trắng sentinel (`' '`) để phím Backspace luôn phát sự kiện kể cả khi ô nhập đang rỗng, kết hợp `compositionstart`/`compositionend` + `beforeinput`/`input` gửi văn bản đã chốt qua `{t:"text"}` → `KEYEVENTF_UNICODE` (hỗ trợ cả surrogate pair emoji).

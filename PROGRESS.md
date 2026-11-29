@@ -1,8 +1,8 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** Phase 3.1 — Tối ưu hiệu năng stream & Sửa UPnP (**CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**)
-- **Phase tiếp theo:** Phase 4 — Điều khiển chuột, bàn phím, cảm ứng (chưa bắt đầu)
+- **Phase hiện tại:** Chẩn đoán 5G (Phần A) + **Phase 4 — Điều khiển chuột, bàn phím, cảm ứng** (Phần B) — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase tiếp theo:** Phase 5 — Web app Controller hoàn chỉnh (PWA) (chưa bắt đầu)
 
 ---
 
@@ -17,28 +17,37 @@
 
 ---
 
-## Bảng số liệu trước / sau tối ưu (Phase 3.1 — máy i7-11800H, 1080p)
-
-| Hạng mục | Trước (Phase 3) | Sau (Phase 3.1) |
-|---|---|---|
-| Chuyển màu BGRA → I420 (1080p, C `-O2`) | `2.98 ms/frame` | `2.98 ms/frame` (< 8 ms mục tiêu) |
-| OpenH264 1080p (Motion) | `15.10 ms` (1 slice, ScreenMode; YouTube thực tế ~7 fps) | **`0.88 ms/frame`** (4 slices `SM_FIXEDSLCNUM_SLICE`, `CAMERA_VIDEO_REAL_TIME`, `LOW_COMPLEXITY`) |
-| OpenH264 1080p (Office text) | `9.31 ms/frame` (ScreenMode) | **`4.25 ms/frame`** (CameraMode, 4 slices) |
-| Media Foundation HW H.264 (Intel QSV MFT, CPU NV12) | Chưa có | Đã triển khai & test pass (`37.86 ms/frame` do CPU→GPU copy; `NewBestEncoder` tự benchmark < 15 ms nên tự chọn 4-slice OpenH264 nhanh hơn) |
-| Kiến trúc pipeline | 1 luồng capture+encode, dễ tích luỹ trễ | **2 luồng tách biệt + khe đơn latest-frame-wins** (0 hàng chờ), `Duration` theo timestamp capture thật, tự hạ bậc `1080p → 900p → 720p` |
-| UPnP (`diag --rtc` trên mạng nhà) | Lỗi do router trả external IP `""` | **OK** (`UPnP-IGDv2`, mapped & kiểm chứng STUN khớp **`116.108.185.34:51250`**) |
+## Kết quả Phase 3.1 (ĐÃ XÁC NHẬN)
+- Cùng Wi-Fi, YouTube 1080p trên iPhone Safari: **23 fps**, bitrate **2830 kbps**, RTT **7 ms**, decode **6 ms**, dropped **0**, Host `cap 4.2 · conv 4.5 · enc 7.8 ms · OpenH264 (SW)`, độ trễ khứ hồi **TB 137 ms (min 100, max 178)**.
 
 ---
 
-## Chi tiết Phase 3.1 (2026-11-29)
-- **Đo từng khâu & `diag` phần cứng:** `host/internal/encode/sysdiag*` liệt kê CPU, GPU, và encoder H.264 phần cứng Media Foundation (`NVIDIA H.264 Encoder MFT`, `Intel® Quick Sync Video H.264 Encoder MFT`); Host gửi `hstats` mỗi giây lên Controller.
-- **Zero-queue + True timestamps + Auto-resolution:** `host/internal/peer/streamer.go` tách 2 goroutine capture/encode qua khe đơn latest-frame-wins, đếm số frame bỏ, dùng `capturedAt` thật cho `Duration`, tự hạ bậc `1080p → 900p → 720p` khi quá ngân sách 2 giây liên tiếp và tăng lại sau 5 giây dư tải.
-- **OpenH264 đa luồng & MF HW H.264:** `host/internal/encode/openh264_c.c` bật 4 slices + `iMultipleThreadIdc=4`; thêm `host/internal/encode/mf_h264*` theo interface `Encoder` + `NewBestEncoder` tự chọn encoder nhanh nhất.
-- **Controller (`web/src/ui/viewer.tsx`, `stats.ts`, `session.ts`):** Đọc marker độ trễ trong `requestVideoFrameCallback`, hiển thị `Jitter buffer`, trạng thái `jitterBufferTarget`, và dòng `Host: cap ... · conv ... · enc ... · fps chụp/mã hoá ... · bỏ ... · encoder ...`.
-- **UPnP 3 nhánh + kiểm chứng STUN:** `host/internal/netmap/netmap.go` + unit test `TestUPnPThreeWayClassificationAndSTUNVerify` (phân biệt rỗng/lỗi, private/double-NAT, public).
+## Phần A: Chẩn đoán dứt điểm đường 5G & Sửa lỗi nhỏ (2026-11-29)
+- **Kết luận A5 — Trường hợp (2) (Chiều vào bị chặn / 2 lớp NAT):**
+  - `mrhost.exe diag --rtc` đã chạy kiểm thử RFC 5780 (`CHANGE-REQUEST`) qua `stun.freeswitch.org:3478` trên đúng cổng UDP `51250` đã mở UPnP:
+    `Inbound: Chiều vào: BỊ CHẶN (Address-and-Port-Dependent Filtering; có thể có 2 lớp NAT)`.
+  - Giữ nguyên cơ chế ưu tiên P2P + hộp thoại xin phép dùng Metered.ca sau 8 giây, không yêu cầu chỉnh modem/router.
+- **Bổ sung & Sửa lỗi:**
+  - `host/internal/netmap/udp_trace.go`: log mọi STUN Binding Request đến cổng ICE khi chạy `--verbose`.
+  - `web/src/ui/relay-modal.tsx`: thêm nút **Copy log chẩn đoán** ngay trong hộp thoại trung gian.
+  - `web/src/ui/viewer.tsx`: sửa overlay hiện `"Đang kết nối..."` khi `ctl` chưa mở.
+  - `web/src/rtc/session.ts` & `host/internal/peer/streamer.go`: áp lại `receiver.jitterBufferTarget = 0` khi track `unmute`, sau 1s và sau mỗi lần ICE restart; kẹp `Duration` sample trong `[5ms, 100ms]` tránh jitter giả.
+
+---
+
+## Phần B: Phase 4 — Điều khiển chuột, bàn phím, cảm ứng (2026-11-29)
+- **Host Input (`host/internal/input/`):**
+  - `keymap.go`: bảng map đầy đủ `KeyboardEvent.code` → Windows Set-1 scancode + `KEYEVENTF_EXTENDEDKEY` + media VK.
+  - `sendinput_windows.go`: chuột tuyệt đối `MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK` quy đổi chính xác từ màn hình chính sang virtual desktop (đúng ở scale 125%/150% và khi stream hạ 900p/720p), 5 nút chuột, cuộn dọc/ngang mịn có tích luỹ phần dư, `KEYEVENTF_UNICODE` hỗ trợ tiếng Việt + cặp surrogate emoji, tổ hợp phím `combo`, tự `ReleaseAll()` khi ngắt kết nối/đóng DataChannel/mất focus, rate limiter chống flood.
+  - Nút `Ctrl+Alt+Del` (`{t:"sas"}`) hiện thông báo `"Ctrl+Alt+Del cần chế độ Windows Service (Phase 8)."`.
+- **Controller Input (`web/src/input/` & `web/src/ui/viewer.tsx`):**
+  - `coords.ts`: quy đổi toạ độ chuột/chạm sang `0..65535` tính đúng letterbox và zoom/pan cục bộ.
+  - Desktop: pointer events gộp theo `requestAnimationFrame` qua kênh binary `mouse`; bắt phím + `preventDefault` + `navigator.keyboard.lock()` khi toàn màn hình (Chromium); gửi `release` khi mất focus.
+  - Cảm ứng (`touch.ts`): 2 chế độ **Pad** (trackpad mặc định điện thoại: di tương đối có gia tốc + con trỏ ảo tức thì, chạm=click trái, double-tap=double-click, 2 ngón chạm=click phải, 2 ngón kéo=cuộn, giữ rồi kéo=kéo-thả) và **Chạm** (mặc định tablet: chạm đâu click đó, giữ=click phải), cộng chế độ **Zoom** riêng để tránh xung đột cử chỉ.
+  - Bàn phím ảo (`ime.ts`): `<textarea>` ẩn có ký tự sentinel hỗ trợ gõ tiếng Việt Telex/VNI trên iOS & Android, kèm thanh phím đặc biệt cuộn ngang (phím dính `Ctrl`/`Alt`/`Shift`/`Win`, `Esc`, `Tab`, `Del`, `Home`, `End`, mũi tên, `F1–F12`, `Ctrl+C/V/Z`, `Alt+F4`, `Win+R/D`, `Ctrl+Alt+Del`).
+  - Toolbar gọn 1 hàng không rớt dòng trên điện thoại, thu gọn thành 1 nút nổi (`☰`) kéo di chuyển được.
 
 **Kết quả kiểm tra tự động:**
-- `go test -v ./...`: **PASS** toàn bộ 6 package (`config`, `encode`, `netmap`, `peer`, `signal`, `turn`).
-- `npm.cmd test`: **PASS** (5/5 tests).
-- `tools/build.ps1`: **PASS**.
-- `.\bin\mrhost.exe diag --rtc`: **PASS** — UPnP `OK (116.108.185.34:51250)` + STUN + 4/4 TURN Allocate OK.
+- `go test -v ./...`: **PASS** cả 7 package (`config`, `encode`, `input`, `netmap`, `peer`, `signal`, `turn`).
+- `npm.cmd test` (Vitest): **PASS** (11/11 tests: `input.test.ts` + `envelope.test.ts`).
+- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist/{index,viewer,debug-rtc,debug-signal}.html`).

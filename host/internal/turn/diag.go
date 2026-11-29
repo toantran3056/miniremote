@@ -322,3 +322,114 @@ func parseTURNURL(raw string) (scheme, hostPort, transport string) {
 	}
 	return scheme, hostPart, transport
 }
+
+// InboundFilterResult reports the outcome of an RFC 5780 STUN CHANGE-REQUEST test
+// sent from the exact UPnP-mapped UDP socket.
+type InboundFilterResult struct {
+	Server        string
+	ServerSupport bool
+	InboundOpen   bool
+	FilteringType string // "Endpoint-Independent", "Address-Dependent", "Address-and-Port-Dependent", "Unknown"
+	StatusText    string
+}
+
+var defaultRFC5780Servers = []string{
+	"stun.stunprotocol.org:3478",
+	"stun.voip.blackberry.com:3478",
+	"stun.freeswitch.org:3478",
+}
+
+// ProbeInboundFiltering runs RFC 5780 CHANGE-REQUEST tests (ChangeIP+ChangePort, then ChangePort)
+// on the exact bound UDP PacketConn to determine if unsolicited inbound UDP packets reach the mapped port.
+func ProbeInboundFiltering(ctx context.Context, pc net.PacketConn) InboundFilterResult {
+	res := InboundFilterResult{
+		FilteringType: "Unknown",
+		StatusText:    "Không xác định (STUN server RFC 5780 không phản hồi)",
+	}
+	if pc == nil {
+		return res
+	}
+
+	const attrChangeRequest stun.AttrType = 0x0003
+	const attrOtherAddress stun.AttrType = 0x802C
+	const attrChangedAddress stun.AttrType = 0x0005
+
+	for _, hostPort := range defaultRFC5780Servers {
+		if ctx.Err() != nil {
+			break
+		}
+		raddr, err := net.ResolveUDPAddr("udp4", hostPort)
+		if err != nil {
+			continue
+		}
+
+		// Step 1: Normal binding request to verify server supports RFC 5780 OTHER-ADDRESS / CHANGED-ADDRESS
+		resp1, err := stunRoundTrip(pc, raddr, nil, 2500*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		if !resp1.Contains(attrOtherAddress) && !resp1.Contains(attrChangedAddress) {
+			continue
+		}
+
+		res.Server = hostPort
+		res.ServerSupport = true
+
+		// Step 2: Request reply from DIFFERENT IP + DIFFERENT PORT (flags = 0x06)
+		changeBoth := []byte{0x00, 0x00, 0x00, 0x06}
+		if _, err := stunRoundTrip(pc, raddr, func(m *stun.Message) {
+			m.Add(attrChangeRequest, changeBoth)
+		}, 2500*time.Millisecond); err == nil {
+			res.InboundOpen = true
+			res.FilteringType = "Endpoint-Independent"
+			res.StatusText = "Chiều vào: MỞ (Endpoint-Independent Filtering)"
+			return res
+		}
+
+		// Step 3: Request reply from SAME IP + DIFFERENT PORT (flags = 0x02)
+		changePort := []byte{0x00, 0x00, 0x00, 0x02}
+		if _, err := stunRoundTrip(pc, raddr, func(m *stun.Message) {
+			m.Add(attrChangeRequest, changePort)
+		}, 2500*time.Millisecond); err == nil {
+			res.InboundOpen = false
+			res.FilteringType = "Address-Dependent"
+			res.StatusText = "Chiều vào: BỊ CHẶN (Address-Dependent Filtering; có thể có 2 lớp NAT)"
+			return res
+		}
+
+		res.InboundOpen = false
+		res.FilteringType = "Address-and-Port-Dependent"
+		res.StatusText = "Chiều vào: BỊ CHẶN (Address-and-Port-Dependent Filtering; có thể có 2 lớp NAT)"
+		return res
+	}
+	return res
+}
+
+func stunRoundTrip(pc net.PacketConn, raddr *net.UDPAddr, mutate func(*stun.Message), timeout time.Duration) (*stun.Message, error) {
+	msg := stun.MustBuild(stun.TransactionID, stun.BindingRequest)
+	if mutate != nil {
+		mutate(msg)
+		msg.Encode()
+	}
+	_ = pc.SetDeadline(time.Now().Add(timeout))
+	defer pc.SetDeadline(time.Time{})
+
+	if _, err := pc.WriteTo(msg.Raw, raddr); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil {
+			return nil, err
+		}
+		var resp stun.Message
+		resp.Raw = append([]byte(nil), buf[:n]...)
+		if err := resp.Decode(); err != nil {
+			continue
+		}
+		if resp.TransactionID == msg.TransactionID {
+			return &resp, nil
+		}
+	}
+}

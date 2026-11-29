@@ -1,17 +1,28 @@
+import { useState } from 'preact/hooks';
 import type { RelayPromptState } from '../rtc/session';
 
 export function RelayConsentModal({
   prompt,
   onApprove,
   onCancel,
+  onCopyDiagLog,
 }: {
   prompt: RelayPromptState;
   onApprove: () => void;
   onCancel: () => void;
+  onCopyDiagLog?: () => Promise<void> | void;
 }) {
+  const [copied, setCopied] = useState(false);
   const usedStr = prompt.usage
     ? `${prompt.usage.usedMB.toFixed(1)} / ${prompt.usage.budgetMB} MB`
     : '0 / 500 MB';
+
+  const handleCopy = async () => {
+    if (!onCopyDiagLog) return;
+    await onCopyDiagLog();
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
 
   return (
     <div
@@ -50,35 +61,54 @@ export function RelayConsentModal({
             Tốn hạn mức trung gian: đã dùng <strong>{usedStr}</strong> tháng này.
           </li>
         </ul>
-        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-          <button
-            onClick={onCancel}
-            style={{
-              background: '#334155',
-              color: '#f8fafc',
-              border: 'none',
-              borderRadius: 8,
-              padding: '10px 14px',
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            Huỷ
-          </button>
-          <button
-            onClick={onApprove}
-            style={{
-              background: '#d97706',
-              color: '#fff',
-              border: 'none',
-              borderRadius: 8,
-              padding: '10px 14px',
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            Tiếp tục qua trung gian
-          </button>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between', flexWrap: 'wrap', alignItems: 'center' }}>
+          {onCopyDiagLog && (
+            <button
+              onClick={() => void handleCopy()}
+              style={{
+                background: '#0f172a',
+                color: '#93c5fd',
+                border: '1px solid #334155',
+                borderRadius: 8,
+                padding: '9px 12px',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {copied ? 'Đã copy log!' : 'Copy log chẩn đoán'}
+            </button>
+          )}
+          <div style={{ display: 'flex', gap: 8, marginLeft: 'auto' }}>
+            <button
+              onClick={onCancel}
+              style={{
+                background: '#334155',
+                color: '#f8fafc',
+                border: 'none',
+                borderRadius: 8,
+                padding: '10px 14px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Huỷ
+            </button>
+            <button
+              onClick={onApprove}
+              style={{
+                background: '#d97706',
+                color: '#fff',
+                border: 'none',
+                borderRadius: 8,
+                padding: '10px 14px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Tiếp tục qua trung gian
+            </button>
+          </div>
         </div>
       </div>
     </div>

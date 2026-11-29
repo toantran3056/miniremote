@@ -343,6 +343,7 @@ function DebugRtcApp() {
             clientRef.current?.cancelRelay();
             setConnected(false);
           }}
+          onCopyDiagLog={copyLogs}
         />
       )}
 

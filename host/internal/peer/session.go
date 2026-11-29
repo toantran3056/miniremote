@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"miniremote/host/internal/config"
+	"miniremote/host/internal/input"
 	"miniremote/host/internal/turn"
 )
 
@@ -89,6 +91,7 @@ type Session struct {
 	pc         *webrtc.PeerConnection
 	cfg        *config.Config
 	usage      *config.UsageTracker
+	inputCtrl  *input.Controller
 	cb         Callbacks
 	logger     *slog.Logger
 
@@ -151,6 +154,7 @@ func NewSession(
 		pc:          pc,
 		cfg:         cfg,
 		usage:       usage,
+		inputCtrl:   input.NewController(nil),
 		cb:          cb,
 		logger:      logger,
 		expectedFPs: make(map[string]bool),
@@ -230,6 +234,11 @@ func (s *Session) setupCtlChannel(dc *webrtc.DataChannel) {
 		s.verifyDTLSFingerprint()
 		s.checkSelectedPairAndNotify()
 	})
+	dc.OnClose(func() {
+		if s.inputCtrl != nil {
+			s.inputCtrl.ReleaseAll()
+		}
+	})
 
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 		if !msg.IsString {
@@ -248,8 +257,13 @@ func (s *Session) setupMouseChannel(dc *webrtc.DataChannel) {
 	dc.OnOpen(func() {
 		s.logger.Info("mouse DataChannel open", "session", s.ID)
 	})
-	dc.OnMessage(func(_ webrtc.DataChannelMessage) {
-		// Mouse input handling wired in Phase 4.
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if s.inputCtrl == nil || len(msg.Data) < 5 || msg.Data[0] != 1 {
+			return
+		}
+		x := binary.BigEndian.Uint16(msg.Data[1:3])
+		y := binary.BigEndian.Uint16(msg.Data[3:5])
+		s.inputCtrl.MoveAbs(x, y)
 	})
 }
 
@@ -281,10 +295,17 @@ func (s *Session) handleCtlBinary(data []byte) {
 
 func (s *Session) handleCtlText(raw []byte) {
 	var msg struct {
-		T     string `json:"t"`
-		ID    any    `json:"id"`
-		Ts    int64  `json:"ts"`
-		Bytes int64  `json:"bytes"`
+		T     string   `json:"t"`
+		ID    any      `json:"id"`
+		Ts    int64    `json:"ts"`
+		Bytes int64    `json:"bytes"`
+		B     int      `json:"b"`
+		D     bool     `json:"d"`
+		Dx    float64  `json:"dx"`
+		Dy    float64  `json:"dy"`
+		Code  string   `json:"code"`
+		S     string   `json:"s"`
+		Keys  []string `json:"keys"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -297,6 +318,35 @@ func (s *Session) handleCtlText(raw []byte) {
 			"id":     msg.ID,
 			"ts":     msg.Ts,
 			"hostTs": time.Now().UnixMilli(),
+		})
+	case "mb":
+		if s.inputCtrl != nil {
+			s.inputCtrl.MouseButton(msg.B, msg.D)
+		}
+	case "wh":
+		if s.inputCtrl != nil {
+			s.inputCtrl.MouseWheel(msg.Dx, msg.Dy)
+		}
+	case "key":
+		if s.inputCtrl != nil {
+			s.inputCtrl.Key(msg.Code, msg.D)
+		}
+	case "text":
+		if s.inputCtrl != nil {
+			s.inputCtrl.Text(msg.S)
+		}
+	case "combo":
+		if s.inputCtrl != nil {
+			s.inputCtrl.Combo(msg.Keys)
+		}
+	case "release":
+		if s.inputCtrl != nil {
+			s.inputCtrl.ReleaseAll()
+		}
+	case "sas":
+		s.sendCtlJSON(map[string]any{
+			"t":   "notice",
+			"msg": "Ctrl+Alt+Del cần chế độ Windows Service (Phase 8).",
 		})
 	case "bw_up_start":
 		s.mu.Lock()
@@ -585,6 +635,9 @@ func (s *Session) checkSelectedPairAndNotify() {
 func (s *Session) Close() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if s.inputCtrl != nil {
+		s.inputCtrl.ReleaseAll()
 	}
 	close(s.stopStats)
 	_ = s.pc.Close()

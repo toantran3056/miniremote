@@ -188,16 +188,32 @@ func runRTCDiag(dataDir string) {
 	nmLogger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	var diagUDP net.PacketConn
 	var stunVerify netmap.STUNProbeFunc
-	if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
+	diagPort := icePort
+	if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", diagPort)); err == nil {
 		diagUDP = c
+	} else if c2, err2 := net.ListenPacket("udp4", ":0"); err2 == nil {
+		diagUDP = c2
+		if ua, ok := c2.LocalAddr().(*net.UDPAddr); ok {
+			diagPort = ua.Port
+		}
+		fmt.Printf("Note    : UDP port %d đang bận (mrhost đang chạy?), test tạm trên cổng %d\n", icePort, diagPort)
+	}
+	if diagUDP != nil {
 		defer diagUDP.Close()
 		stunVerify = netmap.MakeSTUNVerifier(diagUDP, cfg.Network.STUNServers)
 	}
-	mapping := netmap.MapUDP(ctx, icePort, stunVerify, nmLogger)
+	mapping := netmap.MapUDP(ctx, diagPort, stunVerify, nmLogger)
 	if mapping.Res.OK {
 		fmt.Printf("Status  : OK (%s)\n", mapping.Res.Note)
 		fmt.Printf("Method  : %s\n", mapping.Res.Method)
 		fmt.Printf("Mapped  : %s:%d -> local UDP %d\n", mapping.Res.ExternalIP, mapping.Res.ExternalPort, mapping.Res.InternalPort)
+		if diagUDP != nil {
+			inRes := turn.ProbeInboundFiltering(ctx, diagUDP)
+			fmt.Printf("Inbound : %s\n", inRes.StatusText)
+			if inRes.Server != "" {
+				fmt.Printf("Filter  : %s (via %s)\n", inRes.FilteringType, inRes.Server)
+			}
+		}
 		mapping.Close()
 	} else {
 		fmt.Printf("Status  : Không khả dụng (%s)\n", mapping.Res.Note)
@@ -398,8 +414,13 @@ func runConsole(args []string) {
 			if portMapping.Res.OK {
 				mappedPublicIP = portMapping.Res.ExternalIP
 				portMapping.StartRenew(ctx)
+				logger.Info("ICE UDPMux bound with mapped srflx candidate", "localPort", icePort, "srflx", fmt.Sprintf("%s:%d", mappedPublicIP, icePort))
 			}
-			udpMux = webrtc.NewICEUDPMux(nil, udpConn)
+			var muxConn net.PacketConn = udpConn
+			if *verbose {
+				muxConn = netmap.NewTracingPacketConn(udpConn, icePort, logger)
+			}
+			udpMux = webrtc.NewICEUDPMux(nil, muxConn)
 		} else {
 			logger.Warn("failed to bind fixed ICE UDP port; falling back to ephemeral ports", "port", icePort, "err", err)
 		}
