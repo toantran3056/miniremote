@@ -3,6 +3,9 @@
 package service
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,61 +246,243 @@ func Uninstall(opts UninstallOptions) error {
 	return nil
 }
 
-// Update replaces the installed binary in C:\Program Files\MiniRemote\ and restarts the service.
-func Update(dataDir string) error {
+// Update safely replaces the installed binary in C:\Program Files\MiniRemote\ and restarts the service.
+// Logs every step to %ProgramData%\MiniRemote\logs\update.log and rolls back automatically on failure.
+func Update(dataDir string, pauseOnExit bool) error {
 	if dataDir == "" {
 		dataDir = config.DefaultDataDir()
 	}
+
 	if !winutil.IsAdmin() {
-		return errors.New("cần chạy từ PowerShell với quyền Administrator (Run as Administrator)")
+		fmt.Println("Cần quyền Administrator để cập nhật Windows Service. Đang yêu cầu nâng quyền (UAC)...")
+		if err := relaunchUpdateElevated(dataDir); err != nil {
+			return fmt.Errorf("không nâng quyền được (hãy mở PowerShell bằng Run as Administrator và chạy lại): %w", err)
+		}
+		return nil
 	}
+
+	defer func() {
+		if pauseOnExit {
+			fmt.Print("\nNhấn Enter để đóng cửa sổ này...")
+			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		}
+	}()
+
+	_ = os.MkdirAll(filepath.Join(dataDir, "logs"), 0o700)
+	logFilePath := filepath.Join(dataDir, "logs", "update.log")
+	logF, _ := os.OpenFile(logFilePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if logF != nil {
+		defer logF.Close()
+	}
+	stepLog := func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		fmt.Println(line)
+		if logF != nil {
+			_, _ = fmt.Fprintf(logF, "[%s] %s\n", time.Now().Format(time.RFC3339), line)
+		}
+	}
+
+	stepLog("=== Bắt đầu cập nhật MiniRemote Windows Service ===")
 	srcExe, err := os.Executable()
 	if err != nil {
+		stepLog("[LỖI] Không xác định được đường dẫn mrhost.exe: %v", err)
 		return err
 	}
 	dstExe := filepath.Join(InstallDir, "mrhost.exe")
+	oldExe := dstExe + ".old"
+
+	// (a) Remove any leftover .old from a previous update
+	if err := os.Remove(oldExe); err == nil {
+		stepLog("[OK]   Đã dọn tệp cũ %s", oldExe)
+	}
 
 	m, err := mgr.Connect()
 	if err != nil {
+		stepLog("[LỖI] Không kết nối được Service Control Manager: %v", err)
 		return fmt.Errorf("kết nối SCM: %w", err)
 	}
 	defer m.Disconnect()
 
 	s, err := m.OpenService(ServiceName)
 	if err != nil {
+		stepLog("[LỖI] Service %s chưa được cài đặt: %v", ServiceName, err)
 		return fmt.Errorf("service %s chưa được cài đặt (hãy chạy mrhost.exe install): %w", ServiceName, err)
 	}
 	defer s.Close()
 
-	fmt.Printf("Đang dừng service %s...\n", ServiceName)
-	_ = stopServiceAndWait(s, 10*time.Second)
-	time.Sleep(400 * time.Millisecond)
+	// (b) Stop service and wait up to 20s for STOPPED
+	stepLog("[1/6] Đang dừng service %s (chờ tối đa 20 giây)...", ServiceName)
+	if err := stopServiceAndWait(s, 20*time.Second); err != nil {
+		stepLog("[CẢNH BÁO] Service chưa dừng hoàn toàn trong 20s (%v), tiếp tục tắt các tiến trình con...", err)
+	} else {
+		stepLog("[OK]   Service %s đã dừng (STOPPED).", ServiceName)
+	}
 
-	if err := os.MkdirAll(InstallDir, 0755); err != nil {
-		return err
+	// (c) Terminate any remaining mrhost.exe processes running from InstallDir (tray, agent, sendto)
+	killed := terminateInstalledProcesses(InstallDir)
+	stepLog("[2/6] Đã dừng %d tiến trình mrhost.exe đang chạy trong %s (tray/agent).", killed, InstallDir)
+	time.Sleep(300 * time.Millisecond)
+
+	// Helper to rollback and restart old service if anything fails below
+	renamedOld := false
+	rollback := func(cause error) error {
+		stepLog("[LỖI] Cập nhật thất bại (%v) — đang tự khôi phục bản cũ...", cause)
+		if renamedOld {
+			_ = os.Remove(dstExe)
+			if rErr := os.Rename(oldExe, dstExe); rErr != nil {
+				stepLog("[CẢNH BÁO] Khôi phục %s thất bại: %v", dstExe, rErr)
+			} else {
+				stepLog("[OK]   Đã khôi phục bản cũ %s.", dstExe)
+			}
+		}
+		if sErr := s.Start(); sErr == nil {
+			_ = waitServiceState(s, svc.Running, 15*time.Second)
+			stepLog("[OK]   Đã khởi động lại service bản cũ.")
+		}
+		return cause
+	}
+
+	// (d) Safe replacement: rename old -> .old, copy new + DLL, verify SHA-256 & version
+	if err := os.MkdirAll(InstallDir, 0o755); err != nil {
+		return rollback(fmt.Errorf("tạo %s: %w", InstallDir, err))
 	}
 	if !strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(dstExe)) {
-		if err := copyFile(srcExe, dstExe); err != nil {
-			return fmt.Errorf("cập nhật mrhost.exe: %w", err)
+		stepLog("[3/6] Đang thay tệp %s -> %s...", srcExe, dstExe)
+		if _, stErr := os.Stat(dstExe); stErr == nil {
+			if rErr := os.Rename(dstExe, oldExe); rErr != nil {
+				return rollback(fmt.Errorf("đổi tên bản cũ sang .old: %w", rErr))
+			}
+			renamedOld = true
 		}
+		if cErr := copyFile(srcExe, dstExe); cErr != nil {
+			return rollback(fmt.Errorf("sao chép mrhost.exe mới: %w", cErr))
+		}
+		srcHash, h1 := fileSHA256(srcExe)
+		dstHash, h2 := fileSHA256(dstExe)
+		if h1 != nil || h2 != nil || srcHash != dstHash {
+			return rollback(fmt.Errorf("xác minh SHA-256 tệp mới thất bại (src=%s dst=%s)", srcHash, dstHash))
+		}
+		verStr := queryExeVersion(dstExe)
+		stepLog("[OK]   Đã thay & xác minh SHA-256 (%s...), phiên bản mới: %s", dstHash[:12], verStr)
+	} else {
+		stepLog("[3/6] Đang chạy trực tiếp từ %s, bỏ qua bước sao chép exe.", dstExe)
 	}
 	copyOpenH264DLLs(filepath.Dir(srcExe), InstallDir)
+
+	// (e) Start service and wait up to 20s for RUNNING
+	stepLog("[4/6] Đang khởi động lại service %s...", ServiceName)
+	if err := s.Start(); err != nil {
+		return rollback(fmt.Errorf("khởi động lại service: %w", err))
+	}
+	if err := waitServiceState(s, svc.Running, 20*time.Second); err != nil {
+		return rollback(fmt.Errorf("service chưa đạt trạng thái Running: %w", err))
+	}
+	stepLog("[OK]   Service %s đã chạy (RUNNING); khay hệ thống sẽ tự khởi động lại.", ServiceName)
+
+	// (f) Create/update SendTo shortcut
+	stepLog("[5/6] Đang cập nhật lối tắt Chuột phải -> Send to -> MiniRemote...")
 	if err := createSendToShortcut(dstExe); err != nil {
-		fmt.Fprintf(os.Stderr, "Cảnh báo: không tạo được lối tắt SendTo: %v\n", err)
+		stepLog("[CẢNH BÁO] Không tạo được lối tắt SendTo: %v", err)
+	} else {
+		stepLog("[OK]   Đã cập nhật lối tắt SendTo.")
 	}
 
-	fmt.Printf("Đang khởi động lại service %s...\n", ServiceName)
-	if err := s.Start(); err != nil {
-		return fmt.Errorf("khởi động lại service: %w", err)
+	// Best-effort cleanup of .old now (also cleaned on next service start)
+	if err := os.Remove(oldExe); err == nil {
+		stepLog("[6/6] Đã xoá tệp tạm %s.", oldExe)
+	} else {
+		stepLog("[6/6] Tệp %s sẽ được tự xoá ở lần khởi động tiếp theo.", oldExe)
 	}
-	if err := waitServiceState(s, svc.Running, 10*time.Second); err != nil {
-		return err
-	}
-	fmt.Printf("Đã cập nhật và khởi động lại %s thành công!\n", ServiceName)
+
+	stepLog("=== Cập nhật %s THÀNH CÔNG! (Log: %s) ===", ServiceName, logFilePath)
 	return nil
 }
 
-// PrintStatus prints the current service state, active session, Host ID, and trusted device count.
+func relaunchUpdateElevated(dataDir string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	verb, _ := syscall.UTF16PtrFromString("runas")
+	file, _ := syscall.UTF16PtrFromString(exe)
+	params, _ := syscall.UTF16PtrFromString(fmt.Sprintf(`update --pause --data-dir "%s"`, dataDir))
+	procShellExec := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW")
+	r, _, callErr := procShellExec.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(file)), uintptr(unsafe.Pointer(params)), 0, 1)
+	if r <= 32 {
+		return fmt.Errorf("ShellExecuteW(runas) code=%d: %w", r, callErr)
+	}
+	return nil
+}
+
+// terminateInstalledProcesses stops all mrhost.exe instances running from installDir except the current PID.
+func terminateInstalledProcesses(installDir string) int {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return 0
+	}
+
+	selfPID := uint32(os.Getpid())
+	wantPrefix := strings.ToLower(filepath.Clean(installDir)) + `\`
+	killed := 0
+
+	for {
+		name := windows.UTF16ToString(pe.ExeFile[:])
+		if pe.ProcessID != selfPID && strings.EqualFold(name, "mrhost.exe") {
+			if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, pe.ProcessID); err == nil {
+				buf := make([]uint16, 1024)
+				sz := uint32(len(buf))
+				if qErr := windows.QueryFullProcessImageName(h, 0, &buf[0], &sz); qErr == nil {
+					full := strings.ToLower(filepath.Clean(windows.UTF16ToString(buf[:sz])))
+					if strings.HasPrefix(full, wantPrefix) {
+						if tErr := windows.TerminateProcess(h, 0); tErr == nil {
+							_, _ = windows.WaitForSingleObject(h, 3000)
+							killed++
+						}
+					}
+				}
+				_ = windows.CloseHandle(h)
+			}
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return killed
+}
+
+func fileSHA256(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func queryExeVersion(exePath string) string {
+	out, err := exec.Command(exePath, "version").Output()
+	if err != nil {
+		return "(không đọc được)"
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 0 {
+		return "(trống)"
+	}
+	return strings.TrimSpace(lines[0])
+}
+
+// PrintStatus prints the current service state, versions (installed vs local), active session, Host ID, and trusted device count.
 func PrintStatus(dataDir string) error {
 	if dataDir == "" {
 		dataDir = config.DefaultDataDir()
@@ -306,6 +491,16 @@ func PrintStatus(dataDir string) error {
 	fmt.Printf("  Thư mục dữ liệu : %s\n", dataDir)
 	fmt.Printf("  Console session : %d (đăng nhập: %v)\n",
 		winutil.ActiveConsoleSessionID(), winutil.HasLoggedInUser(winutil.ActiveConsoleSessionID()))
+
+	installedExe := filepath.Join(InstallDir, "mrhost.exe")
+	if _, err := os.Stat(installedExe); err == nil {
+		fmt.Printf("  Bản đang cài    : %s (%s)\n", queryExeVersion(installedExe), installedExe)
+	} else {
+		fmt.Printf("  Bản đang cài    : (chưa có tại %s)\n", installedExe)
+	}
+	if curExe, err := os.Executable(); err == nil {
+		fmt.Printf("  Bản hiện tại    : %s (%s)\n", queryExeVersion(curExe), curExe)
+	}
 
 	if m, err := mgr.Connect(); err == nil {
 		defer m.Disconnect()

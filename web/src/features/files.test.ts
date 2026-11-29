@@ -8,7 +8,6 @@ import {
   detectSaveStrategy,
   encodeChunkFrame,
   HIGH_WATER_BYTES,
-  LOW_WATER_BYTES,
   streamFileUpload,
 } from './files';
 

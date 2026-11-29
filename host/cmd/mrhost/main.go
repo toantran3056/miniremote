@@ -35,7 +35,7 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-const appVersion = "0.8.3-dev"
+const appVersion = "0.8.4-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -159,8 +159,9 @@ func runUninstallCmd(args []string) {
 func runUpdateCmd(args []string) {
 	fs := flag.NewFlagSet("update", flag.ExitOnError)
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	pause := fs.Bool("pause", false, "wait for Enter before closing (used when auto-elevated)")
 	_ = fs.Parse(args)
-	if err := service.Update(*dataDir); err != nil {
+	if err := service.Update(*dataDir, *pause); err != nil {
 		fmt.Fprintf(os.Stderr, "Lỗi cập nhật: %v\n", err)
 		os.Exit(1)
 	}

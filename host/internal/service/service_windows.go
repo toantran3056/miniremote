@@ -225,6 +225,8 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	defer winutil.ReleaseMutex(mutexH)
 
 	r.logger.Info("MiniRemote Windows Service starting", "dataDir", r.dataDir, "exe", r.selfExe)
+	// Clean up any leftover mrhost.exe.old from a previous in-place update.
+	_ = os.Remove(r.selfExe + ".old")
 
 	cfg, err := config.LoadConfig(r.dataDir)
 	if err != nil {
