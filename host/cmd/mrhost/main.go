@@ -35,7 +35,7 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-const appVersion = "0.8.1-dev"
+const appVersion = "0.8.3-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -71,6 +71,11 @@ func main() {
 		runLogsCmd(os.Args[2:])
 	case "selftest":
 		runSelftestCmd(os.Args[2:])
+	case "sendto":
+		if err := service.RunSendTo(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "sendto error: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
 		printUsage()
@@ -380,6 +385,7 @@ func runConsole(args []string) {
 	noNostr := fs.Bool("no-nostr", false, "disable all Nostr relays")
 	noMQTT := fs.Bool("no-mqtt", false, "disable all MQTT brokers")
 	noTray := fs.Bool("no-tray", false, "disable Windows system tray icon")
+	e2eIsolated := fs.Bool("e2e-isolated", false, "use per-process mutex for isolated E2E test runs")
 	verbose := fs.Bool("verbose", false, "enable debug logging")
 	_ = fs.Parse(args)
 
@@ -389,14 +395,16 @@ func runConsole(args []string) {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
-	// Ensure run-console and Windows Service never run concurrently.
-	mutexH, mErr := winutil.AcquireHostMutex()
-	if mErr != nil {
-		fmt.Fprintln(os.Stderr, "Lỗi: MiniRemote Host (Windows Service hoặc một cửa sổ run-console khác) đang chạy.")
-		fmt.Fprintln(os.Stderr, "Hãy dừng service trước (PowerShell Admin: Stop-Service MiniRemote) hoặc dùng `mrhost.exe status` để kiểm tra.")
-		os.Exit(1)
+	// Ensure run-console and Windows Service never run concurrently (unless --e2e-isolated).
+	if !*e2eIsolated {
+		mutexH, mErr := winutil.AcquireHostMutex()
+		if mErr != nil {
+			fmt.Fprintln(os.Stderr, "Lỗi: MiniRemote Host (Windows Service hoặc một cửa sổ run-console khác) đang chạy.")
+			fmt.Fprintln(os.Stderr, "Hãy dừng service trước (PowerShell Admin: Stop-Service MiniRemote) hoặc dùng `mrhost.exe status` để kiểm tra.")
+			os.Exit(1)
+		}
+		defer winutil.ReleaseMutex(mutexH)
 	}
-	defer winutil.ReleaseMutex(mutexH)
 
 	if err := config.EnsureDataDir(*dataDir); err != nil {
 		logger.Error("cannot access data directory", "dir", *dataDir, "err", err)

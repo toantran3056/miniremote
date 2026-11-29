@@ -10,6 +10,7 @@ export interface FilesPanelProps {
   dirEntries: HostDirEntry[];
   dirLoading: boolean;
   dirError: string;
+  initialTab?: 'up' | 'down' | 'queue';
   onTogglePriority: (enabled: boolean) => void;
   onBrowse: (path: string) => void;
   onUploadFiles: (files: FileList | File[]) => void;
@@ -22,6 +23,50 @@ export interface FilesPanelProps {
 type FileTab = 'up' | 'down' | 'queue';
 type SortBy = 'name' | 'size' | 'date';
 
+function rootVisual(name: string): { icon: string; label: string } {
+  const low = name.trim().toLowerCase();
+  if (low === 'desktop') return { icon: '🖥️', label: 'Màn hình nền' };
+  if (low === 'downloads') return { icon: '⬇️', label: 'Tải về' };
+  if (low === 'documents') return { icon: '📄', label: 'Tài liệu' };
+  if (low === 'pictures') return { icon: '🖼️', label: 'Ảnh' };
+  if (low === 'videos') return { icon: '🎬', label: 'Video' };
+  if (low.startsWith('ổ đĩa') || /^[a-z]:\\?$/i.test(low)) {
+    return { icon: '💾', label: name };
+  }
+  return { icon: '📁', label: name };
+}
+
+function fileTypeIcon(entry: HostDirEntry): string {
+  if (entry.isDir) return '📁';
+  const dot = entry.name.lastIndexOf('.');
+  const ext = dot >= 0 ? entry.name.slice(dot + 1).toLowerCase() : '';
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'svg'].includes(ext)) return '🖼️';
+  if (['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v'].includes(ext)) return '🎬';
+  if (['mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg'].includes(ext)) return '🎵';
+  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'csv'].includes(ext)) return '📄';
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return '📦';
+  return '📎';
+}
+
+function buildBreadcrumbs(dirPath: string): Array<{ label: string; path: string }> {
+  const crumbs: Array<{ label: string; path: string }> = [{ label: '🏠 Gốc', path: '' }];
+  if (!dirPath) return crumbs;
+  const parts = dirPath.split(/[\\/]+/).filter(Boolean);
+  let acc = '';
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (i === 0 && seg.endsWith(':')) {
+      acc = `${seg}\\`;
+    } else if (acc.endsWith('\\')) {
+      acc = `${acc}${seg}`;
+    } else {
+      acc = acc ? `${acc}\\${seg}` : seg;
+    }
+    crumbs.push({ label: seg, path: acc });
+  }
+  return crumbs;
+}
+
 export function FilesPanel({
   transfers,
   prioritizeFile,
@@ -29,6 +74,7 @@ export function FilesPanel({
   dirEntries,
   dirLoading,
   dirError,
+  initialTab,
   onTogglePriority,
   onBrowse,
   onUploadFiles,
@@ -37,14 +83,18 @@ export function FilesPanel({
   onShareOrSave,
   onClose,
 }: FilesPanelProps) {
-  const [tab, setTab] = useState<FileTab>('up');
+  const [tab, setTab] = useState<FileTab>(initialTab ?? 'up');
   const [sortBy, setSortBy] = useState<SortBy>('name');
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const ios = isIOSDevice();
 
   useEffect(() => {
-    if (tab === 'down' && dirEntries.length === 0 && !dirLoading) {
-      onBrowse('');
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (tab === 'down' && dirEntries.length === 0 && !dirLoading && !dirError) {
+      onBrowse(dirPath);
     }
   }, [tab]);
 
@@ -60,18 +110,9 @@ export function FilesPanel({
   });
 
   const selectedList = sortedEntries.filter((e) => !e.isDir && selected[e.path]);
+  const selectedTotalBytes = selectedList.reduce((acc, e) => acc + (e.size || 0), 0);
   const activeCount = transfers.filter((tr) => tr.status === 'active' || tr.status === 'queued').length;
-
-  const goParent = () => {
-    if (!dirPath) return;
-    const trimmed = dirPath.replace(/[\\/]+$/, '');
-    const idx = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
-    if (idx <= 2) {
-      onBrowse('');
-      return;
-    }
-    onBrowse(trimmed.slice(0, idx));
-  };
+  const crumbs = buildBreadcrumbs(dirPath);
 
   const handleDownloadSelected = () => {
     if (selectedList.length === 0) return;
@@ -128,10 +169,10 @@ export function FilesPanel({
         {tab === 'up' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
             <label style={styles.uploadBox}>
-              <div style={{ fontSize: '1.4rem', marginBottom: 6 }}>📤</div>
-              <div style={{ fontWeight: 700, fontSize: '0.94rem' }}>Chọn tệp hoặc ảnh để gửi lên Windows</div>
+              <div style={{ fontSize: '1.6rem', marginBottom: 6 }}>📤</div>
+              <div style={{ fontWeight: 700, fontSize: '0.95rem' }}>Chọn ảnh hoặc tệp để gửi lên máy tính</div>
               <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 4 }}>
-                Hỗ trợ chọn nhiều tệp (trên máy tính có thể kéo-thả thẳng vào màn hình)
+                Hỗ trợ chọn nhiều tệp cùng lúc (trên máy tính có thể kéo-thả thẳng vào màn hình)
               </div>
               <input
                 type="file"
@@ -156,144 +197,224 @@ export function FilesPanel({
         {/* TAB 2: BROWSE & DOWNLOAD */}
         {tab === 'down' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+            {/* Breadcrumb bar + Sort */}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <button type="button" style={styles.smallBtn} disabled={!dirPath} onClick={goParent}>
-                ↑ Lên
-              </button>
-              <button type="button" style={styles.smallBtn} onClick={() => onBrowse('')}>
-                Thư mục gốc
-              </button>
-              <select
-                style={styles.sortSelect}
-                value={sortBy}
-                onChange={(e) => setSortBy((e.target as HTMLSelectElement).value as SortBy)}
-              >
-                <option value="name">Tên</option>
-                <option value="size">Kích thước</option>
-                <option value="date">Ngày sửa</option>
-              </select>
-            </div>
-
-            <div style={styles.pathBar}>{dirPath || 'Thư mục gốc được phép'}</div>
-            {dirError && <div style={styles.errBox}>{dirError}</div>}
-
-            <div style={styles.dirList}>
-              {dirLoading ? (
-                <div style={{ padding: 12, color: '#94a3b8', fontSize: '0.84rem' }}>Đang tải...</div>
-              ) : sortedEntries.length === 0 ? (
-                <div style={{ padding: 12, color: '#94a3b8', fontSize: '0.84rem' }}>Thư mục trống.</div>
-              ) : (
-                sortedEntries.map((ent) => (
-                  <div
-                    key={ent.path}
-                    style={styles.dirRow}
-                    onClick={() => {
-                      if (ent.isDir) {
-                        onBrowse(ent.path);
-                      } else {
-                        setSelected((prev) => ({ ...prev, [ent.path]: !prev[ent.path] }));
-                      }
-                    }}
-                  >
-                    {!ent.isDir ? (
-                      <input
-                        type="checkbox"
-                        checked={Boolean(selected[ent.path])}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) =>
-                          setSelected((prev) => ({
-                            ...prev,
-                            [ent.path]: (e.target as HTMLInputElement).checked,
-                          }))
-                        }
-                      />
-                    ) : (
-                      <span>📂</span>
-                    )}
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: '0.86rem', fontWeight: ent.isDir ? 700 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {ent.name}
-                      </div>
-                      {!ent.isDir && (
-                        <div style={{ fontSize: '0.73rem', color: '#94a3b8' }}>
-                          {formatBytes(ent.size)} · {formatUnixTimestamp(ent.modTime)}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))
+              <div style={styles.breadcrumbBar}>
+                {crumbs.map((c, idx) => (
+                  <span key={c.path || 'root'} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    {idx > 0 && <span style={{ color: '#64748b' }}>›</span>}
+                    <button
+                      type="button"
+                      style={{
+                        ...styles.crumbBtn,
+                        color: idx === crumbs.length - 1 ? '#f8fafc' : '#93c5fd',
+                        fontWeight: idx === crumbs.length - 1 ? 700 : 500,
+                      }}
+                      onClick={() => onBrowse(c.path)}
+                    >
+                      {c.label}
+                    </button>
+                  </span>
+                ))}
+              </div>
+              {dirPath !== '' && (
+                <select
+                  style={styles.sortSelect}
+                  value={sortBy}
+                  onChange={(e) => setSortBy((e.target as HTMLSelectElement).value as SortBy)}
+                  title="Sắp xếp"
+                >
+                  <option value="name">Tên</option>
+                  <option value="size">Cỡ</option>
+                  <option value="date">Ngày</option>
+                </select>
               )}
             </div>
 
+            {dirError && (
+              <div style={styles.errorBox}>
+                <div>{dirError}</div>
+                <button type="button" style={styles.retryBtn} onClick={() => onBrowse(dirPath)}>
+                  🔄 Thử lại
+                </button>
+              </div>
+            )}
+
+            {/* Directory Contents */}
+            <div style={styles.fileList}>
+              {dirLoading ? (
+                <div style={styles.emptyMsg}>Đang tải danh sách...</div>
+              ) : !dirError && sortedEntries.length === 0 ? (
+                <div style={styles.emptyMsg}>Thư mục trống</div>
+              ) : dirPath === '' ? (
+                /* Home Root Tiles Grid */
+                <div style={styles.rootGrid}>
+                  {sortedEntries.map((entry) => {
+                    const vis = rootVisual(entry.name);
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        style={styles.rootTile}
+                        onClick={() => onBrowse(entry.path)}
+                      >
+                        <span style={{ fontSize: '1.6rem' }}>{vis.icon}</span>
+                        <span style={{ fontSize: '0.86rem', fontWeight: 600, color: '#f1f5f9' }}>{vis.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                /* Folder & File Rows */
+                sortedEntries.map((entry) => {
+                  const isSel = Boolean(selected[entry.path]);
+                  return (
+                    <div
+                      key={entry.path}
+                      style={{
+                        ...styles.fileRow,
+                        background: isSel ? '#1e3a5f' : '#0f172a',
+                        borderColor: isSel ? '#38bdf8' : '#1e293b',
+                      }}
+                      onClick={() => {
+                        if (entry.isDir) {
+                          onBrowse(entry.path);
+                        } else {
+                          setSelected((prev) => ({ ...prev, [entry.path]: !prev[entry.path] }));
+                        }
+                      }}
+                    >
+                      {!entry.isDir ? (
+                        <input
+                          type="checkbox"
+                          checked={isSel}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            setSelected((prev) => ({ ...prev, [entry.path]: (e.target as HTMLInputElement).checked }))
+                          }
+                          style={{ width: 18, height: 18, flexShrink: 0 }}
+                        />
+                      ) : (
+                        <span style={{ width: 18, textAlign: 'center', flexShrink: 0 }} />
+                      )}
+                      <span style={{ fontSize: '1.15rem', flexShrink: 0 }}>{fileTypeIcon(entry)}</span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={styles.fileName}>{entry.name}</div>
+                        {!entry.isDir && (
+                          <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+                            {formatBytes(entry.size)}
+                            {entry.modTime ? ` · ${formatUnixTimestamp(entry.modTime)}` : ''}
+                          </div>
+                        )}
+                      </div>
+                      {entry.isDir && <span style={{ color: '#64748b', fontSize: '0.9rem' }}>›</span>}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Sticky Bottom Selection Bar */}
             {selectedList.length > 0 && (
-              <button type="button" style={styles.primaryBtn} onClick={handleDownloadSelected}>
-                Tải {selectedList.length} tệp đã chọn (
-                {formatBytes(selectedList.reduce((s, e) => s + e.size, 0))})
-              </button>
+              <div style={styles.bottomSelectBar}>
+                <div style={{ fontSize: '0.82rem', color: '#e2e8f0' }}>
+                  Đã chọn <strong>{selectedList.length}</strong> tệp ({formatBytes(selectedTotalBytes)})
+                </div>
+                <button type="button" style={styles.primaryBtn} onClick={handleDownloadSelected}>
+                  ⬇️ Tải về điện thoại
+                </button>
+              </div>
             )}
           </div>
         )}
 
-        {/* TAB 3: TRANSFERS QUEUE */}
+        {/* TAB 3: QUEUE & PROGRESS */}
         {tab === 'queue' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-            <label style={styles.prioToggle}>
-              <span>Ưu tiên truyền file (tắt giảm tốc theo video)</span>
+            <label style={styles.prioRow}>
+              <span>Ưu tiên truyền file (tối đa tốc độ, video có thể giảm mượt)</span>
               <input
                 type="checkbox"
                 checked={prioritizeFile}
                 onChange={(e) => onTogglePriority((e.target as HTMLInputElement).checked)}
+                style={{ width: 18, height: 18 }}
               />
             </label>
 
-            {transfers.length === 0 ? (
-              <div style={{ color: '#94a3b8', fontSize: '0.84rem', padding: 8 }}>Chưa có tệp nào đang truyền.</div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: '50dvh', overflowY: 'auto' }}>
-                {transfers.map((tr) => {
+            <div style={styles.fileList}>
+              {transfers.length === 0 ? (
+                <div style={styles.emptyMsg}>Chưa có tệp nào trong hàng đợi</div>
+              ) : (
+                transfers.map((tr) => {
                   const pct = tr.size > 0 ? Math.min(100, Math.round((tr.transferred / tr.size) * 100)) : 100;
                   return (
-                    <div key={tr.id} style={styles.trCard}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
-                        <div style={{ fontWeight: 600, fontSize: '0.86rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {tr.dir === 'up' ? '↑ ' : '↓ '}
-                          {tr.savedName || tr.name}
+                    <div key={tr.id} style={styles.queueRow}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <div style={styles.fileName}>
+                          {tr.dir === 'up' ? '📤' : '📥'} {tr.savedName || tr.name}
                         </div>
-                        <span style={{ fontSize: '0.75rem', color: '#93c5fd', flexShrink: 0 }}>{pct}%</span>
-                      </div>
-                      <div style={styles.barBg}>
-                        <div style={{ ...styles.barFill, width: `${pct}%` }} />
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.74rem', color: '#94a3b8', marginTop: 4 }}>
-                        <span>
-                          {tr.status === 'active'
-                            ? `${formatBytes(tr.transferred)} / ${formatBytes(tr.size)} · ${tr.speedMBps.toFixed(1)} MB/s${tr.etaSec !== null ? ` · còn ${tr.etaSec}s` : ''}`
-                            : tr.status === 'queued'
-                              ? 'Đang xếp hàng...'
-                              : tr.status === 'done'
-                                ? `Hoàn tất (${formatBytes(tr.size)})`
-                                : tr.status === 'canceled'
-                                  ? 'Đã huỷ'
-                                  : `Lỗi: ${tr.error || 'không rõ'}`}
-                        </span>
-                        <div style={{ display: 'flex', gap: 6 }}>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          {tr.status === 'done' && tr.readyFile && (
+                            <button
+                              type="button"
+                              style={{ ...styles.smallBtn, background: '#16a34a', fontWeight: 700, padding: '6px 12px' }}
+                              onClick={() => onShareOrSave(tr)}
+                            >
+                              💾 Lưu
+                            </button>
+                          )}
                           {(tr.status === 'active' || tr.status === 'queued') && (
-                            <button type="button" style={styles.dangerSmallBtn} onClick={() => onCancelTransfer(tr.id)}>
+                            <button
+                              type="button"
+                              style={{ ...styles.smallBtn, background: '#991b1b' }}
+                              onClick={() => onCancelTransfer(tr.id)}
+                            >
                               Huỷ
                             </button>
                           )}
-                          {tr.status === 'done' && tr.readyFile && (
-                            <button type="button" style={styles.smallBtn} onClick={() => onShareOrSave(tr)}>
-                              {ios ? 'Lưu / Chia sẻ' : 'Tải về'}
-                            </button>
-                          )}
                         </div>
+                      </div>
+
+                      <div style={styles.progressTrack}>
+                        <div
+                          style={{
+                            ...styles.progressFill,
+                            width: `${tr.status === 'done' ? 100 : pct}%`,
+                            background:
+                              tr.status === 'error'
+                                ? '#ef4444'
+                                : tr.status === 'done'
+                                  ? '#22c55e'
+                                  : tr.status === 'canceled'
+                                    ? '#64748b'
+                                    : '#38bdf8',
+                          }}
+                        />
+                      </div>
+
+                      <div style={{ fontSize: '0.73rem', color: '#94a3b8', display: 'flex', justifyContent: 'space-between' }}>
+                        <span>
+                          {tr.status === 'queued' && 'Đang chờ lượt...'}
+                          {tr.status === 'active' &&
+                            `${formatBytes(tr.transferred)} / ${formatBytes(tr.size)} (${pct}%)`}
+                          {tr.status === 'done' && `Hoàn tất · ${formatBytes(tr.size)}`}
+                          {tr.status === 'canceled' && 'Đã huỷ'}
+                          {tr.status === 'error' && (
+                            <span style={{ color: '#fca5a5' }}>Lỗi: {tr.error || 'Thất bại'}</span>
+                          )}
+                        </span>
+                        {tr.status === 'active' && tr.speedMBps > 0 && (
+                          <span>
+                            {tr.speedMBps.toFixed(1)} MB/s
+                            {tr.etaSec !== null ? ` · còn ~${tr.etaSec}s` : ''}
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
-                })}
-              </div>
-            )}
+                })
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -305,41 +426,45 @@ const styles: Record<string, Record<string, string | number>> = {
   backdrop: {
     position: 'fixed',
     inset: 0,
-    background: 'rgba(0,0,0,0.72)',
-    zIndex: 1200,
+    background: 'rgba(0,0,0,0.68)',
+    zIndex: 1300,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 14,
+    padding: 12,
   },
   card: {
-    width: 'min(480px, 100%)',
-    maxHeight: '86dvh',
+    width: '100%',
+    maxWidth: 480,
+    maxHeight: '86vh',
     overflowY: 'auto',
     background: '#1e293b',
     border: '1px solid #334155',
-    borderRadius: 16,
-    padding: 16,
-    color: '#f8fafc',
+    borderRadius: 14,
+    padding: 14,
+    color: '#e2e8f0',
+    boxSizing: 'border-box',
   },
   closeBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    border: '1px solid #475569',
-    background: '#0f172a',
-    color: '#e2e8f0',
+    background: 'transparent',
+    border: 'none',
+    color: '#94a3b8',
+    fontSize: '1.1rem',
     cursor: 'pointer',
+    padding: '4px 8px',
   },
-  tabs: { display: 'flex', gap: 6 },
+  tabs: {
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr 1fr',
+    gap: 6,
+  },
   tabBtn: {
-    flex: 1,
-    minHeight: 38,
-    borderRadius: 10,
-    border: '1px solid #334155',
     color: '#f8fafc',
-    fontWeight: 600,
+    border: '1px solid #334155',
+    borderRadius: 8,
+    padding: '8px 6px',
     fontSize: '0.82rem',
+    fontWeight: 600,
     cursor: 'pointer',
   },
   uploadBox: {
@@ -347,111 +472,169 @@ const styles: Record<string, Record<string, string | number>> = {
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    padding: '24px 16px',
-    borderRadius: 12,
-    border: '2px dashed #475569',
-    background: '#0f172a',
     textAlign: 'center',
+    padding: '24px 16px',
+    border: '2px dashed #38bdf8',
+    borderRadius: 12,
+    background: '#0f172a',
     cursor: 'pointer',
   },
-  pathBar: {
-    fontSize: '0.76rem',
-    fontFamily: 'monospace',
-    color: '#93c5fd',
-    background: '#0f172a',
-    padding: '6px 10px',
-    borderRadius: 8,
-    overflowX: 'auto',
-    whiteSpace: 'nowrap',
-  },
-  dirList: {
-    maxHeight: '42dvh',
-    overflowY: 'auto',
+  breadcrumbBar: {
+    flex: 1,
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 4,
     background: '#0f172a',
     border: '1px solid #334155',
-    borderRadius: 10,
+    borderRadius: 8,
+    padding: '6px 8px',
+    minHeight: 34,
   },
-  dirRow: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 10,
-    padding: '9px 10px',
-    borderBottom: '1px solid #1e293b',
+  crumbBtn: {
+    background: 'transparent',
+    border: 'none',
+    fontSize: '0.8rem',
     cursor: 'pointer',
+    padding: '2px 4px',
   },
   sortSelect: {
-    marginLeft: 'auto',
     background: '#0f172a',
     color: '#e2e8f0',
-    border: '1px solid #475569',
+    border: '1px solid #334155',
     borderRadius: 8,
-    padding: '5px 8px',
+    padding: '6px',
     fontSize: '0.78rem',
   },
-  smallBtn: {
-    padding: '6px 10px',
-    borderRadius: 8,
-    border: '1px solid #475569',
-    background: '#0f172a',
-    color: '#93c5fd',
-    fontSize: '0.78rem',
-    fontWeight: 600,
-    cursor: 'pointer',
-  },
-  dangerSmallBtn: {
-    padding: '5px 9px',
-    borderRadius: 8,
-    border: '1px solid #991b1b',
+  errorBox: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 10,
     background: '#450a0a',
+    border: '1px solid #dc2626',
     color: '#fecaca',
-    fontSize: '0.76rem',
-    fontWeight: 600,
-    cursor: 'pointer',
+    borderRadius: 8,
+    padding: '8px 10px',
+    fontSize: '0.82rem',
   },
-  primaryBtn: {
-    minHeight: 44,
-    borderRadius: 10,
-    border: 'none',
-    background: '#2563eb',
+  retryBtn: {
+    background: '#991b1b',
     color: '#fff',
+    border: 'none',
+    borderRadius: 6,
+    padding: '5px 10px',
+    fontSize: '0.78rem',
     fontWeight: 600,
-    fontSize: '0.9rem',
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  fileList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    maxHeight: '46vh',
+    overflowY: 'auto',
+  },
+  rootGrid: {
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr',
+    gap: 8,
+    padding: '2px 0',
+  },
+  rootTile: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    padding: '16px 10px',
+    background: '#0f172a',
+    border: '1px solid #334155',
+    borderRadius: 10,
     cursor: 'pointer',
   },
-  errBox: {
-    padding: 8,
-    borderRadius: 8,
-    background: '#450a0a',
-    color: '#fecaca',
-    fontSize: '0.8rem',
-  },
-  prioToggle: {
+  fileRow: {
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: 8,
-    padding: '8px 10px',
-    borderRadius: 10,
+    border: '1px solid #1e293b',
+    borderRadius: 8,
+    padding: '9px 10px',
+    cursor: 'pointer',
+  },
+  fileName: {
+    fontSize: '0.84rem',
+    color: '#f1f5f9',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  bottomSelectBar: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 10,
     background: '#0f172a',
-    border: '1px solid #334155',
+    border: '1px solid #38bdf8',
+    borderRadius: 10,
+    padding: '10px 12px',
+  },
+  primaryBtn: {
+    background: '#2563eb',
+    color: '#fff',
+    border: 'none',
+    borderRadius: 8,
+    padding: '9px 14px',
+    fontSize: '0.84rem',
+    fontWeight: 700,
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  smallBtn: {
+    background: '#334155',
+    color: '#f8fafc',
+    border: 'none',
+    borderRadius: 6,
+    padding: '6px 10px',
+    fontSize: '0.78rem',
+    cursor: 'pointer',
+  },
+  prioRow: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 10,
     fontSize: '0.8rem',
-  },
-  trCard: {
-    padding: 10,
-    borderRadius: 10,
     background: '#0f172a',
     border: '1px solid #334155',
+    borderRadius: 8,
+    padding: '8px 10px',
   },
-  barBg: {
+  queueRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    background: '#0f172a',
+    border: '1px solid #334155',
+    borderRadius: 8,
+    padding: '8px 10px',
+  },
+  progressTrack: {
+    width: '100%',
     height: 6,
-    borderRadius: 99,
     background: '#1e293b',
-    marginTop: 6,
+    borderRadius: 99,
     overflow: 'hidden',
   },
-  barFill: {
+  progressFill: {
     height: '100%',
-    background: '#38bdf8',
-    transition: 'width 150ms linear',
+    transition: 'width 0.15s ease',
+  },
+  emptyMsg: {
+    textAlign: 'center',
+    color: '#94a3b8',
+    fontSize: '0.84rem',
+    padding: '22px 10px',
   },
 };

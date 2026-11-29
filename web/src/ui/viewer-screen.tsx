@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DeviceIdentity } from '../crypto/identity';
 import { type SavedHost, saveHost } from '../crypto/store';
 import { ClipboardSyncState } from '../features/clipboard-sync';
-import type { HostDirEntry, TransferItem } from '../features/files';
+import { formatBytes, type HostDirEntry, type TransferItem } from '../features/files';
 import { t } from '../features/i18n';
 import { clampFabPosition, getSafeAreaInsets, getViewportSize } from '../features/layout';
 import { isIOSDevice, WakeLockManager } from '../features/pwa';
@@ -141,14 +141,20 @@ export function ViewerScreen({
   const autoReadClipRef = useRef<boolean>(settings.autoReadClipboardOnReturn);
   autoReadClipRef.current = settings.autoReadClipboardOnReturn;
 
-  // Phase 7B: File Transfer state
+  // Phase 7B / 8.3: File Transfer & SendTo Push state
   const [filesPanelOpen, setFilesPanelOpen] = useState(false);
+  const [filesInitialTab, setFilesInitialTab] = useState<'up' | 'down' | 'queue' | undefined>(undefined);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [pushedFiles, setPushedFiles] = useState<HostDirEntry[] | null>(null);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [prioritizeFile, setPrioritizeFile] = useState(false);
   const [dirPath, setDirPath] = useState('');
   const [dirEntries, setDirEntries] = useState<HostDirEntry[]>([]);
   const [dirLoading, setDirLoading] = useState(false);
   const [dirError, setDirError] = useState('');
+  const lsReqIdRef = useRef<string>('');
+  const lsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMobileDevice = isIOSDevice() || /Android/i.test(navigator.userAgent);
   const fileCtrlRef = useRef<FileTransferController | null>(null);
   if (!fileCtrlRef.current) {
     fileCtrlRef.current = new FileTransferController(
@@ -268,6 +274,10 @@ export function ViewerScreen({
         // user touch/click writes it synchronously inside that gesture's activation!
       },
       onLsResult: (res) => {
+        if (lsTimerRef.current) {
+          clearTimeout(lsTimerRef.current);
+          lsTimerRef.current = null;
+        }
         setDirLoading(false);
         if (res.error) {
           setDirError(res.error);
@@ -279,6 +289,11 @@ export function ViewerScreen({
       },
       onFileControl: (msg) => {
         fileCtrlRef.current?.handleControlMessage(msg);
+      },
+      onFilePush: (files) => {
+        if (files.length > 0) {
+          setPushedFiles(files);
+        }
       },
       onStateChange: (st) => {
         setRtcState(st);
@@ -459,26 +474,35 @@ export function ViewerScreen({
   useEffect(() => {
     const mobile = isIOSDevice() || /Android/i.test(navigator.userAgent);
 
-    const readAndSendLocalClip = () => {
+    const readAndSendLocalClip = (source: string, restoreOnDeny: boolean) => {
       if (rtcStateRef.current?.ctlState !== 'open' || !navigator.clipboard?.readText) return;
+      console.debug('[clip] attempting readText', { source });
       void navigator.clipboard.readText().then(
         (text) => {
+          console.debug('[clip] readText ok', { source, hasText: Boolean(text) });
           if (text && clipSyncRef.current.acceptLocalRead(text)) {
             rtcRef.current?.sendClipboard(text);
             setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+            if (mobile) {
+              showToast('Đã gửi clipboard sang máy tính', 1500);
+            }
           }
         },
-        () => {
-          // Permission not granted; ignore silently
+        (err) => {
+          console.debug('[clip] readText denied/failed', { source, name: (err as Error)?.name });
+          if (restoreOnDeny) {
+            clipSyncRef.current.restoreForegroundReadFlag();
+          }
         },
       );
     };
 
-    const onGestureCapture = () => {
+    const onGestureCapture = (ev: Event) => {
       // 1. Flush any pending Host -> device clipboard write synchronously inside user gesture
       const pending = clipSyncRef.current.getPendingWrite();
       if (pending && navigator.clipboard?.writeText) {
         clipSyncRef.current.markWriteSucceeded(pending);
+        console.debug('[clip] flushing pending host write', { ev: ev.type });
         try {
           let p: Promise<void>;
           if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
@@ -499,27 +523,42 @@ export function ViewerScreen({
         return;
       }
 
-      // 2. On mobile, if app just returned to foreground, try 1-time readText on first tap
-      if (mobile && clipSyncRef.current.consumeForegroundReadFlag(autoReadClipRef.current)) {
-        readAndSendLocalClip();
+      // 2. On mobile, trigger readText ONLY on pointerup/click (NOT touchend, which iOS may not treat as activation)
+      if (
+        mobile &&
+        (ev.type === 'pointerup' || ev.type === 'click') &&
+        clipSyncRef.current.consumeForegroundReadFlag(autoReadClipRef.current)
+      ) {
+        readAndSendLocalClip(ev.type, ev.type === 'pointerup');
       }
     };
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
+        console.debug('[clip] visibilitychange -> visible');
         if (mobile) {
           clipSyncRef.current.onReturnForeground();
         } else {
-          readAndSendLocalClip();
+          readAndSendLocalClip('visibility', false);
         }
       }
     };
 
-    const onFocus = () => {
+    const onPageShow = () => {
+      console.debug('[clip] pageshow');
       if (mobile) {
         clipSyncRef.current.onReturnForeground();
       } else {
-        readAndSendLocalClip();
+        readAndSendLocalClip('pageshow', false);
+      }
+    };
+
+    const onFocus = () => {
+      console.debug('[clip] focus');
+      if (mobile) {
+        clipSyncRef.current.onReturnForeground();
+      } else {
+        readAndSendLocalClip('focus', false);
       }
     };
 
@@ -527,13 +566,14 @@ export function ViewerScreen({
     document.addEventListener('pointerup', onGestureCapture, { capture: true, passive: true });
     document.addEventListener('click', onGestureCapture, { capture: true, passive: true });
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
     window.addEventListener('focus', onFocus);
 
     let desktopPoll: ReturnType<typeof setInterval> | null = null;
     if (!mobile) {
       desktopPoll = setInterval(() => {
         if (document.hasFocus()) {
-          readAndSendLocalClip();
+          readAndSendLocalClip('poll', false);
         }
       }, 1000);
     }
@@ -543,6 +583,7 @@ export function ViewerScreen({
       document.removeEventListener('pointerup', onGestureCapture, true);
       document.removeEventListener('click', onGestureCapture, true);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('focus', onFocus);
       if (desktopPoll) clearInterval(desktopPoll);
     };
@@ -1086,7 +1127,83 @@ export function ViewerScreen({
         />
       )}
 
-      {/* Files Panel (Phase 7B) */}
+      {/* SendTo Push Offer Card (Windows Right-Click -> Send to -> MiniRemote) */}
+      {pushedFiles && pushedFiles.length > 0 && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 'calc(env(safe-area-inset-bottom, 0px) + 18px)',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            width: 'min(92vw, 420px)',
+            background: '#1e293b',
+            border: '1px solid #38bdf8',
+            borderRadius: 12,
+            padding: '12px 14px',
+            color: '#f1f5f9',
+            zIndex: 1350,
+            boxShadow: '0 8px 28px rgba(0,0,0,0.65)',
+          }}
+        >
+          <div style={{ fontWeight: 700, fontSize: '0.9rem', marginBottom: 4 }}>
+            📥{' '}
+            {pushedFiles.length === 1
+              ? `Máy tính gửi ${pushedFiles[0].name} (${formatBytes(pushedFiles[0].size)})`
+              : `Máy tính gửi ${pushedFiles.length} tệp (${formatBytes(
+                  pushedFiles.reduce((s, f) => s + (f.size || 0), 0),
+                )})`}
+          </div>
+          {pushedFiles.length > 1 && (
+            <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginBottom: 8 }}>
+              {pushedFiles
+                .slice(0, 3)
+                .map((f) => f.name)
+                .join(', ')}
+              {pushedFiles.length > 3 ? ` và ${pushedFiles.length - 3} tệp khác` : ''}
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            <button
+              type="button"
+              style={{
+                flex: 1,
+                background: '#2563eb',
+                color: '#fff',
+                border: 'none',
+                borderRadius: 8,
+                padding: '9px 12px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+              onClick={() => {
+                const list = pushedFiles;
+                setPushedFiles(null);
+                void fileCtrlRef.current?.enqueueDownloads(list);
+                setFilesInitialTab('queue');
+                setFilesPanelOpen(true);
+              }}
+            >
+              ⬇️ Nhận
+            </button>
+            <button
+              type="button"
+              style={{
+                background: '#334155',
+                color: '#e2e8f0',
+                border: 'none',
+                borderRadius: 8,
+                padding: '9px 14px',
+                cursor: 'pointer',
+              }}
+              onClick={() => setPushedFiles(null)}
+            >
+              Bỏ qua
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Files Panel (Phase 7B / 8.3) */}
       {filesPanelOpen && (
         <FilesPanel
           transfers={transfers}
@@ -1095,14 +1212,32 @@ export function ViewerScreen({
           dirEntries={dirEntries}
           dirLoading={dirLoading}
           dirError={dirError}
+          initialTab={filesInitialTab}
           onTogglePriority={(en) => {
             setPrioritizeFile(en);
             rtcRef.current?.setFilePriority(en);
           }}
           onBrowse={(p) => {
+            if (lsTimerRef.current) {
+              clearTimeout(lsTimerRef.current);
+              lsTimerRef.current = null;
+            }
+            if (rtcStateRef.current?.ctlState !== 'open') {
+              setDirLoading(false);
+              setDirError('Chưa kết nối tới máy tính');
+              return;
+            }
+            const reqId = `ls-${Date.now()}`;
+            lsReqIdRef.current = reqId;
             setDirLoading(true);
             setDirError('');
-            rtcRef.current?.listDir(p, `ls-${Date.now()}`);
+            rtcRef.current?.listDir(p, reqId);
+            lsTimerRef.current = setTimeout(() => {
+              if (lsReqIdRef.current === reqId) {
+                setDirLoading(false);
+                setDirError('Hết thời gian tải danh sách thư mục (5 giây). Hãy thử lại.');
+              }
+            }, 5000);
           }}
           onUploadFiles={(fl) => fileCtrlRef.current?.enqueueUploads(fl)}
           onDownloadFiles={(entries) => void fileCtrlRef.current?.enqueueDownloads(entries)}
@@ -1125,7 +1260,10 @@ export function ViewerScreen({
             a.click();
             setTimeout(() => URL.revokeObjectURL(url), 5000);
           }}
-          onClose={() => setFilesPanelOpen(false)}
+          onClose={() => {
+            setFilesPanelOpen(false);
+            setFilesInitialTab(undefined);
+          }}
         />
       )}
 
@@ -1282,25 +1420,27 @@ export function ViewerScreen({
 
               <button
                 type="button"
-                style={{ ...styles.tbBtn, background: clipPanelOpen ? '#0284c7' : '#334155' }}
-                onClick={handleOneTapPaste}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setClipPanelOpen((v) => !v);
-                }}
-                title="Dán từ điện thoại vào máy tính (giữ/chuột phải để mở lịch sử)"
-              >
-                📋 Dán
-              </button>
-
-              <button
-                type="button"
                 style={{ ...styles.tbBtn, background: filesPanelOpen ? '#0284c7' : '#334155' }}
-                onClick={() => setFilesPanelOpen((v) => !v)}
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setFilesInitialTab(undefined);
+                  setFilesPanelOpen((v) => !v);
+                }}
                 title="Truyền tệp"
               >
                 📁
               </button>
+
+              {isMobileDevice && (
+                <button
+                  type="button"
+                  style={{ ...styles.tbBtn, background: moreMenuOpen ? '#0284c7' : '#334155' }}
+                  onClick={() => setMoreMenuOpen((v) => !v)}
+                  title="Thêm (Dán, Lịch sử clipboard)"
+                >
+                  ⋯
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1341,6 +1481,43 @@ export function ViewerScreen({
                 ✕
               </button>
             </div>
+            {isMobileDevice && moreMenuOpen && (
+              <div
+                style={{
+                  marginTop: 6,
+                  background: 'rgba(15, 23, 42, 0.96)',
+                  border: '1px solid #334155',
+                  borderRadius: 10,
+                  padding: 6,
+                  display: 'flex',
+                  gap: 6,
+                  pointerEvents: 'auto',
+                }}
+                onTouchStart={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  style={styles.tbBtn}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    handleOneTapPaste();
+                  }}
+                >
+                  📋 Dán vào máy tính
+                </button>
+                <button
+                  type="button"
+                  style={styles.tbBtn}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setClipPanelOpen(true);
+                  }}
+                >
+                  🕘 Lịch sử clipboard
+                </button>
+              </div>
+            )}
           </div>
         ),
         document.body,

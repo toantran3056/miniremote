@@ -14,6 +14,8 @@ host/third_party/openh264/*.dll
 web/node_modules/
 web/dist/
 web/.vite/
+web/test-results/
+web/playwright-report/
 web/*.local
 
 # IDE & OS

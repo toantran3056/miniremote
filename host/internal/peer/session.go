@@ -136,6 +136,7 @@ type Session struct {
 	fileCancels      map[string]context.CancelFunc
 	fileDownChans    map[string]*webrtc.DataChannel
 	fileDownPending  map[string]string // id -> validated file path waiting for fget-<id> DC
+	sendtoAllowed    map[string]bool   // lowercase cleaned paths explicitly pushed via Windows SendTo
 	filePriority     atomic.Bool
 	videoUnderTarget atomic.Bool
 
@@ -179,6 +180,7 @@ func NewSession(
 		fileCancels:     make(map[string]context.CancelFunc),
 		fileDownChans:   make(map[string]*webrtc.DataChannel),
 		fileDownPending: make(map[string]string),
+		sendtoAllowed:   make(map[string]bool),
 		stopStats:       make(chan struct{}),
 	}
 
@@ -345,6 +347,7 @@ func (s *Session) handleCtlText(raw []byte) {
 		Path    string   `json:"path"`
 		ReqID   string   `json:"reqId"`
 		Size    int64    `json:"size"`
+		Chunks  uint32   `json:"chunks"`
 		SHA256  string   `json:"sha256"`
 		Enabled bool     `json:"enabled"`
 	}
@@ -492,7 +495,7 @@ func (s *Session) handleCtlText(raw []byte) {
 		s.handleFileUploadStart(idStr, msg.Name, msg.Size)
 	case "fend":
 		idStr, _ := msg.ID.(string)
-		s.handleFileUploadEnd(idStr, msg.SHA256)
+		go s.handleFileUploadEnd(idStr, msg.SHA256, msg.Bytes, msg.Chunks)
 	case "fget":
 		idStr, _ := msg.ID.(string)
 		s.handleFileDownloadRequest(idStr, msg.Path)
@@ -994,23 +997,45 @@ func (s *Session) setupFileUploadChannel(idHex string, dc *webrtc.DataChannel) {
 	})
 }
 
-func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string) {
+func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string, wantBytes int64, wantChunks uint32) {
 	s.fileMu.Lock()
 	rec, ok := s.fileReceivers[idHex]
-	if ok {
-		delete(s.fileReceivers, idHex)
-	}
 	s.fileMu.Unlock()
 	if !ok || rec == nil {
-		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": "transfer not found"})
+		s.sendFileError(idHex, "không tìm thấy phiên truyền tệp")
 		return
 	}
+
+	// Wait for any trailing chunks on `file-<id>` to arrive before finalizing,
+	// since `fend` travels on `ctl` (a separate SCTP stream).
+	targetBytes := rec.Expected
+	if wantBytes > 0 {
+		targetBytes = wantBytes
+	}
+	gotBytes, gotChunks := rec.WaitUntilReceived(targetBytes, wantChunks, 15*time.Second)
+
+	s.fileMu.Lock()
+	delete(s.fileReceivers, idHex)
+	s.fileMu.Unlock()
+
 	err := s.withFileUser(func(_ string) error {
 		return rec.Finish(expectedSHA256)
 	})
 	if err != nil {
-		s.logger.Warn("fend finish failed", "id", idHex, "err", err)
-		s.sendFileError(idHex, err.Error())
+		s.logger.Warn("fend finish failed",
+			"id", idHex,
+			"file", rec.FinalName,
+			"expectedBytes", targetBytes,
+			"receivedBytes", gotBytes,
+			"expectedChunks", wantChunks,
+			"receivedChunks", gotChunks,
+			"err", err,
+		)
+		if strings.Contains(err.Error(), "sha256 mismatch") {
+			s.sendFileError(idHex, "Tệp bị lỗi khi truyền, hãy thử lại")
+		} else {
+			s.sendFileError(idHex, err.Error())
+		}
 		return
 	}
 	s.sendCtlJSON(map[string]any{"t": "fack", "id": idHex, "ok": true, "savedName": rec.FinalName})
@@ -1019,16 +1044,43 @@ func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string) {
 	}
 }
 
+// SendFilePush notifies the connected Controller that the Host user right-clicked
+// files via Windows "Send to -> MiniRemote" and offers them for download.
+func (s *Session) SendFilePush(entries []files.Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	s.fileMu.Lock()
+	for _, e := range entries {
+		s.sendtoAllowed[strings.ToLower(e.Path)] = true
+	}
+	s.fileMu.Unlock()
+	s.sendCtlJSON(map[string]any{
+		"t":     "fpush",
+		"files": entries,
+	})
+}
+
 func (s *Session) handleFileDownloadRequest(idHex, rawPath string) {
 	var (
 		validPath string
 		info      os.FileInfo
 	)
+	s.fileMu.Lock()
+	isSendTo := s.sendtoAllowed[strings.ToLower(rawPath)]
+	s.fileMu.Unlock()
+
 	err := s.withFileUser(func(profileDir string) error {
-		roots := s.allowedRootsFor(profileDir)
-		vp, vErr := files.ValidatePath(rawPath, roots)
-		if vErr != nil {
-			return vErr
+		var vp string
+		if isSendTo {
+			vp = rawPath
+		} else {
+			roots := s.allowedRootsFor(profileDir)
+			var vErr error
+			vp, vErr = files.ValidatePath(rawPath, roots)
+			if vErr != nil {
+				return vErr
+			}
 		}
 		fi, sErr := os.Stat(vp)
 		if sErr != nil || fi.IsDir() {

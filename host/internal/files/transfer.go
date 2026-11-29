@@ -87,6 +87,7 @@ type Receiver struct {
 	nextSeq  uint32
 	received int64
 	closed   bool
+	progress chan struct{}
 }
 
 // NewReceiver creates a streaming file receiver in downloadDir using a unique filename + .part temp file.
@@ -113,6 +114,7 @@ func NewReceiver(downloadDir, idHex, rawName string, expectedSize int64) (*Recei
 		Expected:  expectedSize,
 		f:         f,
 		h:         sha256.New(),
+		progress:  make(chan struct{}, 1),
 	}, nil
 }
 
@@ -134,7 +136,44 @@ func (r *Receiver) WriteChunk(seq uint32, payload []byte) error {
 		r.received += int64(len(payload))
 	}
 	r.nextSeq++
+	select {
+	case r.progress <- struct{}{}:
+	default:
+	}
 	return nil
+}
+
+// WaitUntilReceived blocks until the receiver has received at least wantBytes and wantChunks
+// (eliminating the race where `fend` on the `ctl` DataChannel overtakes trailing chunks on `file-<id>`).
+func (r *Receiver) WaitUntilReceived(wantBytes int64, wantChunks uint32, timeout time.Duration) (gotBytes int64, gotChunks uint32) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		r.mu.Lock()
+		gotBytes = r.received
+		gotChunks = r.nextSeq
+		closed := r.closed
+		r.mu.Unlock()
+		if closed || (gotBytes >= wantBytes && gotChunks >= wantChunks) {
+			return gotBytes, gotChunks
+		}
+		select {
+		case <-r.progress:
+		case <-deadline.C:
+			r.mu.Lock()
+			gotBytes = r.received
+			gotChunks = r.nextSeq
+			r.mu.Unlock()
+			return gotBytes, gotChunks
+		}
+	}
+}
+
+// Stats returns the current received byte count and chunk count.
+func (r *Receiver) Stats() (received int64, chunks uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.received, r.nextSeq
 }
 
 // Finish closes the .part file, verifies SHA-256, and atomically renames .part -> FinalPath.

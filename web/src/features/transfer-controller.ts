@@ -228,14 +228,25 @@ export class FileTransferController {
         const expectedSha = String(msg.sha256 ?? '');
         const dl = this.activeDownloads.get(id);
         if (!dl) return;
-        this.activeDownloads.delete(id);
-        void dl.writeChain.then(async () => {
+        const finishDownload = async () => {
+          // Wait for any trailing binary chunks on `fget-<id>` to arrive before finalizing
+          const waitStart = Date.now();
+          while (!dl.canceled && dl.received < dl.size && Date.now() - waitStart < 15_000) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          this.activeDownloads.delete(id);
+          await dl.writeChain;
           try {
             if (dl.canceled) return;
             const gotSha = dl.hasher.digestHex();
             if (gotSha.toLowerCase() !== expectedSha.toLowerCase()) {
               await dl.sink.abort();
-              this.patchItem(id, { status: 'error', error: 'Sai mã kiểm tra SHA-256', speedMBps: 0, etaSec: null });
+              this.patchItem(id, {
+                status: 'error',
+                error: 'Tệp bị lỗi khi truyền, hãy thử lại',
+                speedMBps: 0,
+                etaSec: null,
+              });
             } else {
               const readyFile = await dl.sink.finish();
               this.patchItem(id, {
@@ -263,7 +274,8 @@ export class FileTransferController {
             this.activeCount = Math.max(0, this.activeCount - 1);
             this.pumpQueue();
           }
-        });
+        };
+        void finishDownload();
         break;
       }
     }
@@ -347,7 +359,7 @@ export class FileTransferController {
 
       const chunkSize = chooseChunkSize(client.getMaxMessageSize());
       let lastUI = 0;
-      const shaHex = await streamFileUpload(
+      const uploadRes = await streamFileUpload(
         task.file,
         task.id,
         dc,
@@ -383,7 +395,13 @@ export class FileTransferController {
         });
       });
 
-      client.sendCtl({ t: 'fend', id: task.id, sha256: shaHex });
+      client.sendCtl({
+        t: 'fend',
+        id: task.id,
+        sha256: uploadRes.sha256,
+        bytes: uploadRes.totalBytes,
+        chunks: uploadRes.totalChunks,
+      });
       const savedName = await ackPromise;
       this.patchItem(task.id, {
         status: 'done',

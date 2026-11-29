@@ -58,6 +58,11 @@ export class ClipboardSyncState {
     return true;
   }
 
+  /** Restores foreground read flag if an earlier event (e.g. pointerup) was rejected before click. */
+  restoreForegroundReadFlag(): void {
+    this.needsForegroundRead = true;
+  }
+
   /**
    * Evaluates local text read from device clipboard; returns true iff it should
    * be forwarded to Host (non-empty, changed, and not an echo of a recent Host write).

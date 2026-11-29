@@ -12,8 +12,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -167,7 +170,12 @@ func Install(opts InstallOptions) error {
 	}
 	_ = s.SetRecoveryActions(recovery, 86400)
 
-	// 6. Start service
+	// 6. Create "Send to -> MiniRemote (gửi tới điện thoại)" shortcut for current user
+	if err := createSendToShortcut(dstExe); err != nil {
+		fmt.Fprintf(os.Stderr, "Cảnh báo: không tạo được lối tắt SendTo: %v\n", err)
+	}
+
+	// 7. Start service
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("khởi động service %s: %w", ServiceName, err)
 	}
@@ -213,6 +221,7 @@ func Uninstall(opts UninstallOptions) error {
 
 	_ = removeFirewallRule()
 	restoreSoftwareSAS(opts.DataDir)
+	removeSendToShortcut()
 
 	// Give SCM a moment to release mrhost.exe file handle
 	time.Sleep(500 * time.Millisecond)
@@ -273,6 +282,9 @@ func Update(dataDir string) error {
 		}
 	}
 	copyOpenH264DLLs(filepath.Dir(srcExe), InstallDir)
+	if err := createSendToShortcut(dstExe); err != nil {
+		fmt.Fprintf(os.Stderr, "Cảnh báo: không tạo được lối tắt SendTo: %v\n", err)
+	}
 
 	fmt.Printf("Đang khởi động lại service %s...\n", ServiceName)
 	if err := s.Start(); err != nil {
@@ -526,4 +538,96 @@ func removeFirewallRule() error {
 		"name="+FirewallRuleName,
 	)
 	return cmd.Run()
+}
+
+const sendToLinkName = "MiniRemote (gửi tới điện thoại).lnk"
+
+func sendToLinkPath() (string, error) {
+	appData := os.Getenv("APPDATA")
+	if appData == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		appData = filepath.Join(home, "AppData", "Roaming")
+	}
+	return filepath.Join(appData, "Microsoft", "Windows", "SendTo", sendToLinkName), nil
+}
+
+func createSendToShortcut(exePath string) error {
+	lnkPath, err := sendToLinkPath()
+	if err != nil {
+		return err
+	}
+	_ = os.MkdirAll(filepath.Dir(lnkPath), 0o755)
+	ps := fmt.Sprintf(
+		`$s=(New-Object -COM WScript.Shell).CreateShortcut('%s'); $s.TargetPath='%s'; $s.Arguments='sendto'; $s.IconLocation='%s,0'; $s.Save()`,
+		strings.ReplaceAll(lnkPath, "'", "''"),
+		strings.ReplaceAll(exePath, "'", "''"),
+		strings.ReplaceAll(exePath, "'", "''"),
+	)
+	return exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps).Run()
+}
+
+func removeSendToShortcut() {
+	if p, err := sendToLinkPath(); err == nil {
+		_ = os.Remove(p)
+	}
+}
+
+// RunSendTo sends selected file paths to the running MiniRemote Service to push to the connected Controller.
+func RunSendTo(paths []string) error {
+	var absPaths []string
+	for _, p := range paths {
+		if ap, err := filepath.Abs(p); err == nil {
+			absPaths = append(absPaths, ap)
+		}
+	}
+	if len(absPaths) == 0 {
+		showMessageBox("MiniRemote", "Không có tệp nào được chọn.")
+		return errors.New("no files provided")
+	}
+
+	conn, err := ipc.DialPipe(ipc.TrayPipeName, 3*time.Second)
+	if err != nil {
+		showMessageBox("MiniRemote", "Dịch vụ MiniRemote chưa chạy. Hãy kiểm tra MiniRemote Service.")
+		return err
+	}
+	defer conn.Close()
+	fc := ipc.NewFrameConn(conn)
+
+	if err := fc.SendJSON(ipc.MsgTrayReq, ipc.TrayRequest{
+		ID:    1,
+		Cmd:   "sendto",
+		Paths: absPaths,
+	}); err != nil {
+		showMessageBox("MiniRemote", "Không gửi được yêu cầu tới MiniRemote Service.")
+		return err
+	}
+	for {
+		mt, payload, err := fc.Recv()
+		if err != nil {
+			return err
+		}
+		if mt != ipc.MsgTrayResp {
+			continue
+		}
+		var resp ipc.TrayResponse
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			return err
+		}
+		if !resp.OK {
+			showMessageBox("MiniRemote", resp.Error)
+			return errors.New(resp.Error)
+		}
+		return nil
+	}
+}
+
+var procMessageBoxW = windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+
+func showMessageBox(title, text string) {
+	tPtr, _ := syscall.UTF16PtrFromString(title)
+	mPtr, _ := syscall.UTF16PtrFromString(text)
+	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x40)
 }

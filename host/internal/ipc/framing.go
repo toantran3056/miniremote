@@ -59,10 +59,11 @@ type ControlPayload struct {
 	Error    string `json:"err,omitempty"`
 }
 
-// TrayRequest is sent from `mrhost.exe tray` or `mrhost.exe selftest` to `mrhost.exe service`.
+// TrayRequest is sent from `mrhost.exe tray`, `selftest`, or `sendto` to `mrhost.exe service`.
 type TrayRequest struct {
-	ID  uint64 `json:"id"`
-	Cmd string `json:"cmd"` // "get_status", "get_localui_url", "disconnect", "selftest_files", "selftest_clipboard"
+	ID    uint64   `json:"id"`
+	Cmd   string   `json:"cmd"` // "get_status", "get_localui_url", "disconnect", "selftest_files", "selftest_clipboard", "sendto"
+	Paths []string `json:"paths,omitempty"`
 }
 
 // TrayResponse is returned from `mrhost.exe service` to `mrhost.exe tray` / `selftest`.

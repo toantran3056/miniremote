@@ -189,9 +189,16 @@ export async function createStreamingFileSink(
   };
 }
 
+export interface UploadStreamResult {
+  sha256: string;
+  totalBytes: number;
+  totalChunks: number;
+}
+
 /**
  * Streams a File over a dedicated DataChannel with 4 MB high-water / 1 MB low-water backpressure
  * and incremental SHA-256 hashing (zero full-file RAM buffering).
+ * Always hashes the exact bytes sent in order and drains bufferedAmount before resolving.
  */
 export async function streamFileUpload(
   file: Blob,
@@ -200,11 +207,12 @@ export async function streamFileUpload(
   chunkSize: number,
   isCanceled: () => boolean,
   onProgress?: (sentBytes: number) => void,
-): Promise<string> {
+): Promise<UploadStreamResult> {
   dc.bufferedAmountLowThreshold = LOW_WATER_BYTES;
   const hasher = new Sha256Stream();
   let offset = 0;
   let seq = 0;
+  let totalBytes = 0;
 
   while (offset < file.size) {
     if (isCanceled()) throw new Error('Đã huỷ truyền tệp');
@@ -236,15 +244,29 @@ export async function streamFileUpload(
     const end = Math.min(file.size, offset + chunkSize);
     const sliceBuf = await file.slice(offset, end).arrayBuffer();
     const bytes = new Uint8Array(sliceBuf);
+    if (bytes.length === 0) {
+      break;
+    }
     hasher.update(bytes);
     const frame = encodeChunkFrame(idHex, seq, bytes);
     dc.send(frame);
-    offset = end;
+    offset += bytes.length;
+    totalBytes += bytes.length;
     seq++;
-    onProgress?.(offset);
+    onProgress?.(totalBytes);
   }
 
-  return hasher.digestHex();
+  // Drain the DataChannel send buffer before signaling `fend` on `ctl`
+  const drainStart = Date.now();
+  while (dc.bufferedAmount > 0 && dc.readyState === 'open' && !isCanceled() && Date.now() - drainStart < 15_000) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  return {
+    sha256: hasher.digestHex(),
+    totalBytes,
+    totalChunks: seq,
+  };
 }
 
 export function formatBytes(n: number): string {

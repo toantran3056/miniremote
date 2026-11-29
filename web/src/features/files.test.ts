@@ -60,7 +60,7 @@ describe('Streaming SHA-256 & File Chunking', () => {
           this.bufferedAmount = HIGH_WATER_BYTES + 1024;
           pausedCount++;
           setTimeout(() => {
-            this.bufferedAmount = LOW_WATER_BYTES - 1024;
+            this.bufferedAmount = 0;
             for (const fn of listeners) fn();
           }, 15);
         }
@@ -73,10 +73,12 @@ describe('Streaming SHA-256 & File Chunking', () => {
       },
     };
 
-    const gotSha = await streamFileUpload(blob, id, mockDC, 64 * 1024, () => false);
+    const res = await streamFileUpload(blob, id, mockDC, 64 * 1024, () => false);
     expect(pausedCount).toBe(1);
     expect(sentFrames.length).toBe(4);
-    expect(gotSha).toBe(toHex(sha256(buf)));
+    expect(res.totalBytes).toBe(size);
+    expect(res.totalChunks).toBe(4);
+    expect(res.sha256).toBe(toHex(sha256(buf)));
   });
 
   it('detects platform save strategy accurately', () => {

@@ -109,6 +109,7 @@ export interface RtcClientOptions {
   onClipboard?: (text: string) => void;
   onLsResult?: (res: { reqId: string; path: string; entries?: unknown[]; error?: string }) => void;
   onFileControl?: (msg: Record<string, unknown>) => void;
+  onFilePush?: (files: Array<{ name: string; path: string; size: number; isDir: boolean; modTime: number }>) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -889,11 +890,19 @@ export class RtcClient {
         });
         break;
       case 'fready':
+      case 'fstart_ok':
       case 'fack':
       case 'fstart':
       case 'fend':
       case 'ferror':
         this.opts.onFileControl?.(msg);
+        break;
+      case 'fpush':
+        if (Array.isArray(msg.files)) {
+          this.opts.onFilePush?.(
+            msg.files as Array<{ name: string; path: string; size: number; isDir: boolean; modTime: number }>,
+          );
+        }
         break;
       case 'bw_up_ready':
         this.bwUpReadyResolve?.();

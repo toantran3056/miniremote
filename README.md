@@ -46,6 +46,12 @@ Kiểm tra trạng thái & xem log (PowerShell thường hoặc Admin đều đ�
 
 **Quay về chế độ `run-console` dự phòng:** Service và `run-console` không chạy song song (bảo vệ bằng mutex `Global\MiniRemoteHost`). Nếu muốn chạy `run-console` tạm thời, mở PowerShell Admin chạy `Stop-Service MiniRemote` (hoặc `.\bin\mrhost.exe uninstall`), rồi chạy `.\bin\mrhost.exe run-console` như cũ.
 
+## Gửi và nhận file
+Có 3 cách truyền tệp trực tiếp P2P giữa máy Windows và điện thoại/máy tính điều khiển:
+1. **Gửi lên máy:** bấm biểu tượng `📁` trên thanh lệnh → tab **Gửi lên máy** → chọn ảnh hoặc nhiều tệp (trên máy tính có thể kéo-thả thẳng vào màn hình). Tệp được lưu vào `Downloads\MiniRemote\` của tài khoản Windows đang đăng nhập.
+2. **Lấy từ máy:** bấm `📁` → tab **Lấy từ máy** → chọn thư mục (**Màn hình nền**, **Tải về**, **Tài liệu**, **Ảnh**, **Video**, hoặc các ổ đĩa) → chọn 1 hoặc nhiều tệp → bấm **Tải về điện thoại** (trên iPhone tải xong bấm **💾 Lưu** để lưu vào Tệp hoặc Ảnh).
+3. **Chuột phải trên Windows → Send to → MiniRemote:** khi đang điều khiển máy Windows, chuột phải 1 hoặc nhiều tệp trên máy tính → chọn **Send to** → **MiniRemote (gửi tới điện thoại)** → trên điện thoại hiện thẻ thông báo để bấm **Nhận** và **Lưu**.
+
 ## Cài app điều khiển (PWA)
 Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:
 - **iPhone / iPad (Safari):** nhấn nút **Chia sẻ** (`↑`) ở thanh dưới → chọn **Thêm vào Màn hình chính** (*Add to Home Screen*) → nhấn **Thêm**. *(Lưu ý: iOS tách riêng dữ liệu của app ngoài Màn hình chính với Safari; lần đầu mở app hãy quét lại mã ghép nối 1 lần bằng `mrhost.exe pair`.)*

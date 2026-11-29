@@ -1077,6 +1077,11 @@ func (r *serviceRuntime) handleTrayClient(conn *ipc.PipeConn) {
 				resp.OK = false
 				resp.Error = err.Error()
 			}
+		case "sendto":
+			if err := r.handleSendTo(req.Paths); err != nil {
+				resp.OK = false
+				resp.Error = err.Error()
+			}
 		default:
 			resp.OK = false
 			resp.Error = "unknown cmd"
@@ -1188,6 +1193,55 @@ func (r *serviceRuntime) runSelftestClipboard() (string, error) {
 		fmt.Fprintf(&b, "[FAIL] Hết thời gian chờ agent phản hồi clipboard.\n")
 		return b.String(), errors.New("clipboard selftest timeout")
 	}
+}
+
+func (r *serviceRuntime) handleSendTo(paths []string) error {
+	if len(paths) == 0 {
+		return errors.New("không có tệp nào được chọn")
+	}
+	r.sessMu.Lock()
+	var activeSess *peer.Session
+	for _, s := range r.sessions {
+		activeSess = s
+		break
+	}
+	r.sessMu.Unlock()
+	if activeSess == nil {
+		return errors.New("Chưa có thiết bị nào đang kết nối")
+	}
+
+	sid, err := winutil.FindActiveUserSession()
+	if err != nil {
+		return errors.New(errNeedWindowsLogin)
+	}
+
+	var entries []files.Entry
+	err = winutil.WithSessionUserImpersonation(sid, func(_ string) error {
+		for _, p := range paths {
+			clean := filepath.Clean(p)
+			fi, sErr := os.Stat(clean)
+			if sErr != nil || fi.IsDir() {
+				continue
+			}
+			entries = append(entries, files.Entry{
+				Name:    fi.Name(),
+				Path:    clean,
+				IsDir:   false,
+				Size:    fi.Size(),
+				ModTime: fi.ModTime().Unix(),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return errors.New("không tìm thấy tệp hợp lệ (chỉ hỗ trợ gửi tệp, chưa hỗ trợ thư mục)")
+	}
+	activeSess.SendFilePush(entries)
+	r.logger.Info("pushed files to controller via SendTo", "count", len(entries))
+	return nil
 }
 
 func (r *serviceRuntime) broadcastTrayEvent(ev ipc.TrayEvent) {
