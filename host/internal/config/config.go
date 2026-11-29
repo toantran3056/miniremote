@@ -41,35 +41,10 @@ type NetworkConfig struct {
 	ICEPort          int      `json:"icePort,omitempty"`
 }
 
-type TURNProviderConfig struct {
-	Type       string   `json:"type"` // "metered", "static", "cloudflare"
-	Enabled    bool     `json:"enabled"`
-	TTLSeconds int      `json:"ttlSeconds,omitempty"`
-	// Metered
-	AppName string `json:"appName,omitempty"`
-	APIKey  string `json:"apiKey,omitempty"`
-	Region  string `json:"region,omitempty"`
-	// Static
-	URLs       []string `json:"urls,omitempty"`
-	Username   string   `json:"username,omitempty"`
-	Credential string   `json:"credential,omitempty"`
-	// Cloudflare (scaffold)
-	KeyID    string `json:"keyId,omitempty"`
-	APIToken string `json:"apiToken,omitempty"`
-}
-
-type TURNConfig struct {
-	MonthlyBudgetMB   float64              `json:"monthlyBudgetMB,omitempty"`
-	WarnAtPercent     float64              `json:"warnAtPercent,omitempty"`
-	BlockWhenExceeded bool                 `json:"blockWhenExceeded,omitempty"`
-	Providers         []TURNProviderConfig `json:"providers,omitempty"`
-}
-
 type Config struct {
 	HostName string        `json:"hostName,omitempty"`
 	Signal   SignalConfig  `json:"signal,omitempty"`
 	Network  NetworkConfig `json:"network,omitempty"`
-	TURN     TURNConfig    `json:"turn,omitempty"`
 }
 
 // DefaultConfig returns a Config populated with safe defaults.
@@ -83,11 +58,6 @@ func DefaultConfig() *Config {
 		Network: NetworkConfig{
 			STUNServers:      append([]string(nil), DefaultSTUNServers...),
 			IgnoreInterfaces: append([]string(nil), DefaultIgnoreInterfaces...),
-		},
-		TURN: TURNConfig{
-			MonthlyBudgetMB:   500,
-			WarnAtPercent:     80,
-			BlockWhenExceeded: false,
 		},
 	}
 }
@@ -126,14 +96,6 @@ func LoadConfig(dir string) (*Config, error) {
 	if loaded.Network.ICEPort >= 40000 && loaded.Network.ICEPort <= 60000 {
 		cfg.Network.ICEPort = loaded.Network.ICEPort
 	}
-	if loaded.TURN.MonthlyBudgetMB > 0 {
-		cfg.TURN.MonthlyBudgetMB = loaded.TURN.MonthlyBudgetMB
-	}
-	if loaded.TURN.WarnAtPercent > 0 {
-		cfg.TURN.WarnAtPercent = loaded.TURN.WarnAtPercent
-	}
-	cfg.TURN.BlockWhenExceeded = loaded.TURN.BlockWhenExceeded
-	cfg.TURN.Providers = loaded.TURN.Providers
 	return cfg, nil
 }
 
@@ -194,4 +156,26 @@ func EnsureICEPort(dir string, cfg *Config) (int, error) {
 		_ = os.WriteFile(p, out, 0o600)
 	}
 	return port, nil
+}
+
+// SaveHostName updates hostName in config.json while preserving all other fields.
+func SaveHostName(dir, hostName string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	p := ConfigPath(dir)
+	rawMap := map[string]any{}
+	if b, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(b, &rawMap)
+	}
+	rawMap["hostName"] = hostName
+	out, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
 }

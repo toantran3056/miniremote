@@ -17,11 +17,8 @@ import {
   saveHost,
 } from '../crypto/store';
 import {
-  getSavedRelayPolicy,
-  type RelayPolicy,
   RtcClient,
   type RtcStateSnapshot,
-  setSavedRelayPolicy,
   type SpeedTestResult,
 } from '../rtc/session';
 import {
@@ -32,14 +29,11 @@ import {
 } from '../signal/defaults';
 import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
-import { RelayConsentModal } from './relay-modal';
 
 function DebugRtcApp() {
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
   const [hosts, setHosts] = useState<SavedHost[]>([]);
   const [selectedHostPub, setSelectedHostPub] = useState<string>('');
-  const [forceRelay, setForceRelay] = useState(false);
-  const [relayPolicy, setRelayPolicy] = useState<RelayPolicy>(() => getSavedRelayPolicy());
 
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -91,11 +85,6 @@ function DebugRtcApp() {
   }, []);
 
   const selectedHost = hosts.find((h) => h.hostSignPub === selectedHostPub) ?? null;
-
-  const updateRelayPolicy = (p: RelayPolicy) => {
-    setRelayPolicy(p);
-    setSavedRelayPolicy(p);
-  };
 
   const pairNewHost = async (rawCode?: string) => {
     if (!identity) return;
@@ -240,8 +229,6 @@ function DebugRtcApp() {
     const client = new RtcClient({
       identity,
       host: selectedHost,
-      forceRelay,
-      relayPolicy,
       wantVideo: false,
       onStateChange: (st) => setRtcState(st),
       onLog: (line) => addLog(line),
@@ -271,12 +258,6 @@ function DebugRtcApp() {
   const runSpeedTest = async () => {
     const client = clientRef.current;
     if (!client || rtcState?.ctlState !== 'open') return;
-    if (rtcState.isRelay) {
-      const ok = confirm(
-        'Kết nối hiện đang đi qua TURN relay! Đo tốc độ 20 MB mỗi chiều sẽ tiêu tốn ~40 MB hạn mức TURN tháng này. Bạn vẫn muốn tiếp tục?',
-      );
-      if (!ok) return;
-    }
     setSpeedBusy(true);
     setSpeedResult(null);
     setSpeedProgress('Đang chuẩn bị...');
@@ -295,32 +276,7 @@ function DebugRtcApp() {
   };
 
   const copyLogs = async () => {
-    const summary = [
-      `=== MiniRemote Phase 2.1 RTC Debug ===`,
-      `Host: ${selectedHost?.name ?? '-'} (${selectedHost?.hostId ?? '-'})`,
-      `Relay Policy: ${relayPolicy} | Force TURN: ${forceRelay}`,
-      `States: sig=${rtcState?.signalingState} ice=${rtcState?.iceState} dtls=${rtcState?.dtlsState} ctl=${rtcState?.ctlState} mouse=${rtcState?.mouseState}`,
-      `Active Pair: ${JSON.stringify(rtcState?.candidatePair ?? null)}`,
-      `Timings(ms): ${JSON.stringify(rtcState?.timings ?? null)}`,
-      `DC RTT(ms): ${rtcState?.dcRttMs ?? '-'}`,
-      `TURN Usage: ${JSON.stringify(rtcState?.turnUsage ?? null)}`,
-      `Speed: ${JSON.stringify(speedResult ?? null)}`,
-      `--- Local Candidates (${rtcState?.localCandidates.length ?? 0}) ---`,
-      ...(rtcState?.localCandidates ?? []).map(
-        (c) => `  [local] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
-      ),
-      `--- Remote Candidates (${rtcState?.remoteCandidates.length ?? 0}) ---`,
-      ...(rtcState?.remoteCandidates ?? []).map(
-        (c) => `  [remote] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
-      ),
-      `--- All Candidate Pairs (${rtcState?.candidatePairs.length ?? 0}) ---`,
-      ...(rtcState?.candidatePairs ?? []).map(
-        (p) =>
-          `  ${p.selected ? '*' : ' '} ${p.localLabel} <-> ${p.remoteLabel} | state=${p.state} nom=${p.nominated} req=${p.requestsSent} resp=${p.responsesReceived} rtt=${p.rttMs ?? '-'}ms`,
-      ),
-      `--- Logs ---`,
-      ...[...logs].reverse(),
-    ].join('\n');
+    const summary = clientRef.current?.formatDiagLog([...logs].reverse()) ?? logs.join('\n');
     try {
       await navigator.clipboard.writeText(summary);
       setCopiedLog(true);
@@ -331,33 +287,17 @@ function DebugRtcApp() {
   };
 
   const pair = rtcState?.candidatePair;
-  const usage = rtcState?.turnUsage;
 
   return (
     <div style={styles.page}>
-      {rtcState?.relayPrompt && (
-        <RelayConsentModal
-          prompt={rtcState.relayPrompt}
-          onApprove={() => clientRef.current?.approveRelay()}
-          onCancel={() => {
-            clientRef.current?.cancelRelay();
-            setConnected(false);
-          }}
-          onCopyDiagLog={copyLogs}
-        />
-      )}
-
       <header style={styles.header}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <h1 style={{ margin: 0, fontSize: '1.25rem' }}>MiniRemote — Debug WebRTC</h1>
-          {rtcState?.isRelay && rtcState.ctlState === 'open' && (
-            <span style={styles.relayBadge}>Đang qua trung gian</span>
-          )}
+          <h1 style={{ margin: 0, fontSize: '1.25rem' }}>MiniRemote — Debug WebRTC (P2P)</h1>
         </div>
         <div style={styles.sub}>
           Controller ID: <code>{identity?.hostId ?? '...'}</code> ·{' '}
-          <a href="./viewer.html" style={{ color: '#60a5fa' }}>
-            Xem màn hình (Phase 3)
+          <a href="./" style={{ color: '#60a5fa' }}>
+            Về ứng dụng chính
           </a>{' '}
           ·{' '}
           <a href="./debug-signal.html" style={{ color: '#60a5fa' }}>
@@ -366,23 +306,12 @@ function DebugRtcApp() {
         </div>
       </header>
 
-      {usage && (usage.warning || usage.exceeded) && (
-        <div style={usage.exceeded ? styles.bannerDanger : styles.bannerWarn}>
-          {usage.exceeded
-            ? `CẢNH BÁO: Đã vượt hạn mức TURN tháng ${usage.month} (${usage.usedMB.toFixed(1)} / ${usage.budgetMB} MB)!`
-            : `Cảnh báo: Đã dùng ${usage.percent.toFixed(1)}% hạn mức TURN tháng ${usage.month} (${usage.usedMB.toFixed(1)} / ${usage.budgetMB} MB).`}
-        </div>
-      )}
-
-      {rtcState?.cancelledDirect && (
+      {rtcState?.connectPhase === 'failed' && rtcState.errorMessage && (
         <div style={styles.bannerWarn}>
-          <span>Đã huỷ. Không kết nối trực tiếp được từ mạng hiện tại. </span>
+          <span>{rtcState.errorMessage} </span>
           <button
             style={{ ...styles.btnPrimary, padding: '6px 12px', marginLeft: 8 }}
-            onClick={() => {
-              setConnected(true);
-              clientRef.current?.retryDirect();
-            }}
+            onClick={() => clientRef.current?.retryNow()}
           >
             Thử lại
           </button>
@@ -390,7 +319,7 @@ function DebugRtcApp() {
       )}
 
       <section style={styles.card}>
-        <h2 style={styles.h2}>1. Host đã ghép nối & Cài đặt trung gian</h2>
+        <h2 style={styles.h2}>1. Host đã ghép nối</h2>
         <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginBottom: 8 }}>
           Dữ liệu ghép nối được lưu riêng cho từng trình duyệt.
         </div>
@@ -408,32 +337,6 @@ function DebugRtcApp() {
                 </option>
               ))}
             </select>
-
-            <div style={styles.row}>
-              <label style={{ fontSize: '0.88rem' }}>
-                Máy chủ trung gian:{' '}
-                <select
-                  style={{ ...styles.select, width: 'auto', padding: '6px 8px', marginLeft: 4 }}
-                  value={relayPolicy}
-                  disabled={connected}
-                  onChange={(e) => updateRelayPolicy((e.target as HTMLSelectElement).value as RelayPolicy)}
-                >
-                  <option value="ask">Hỏi mỗi lần (mặc định)</option>
-                  <option value="always">Luôn cho phép</option>
-                  <option value="never">Không bao giờ</option>
-                </select>
-              </label>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.88rem' }}>
-                <input
-                  type="checkbox"
-                  checked={forceRelay}
-                  disabled={connected}
-                  onChange={(e) => setForceRelay((e.target as HTMLInputElement).checked)}
-                />
-                Buộc TURN
-              </label>
-            </div>
 
             <div style={styles.row}>
               {!connected ? (
@@ -521,9 +424,9 @@ function DebugRtcApp() {
             </div>
           </div>
           <div style={styles.statBox}>
-            <div style={styles.statLabel}>TURN tháng này</div>
+            <div style={styles.statLabel}>Lần thử</div>
             <div style={styles.statVal}>
-              {usage ? `${usage.usedMB.toFixed(2)} / ${usage.budgetMB} MB (${usage.percent.toFixed(1)}%)` : '-'}
+              {rtcState ? `${rtcState.attempt}/${rtcState.maxAttempts} (${rtcState.connectPhase})` : '-'}
             </div>
           </div>
         </div>
@@ -532,8 +435,8 @@ function DebugRtcApp() {
           <div>
             <strong>Candidate Pair đang dùng:</strong>{' '}
             {pair ? (
-              <span style={{ color: pair.isRelay ? '#f59e0b' : '#22c55e', fontWeight: 700 }}>
-                {pair.localType} ↔ {pair.remoteType} {pair.isRelay ? '(QUA TRUNG GIAN)' : '(TRỰC TIẾP P2P)'}
+              <span style={{ color: '#22c55e', fontWeight: 700 }}>
+                {pair.localType} ↔ {pair.remoteType} (TRỰC TIẾP P2P)
               </span>
             ) : (
               <span style={{ color: '#94a3b8' }}>chưa chọn</span>

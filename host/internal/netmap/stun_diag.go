@@ -1,28 +1,23 @@
-package turn
+package netmap
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/pion/stun/v3"
-	pionturn "github.com/pion/turn/v4"
-
-	"miniremote/host/internal/netmap"
 )
 
 // STUNProbeResult reports the mapped public address from one STUN server.
 type STUNProbeResult struct {
-	Server    string
-	Network   string // "udp4" or "udp6"
-	PublicIP  string
+	Server     string
+	Network    string // "udp4" or "udp6"
+	PublicIP   string
 	PublicPort int
-	LatencyMS int64
-	Error     string
+	LatencyMS  int64
+	Error      string
 }
 
 // NATSummary summarizes public IPv4/IPv6 and estimated NAT behavior.
@@ -42,13 +37,12 @@ func ProbeSTUN(ctx context.Context, stunURLs []string) NATSummary {
 	}
 
 	summary.IPv4Results = probeSTUNFamily(ctx, "udp4", "0.0.0.0:0", stunURLs)
-	if netmap.HasGlobalIPv6() {
+	if HasGlobalIPv6() {
 		summary.IPv6Results = probeSTUNFamily(ctx, "udp6", "[::]:0", stunURLs)
 	} else {
 		summary.IPv6Status = "Host không có IPv6 global, bỏ qua"
 	}
 
-	// Estimate IPv4 NAT type from successful results
 	var okV4 []STUNProbeResult
 	for _, r := range summary.IPv4Results {
 		if r.Error == "" && r.PublicIP != "" {
@@ -59,7 +53,7 @@ func ProbeSTUN(ctx context.Context, stunURLs []string) NATSummary {
 		if okV4[0].PublicIP == okV4[1].PublicIP && okV4[0].PublicPort == okV4[1].PublicPort {
 			summary.IPv4NATType = "Endpoint-Independent (Cone NAT — P2P friendly)"
 		} else {
-			summary.IPv4NATType = "Address/Port-Dependent (Symmetric NAT — may require TURN)"
+			summary.IPv4NATType = "Address/Port-Dependent (Symmetric NAT)"
 		}
 	} else if len(okV4) == 1 {
 		summary.IPv4NATType = "Reachable (need >=2 STUN responses to classify NAT)"
@@ -158,173 +152,8 @@ func stripSTUNScheme(raw string) string {
 	return s
 }
 
-// TURNProbeResult reports the result of a real TURN Allocate test on one URL.
-type TURNProbeResult struct {
-	Provider  string
-	URL       string
-	Transport string // "udp", "tcp", "tls"
-	OK        bool
-	RelayAddr string
-	LatencyMS int64
-	Error     string
-}
-
-// ProbeTURNServer performs a real TURN Allocate against every turn:/turns: URL in server.
-func ProbeTURNServer(ctx context.Context, providerName string, server ICEServer) []TURNProbeResult {
-	var results []TURNProbeResult
-	for _, rawURL := range server.URLs {
-		low := strings.ToLower(strings.TrimSpace(rawURL))
-		if !strings.HasPrefix(low, "turn:") && !strings.HasPrefix(low, "turns:") {
-			continue
-		}
-		results = append(results, probeSingleTURNURL(ctx, providerName, rawURL, server.Username, server.Credential))
-	}
-	return results
-}
-
-func probeSingleTURNURL(ctx context.Context, providerName, rawURL, username, password string) TURNProbeResult {
-	scheme, hostPort, transport := parseTURNURL(rawURL)
-	res := TURNProbeResult{
-		Provider:  providerName,
-		URL:       rawURL,
-		Transport: transport,
-	}
-
-	start := time.Now()
-	var (
-		pconn     net.PacketConn
-		closeBase func()
-		err       error
-	)
-
-	switch transport {
-	case "udp":
-		var c net.PacketConn
-		c, err = net.ListenPacket("udp4", "0.0.0.0:0")
-		if err != nil {
-			res.Error = fmt.Sprintf("listen udp: %v", err)
-			return res
-		}
-		pconn = c
-		closeBase = func() { _ = c.Close() }
-
-	case "tcp":
-		var d net.Dialer
-		d.Timeout = 6 * time.Second
-		var tc net.Conn
-		tc, err = d.DialContext(ctx, "tcp", hostPort)
-		if err != nil {
-			res.Error = fmt.Sprintf("dial tcp: %v", err)
-			return res
-		}
-		pconn = pionturn.NewSTUNConn(tc)
-		closeBase = func() { _ = tc.Close() }
-
-	case "tls":
-		host, _, _ := net.SplitHostPort(hostPort)
-		dialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: 6 * time.Second},
-			Config:    &tls.Config{ServerName: host},
-		}
-		var tc net.Conn
-		tc, err = dialer.DialContext(ctx, "tcp", hostPort)
-		if err != nil {
-			res.Error = fmt.Sprintf("dial tls: %v", err)
-			return res
-		}
-		pconn = pionturn.NewSTUNConn(tc)
-		closeBase = func() { _ = tc.Close() }
-
-	default:
-		res.Error = fmt.Sprintf("unsupported scheme/transport %s/%s", scheme, transport)
-		return res
-	}
-	defer closeBase()
-
-	client, err := pionturn.NewClient(&pionturn.ClientConfig{
-		STUNServerAddr: hostPort,
-		TURNServerAddr: hostPort,
-		Conn:           pconn,
-		Username:       username,
-		Password:       password,
-		RTO:            500 * time.Millisecond,
-	})
-	if err != nil {
-		res.Error = fmt.Sprintf("new turn client: %v", err)
-		return res
-	}
-	defer client.Close()
-
-	if err := client.Listen(); err != nil {
-		res.Error = fmt.Sprintf("turn listen: %v", err)
-		return res
-	}
-
-	type allocRes struct {
-		conn net.PacketConn
-		err  error
-	}
-	ch := make(chan allocRes, 1)
-	go func() {
-		rc, aerr := client.Allocate()
-		ch <- allocRes{conn: rc, err: aerr}
-	}()
-
-	select {
-	case <-ctx.Done():
-		res.Error = "allocate canceled"
-		return res
-	case <-time.After(7 * time.Second):
-		res.Error = "allocate timeout (7s)"
-		return res
-	case ar := <-ch:
-		if ar.err != nil {
-			res.Error = fmt.Sprintf("allocate: %v", ar.err)
-			return res
-		}
-		res.OK = true
-		res.LatencyMS = time.Since(start).Milliseconds()
-		if ar.conn != nil {
-			res.RelayAddr = ar.conn.LocalAddr().String()
-			_ = ar.conn.Close()
-		}
-		return res
-	}
-}
-
-func parseTURNURL(raw string) (scheme, hostPort, transport string) {
-	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(strings.ToLower(s), "turns:") {
-		scheme = "turns"
-		s = s[len("turns:"):]
-		transport = "tls"
-	} else {
-		scheme = "turn"
-		s = s[len("turn:"):]
-		transport = "udp"
-	}
-
-	hostPart := s
-	if idx := strings.Index(s, "?"); idx >= 0 {
-		hostPart = s[:idx]
-		if q, err := url.ParseQuery(s[idx+1:]); err == nil {
-			if t := strings.ToLower(q.Get("transport")); t == "tcp" && scheme == "turn" {
-				transport = "tcp"
-			}
-		}
-	}
-	if !strings.Contains(hostPart, ":") {
-		if scheme == "turns" {
-			hostPart += ":5349"
-		} else {
-			hostPart += ":3478"
-		}
-	}
-	return scheme, hostPart, transport
-}
-
 // InboundFilterResult reports the outcome of an RFC 5780 STUN CHANGE-REQUEST test
-// sent from the exact UPnP-mapped UDP socket.
+// sent from the bound UDP socket.
 type InboundFilterResult struct {
 	Server        string
 	ServerSupport bool
@@ -340,7 +169,7 @@ var defaultRFC5780Servers = []string{
 }
 
 // ProbeInboundFiltering runs RFC 5780 CHANGE-REQUEST tests (ChangeIP+ChangePort, then ChangePort)
-// on the exact bound UDP PacketConn to determine if unsolicited inbound UDP packets reach the mapped port.
+// on the exact bound UDP PacketConn to determine if unsolicited inbound UDP packets reach the port.
 func ProbeInboundFiltering(ctx context.Context, pc net.PacketConn) InboundFilterResult {
 	res := InboundFilterResult{
 		FilteringType: "Unknown",
@@ -363,7 +192,6 @@ func ProbeInboundFiltering(ctx context.Context, pc net.PacketConn) InboundFilter
 			continue
 		}
 
-		// Step 1: Normal binding request to verify server supports RFC 5780 OTHER-ADDRESS / CHANGED-ADDRESS
 		resp1, err := stunRoundTrip(pc, raddr, nil, 2500*time.Millisecond)
 		if err != nil {
 			continue
@@ -375,7 +203,7 @@ func ProbeInboundFiltering(ctx context.Context, pc net.PacketConn) InboundFilter
 		res.Server = hostPort
 		res.ServerSupport = true
 
-		// Step 2: Request reply from DIFFERENT IP + DIFFERENT PORT (flags = 0x06)
+		// Request reply from DIFFERENT IP + DIFFERENT PORT (flags = 0x06)
 		changeBoth := []byte{0x00, 0x00, 0x00, 0x06}
 		if _, err := stunRoundTrip(pc, raddr, func(m *stun.Message) {
 			m.Add(attrChangeRequest, changeBoth)
@@ -386,7 +214,7 @@ func ProbeInboundFiltering(ctx context.Context, pc net.PacketConn) InboundFilter
 			return res
 		}
 
-		// Step 3: Request reply from SAME IP + DIFFERENT PORT (flags = 0x02)
+		// Request reply from SAME IP + DIFFERENT PORT (flags = 0x02)
 		changePort := []byte{0x00, 0x00, 0x00, 0x02}
 		if _, err := stunRoundTrip(pc, raddr, func(m *stun.Message) {
 			m.Add(attrChangeRequest, changePort)

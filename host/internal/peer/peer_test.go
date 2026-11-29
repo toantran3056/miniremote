@@ -28,11 +28,9 @@ func TestInProcessPeerConnectionPingAndICERestart(t *testing.T) {
 	hostSess, err = NewSession(
 		api,
 		cfg,
-		nil,
 		"sess-test-1",
 		"ctrl-pub-test",
 		nil,
-		false,
 		Callbacks{
 			SendAnswer: func(_ string, sdp string) error {
 				return ctrlPC.SetRemoteDescription(webrtc.SessionDescription{

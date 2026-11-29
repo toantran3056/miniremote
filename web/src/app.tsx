@@ -325,6 +325,8 @@ export function App() {
         {/* TAB 3: SETTINGS */}
         {tab === 'settings' && (
           <SettingsScreen
+            identity={identity}
+            hosts={hosts}
             settings={settings}
             signalConnectedCount={connectedEndpoints}
             signalTotalCount={endpoints.length || settings.nostrRelays.length + settings.mqttBrokers.length}

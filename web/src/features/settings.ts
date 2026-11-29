@@ -1,14 +1,12 @@
-import { type RelayPolicy, getSavedRelayPolicy, setSavedRelayPolicy } from '../rtc/session';
 import { DEFAULT_MQTT_BROKERS, DEFAULT_NOSTR_RELAYS } from '../signal/defaults';
 import type { Lang } from './i18n';
 import { isQualityPreset, type QualityPreset } from './quality';
 
-export const APP_VERSION = '0.5.0';
+export const APP_VERSION = '0.6.0';
 
 export type DefaultTouchPref = 'auto' | 'trackpad' | 'direct';
 
 export interface AppSettings {
-  relayPolicy: RelayPolicy;
   nostrRelays: string[];
   mqttBrokers: string[];
   defaultTouchMode: DefaultTouchPref;
@@ -20,7 +18,6 @@ const STORAGE_KEY = 'miniremote.settings.v1';
 
 export function defaultSettings(): AppSettings {
   return {
-    relayPolicy: getSavedRelayPolicy(),
     nostrRelays: [...DEFAULT_NOSTR_RELAYS],
     mqttBrokers: [...DEFAULT_MQTT_BROKERS],
     defaultTouchMode: 'auto',
@@ -36,10 +33,6 @@ export function loadSettings(): AppSettings {
     if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     return {
-      relayPolicy:
-        parsed.relayPolicy === 'ask' || parsed.relayPolicy === 'always' || parsed.relayPolicy === 'never'
-          ? parsed.relayPolicy
-          : base.relayPolicy,
       nostrRelays:
         Array.isArray(parsed.nostrRelays) && parsed.nostrRelays.length > 0
           ? parsed.nostrRelays.filter((x) => typeof x === 'string' && x.trim().length > 0)
@@ -63,7 +56,6 @@ export function loadSettings(): AppSettings {
 }
 
 export function saveSettings(s: AppSettings): void {
-  setSavedRelayPolicy(s.relayPolicy);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
   } catch {

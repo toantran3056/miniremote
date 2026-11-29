@@ -1,9 +1,13 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { DeviceIdentity } from '../crypto/identity';
+import type { SavedHost } from '../crypto/store';
 import { type Lang, t } from '../features/i18n';
 import { APP_VERSION, type AppSettings, type DefaultTouchPref, defaultSettings } from '../features/settings';
-import type { RelayPolicy } from '../rtc/session';
+import { type InviteResult, type RemoteTrustedPeer, RtcClient } from '../rtc/session';
 
 export interface SettingsScreenProps {
+  identity: DeviceIdentity | null;
+  hosts: SavedHost[];
   settings: AppSettings;
   signalConnectedCount: number;
   signalTotalCount: number;
@@ -11,6 +15,8 @@ export interface SettingsScreenProps {
 }
 
 export function SettingsScreen({
+  identity,
+  hosts,
   settings,
   signalConnectedCount,
   signalTotalCount,
@@ -20,8 +26,75 @@ export function SettingsScreen({
   const [mqttText, setMqttText] = useState(() => settings.mqttBrokers.join('\n'));
   const [savedNotice, setSavedNotice] = useState(false);
 
+  // B6: Quick-connect management for Invite & Paired Devices
+  const [manageHostPub, setManageHostPub] = useState(() => hosts[0]?.hostSignPub ?? '');
+  const [manageBusy, setManageBusy] = useState(false);
+  const [manageError, setManageError] = useState('');
+  const [inviteRes, setInviteRes] = useState<InviteResult | null>(null);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [peersData, setPeersData] = useState<{ selfPub: string; peers: RemoteTrustedPeer[] } | null>(null);
+  const quickClientRef = useRef<RtcClient | null>(null);
+
+  useEffect(() => {
+    if (!manageHostPub && hosts.length > 0) {
+      setManageHostPub(hosts[0].hostSignPub);
+    }
+  }, [hosts]);
+
+  useEffect(() => {
+    return () => {
+      quickClientRef.current?.stop();
+      quickClientRef.current = null;
+    };
+  }, []);
+
   const patch = (partial: Partial<AppSettings>) => {
     onUpdate({ ...settings, ...partial });
+  };
+
+  const runQuickAction = (action: 'invite' | 'peers' | 'revoke', revokePub?: string) => {
+    const host = hosts.find((h) => h.hostSignPub === manageHostPub);
+    if (!identity || !host) return;
+    setManageBusy(true);
+    setManageError('');
+    quickClientRef.current?.stop();
+
+    let sent = false;
+    const client = new RtcClient({
+      identity,
+      host,
+      nostrRelays: settings.nostrRelays,
+      mqttBrokers: settings.mqttBrokers,
+      wantVideo: false,
+      onInvited: (res) => {
+        setInviteRes(res);
+        setManageBusy(false);
+        client.stop();
+        quickClientRef.current = null;
+      },
+      onPeersList: (data) => {
+        setPeersData(data);
+        setManageBusy(false);
+        client.stop();
+        quickClientRef.current = null;
+      },
+      onStateChange: (st) => {
+        if (st.ctlState === 'open' && !sent) {
+          sent = true;
+          if (action === 'invite') client.requestInvite();
+          else if (action === 'peers') client.requestPeersList();
+          else if (action === 'revoke' && revokePub) client.revokePeer(revokePub);
+        } else if (st.connectPhase === 'failed') {
+          setManageError(st.errorMessage ?? 'Không kết nối được tới máy Windows.');
+          setManageBusy(false);
+          client.stop();
+          quickClientRef.current = null;
+        }
+      },
+      onLog: () => {},
+    });
+    quickClientRef.current = client;
+    client.start();
   };
 
   const handleSaveRelays = () => {
@@ -55,19 +128,122 @@ export function SettingsScreen({
     <div style={styles.wrap}>
       <h2 style={styles.h2}>{t(settings.lang, 'settingsTitle')}</h2>
 
-      {/* Relay Policy */}
-      <div style={styles.card}>
-        <div style={styles.sectionTitle}>{t(settings.lang, 'relayPolicyTitle')}</div>
-        <select
-          style={styles.select}
-          value={settings.relayPolicy}
-          onChange={(e) => patch({ relayPolicy: (e.target as HTMLSelectElement).value as RelayPolicy })}
-        >
-          <option value="ask">{t(settings.lang, 'relayAsk')}</option>
-          <option value="always">{t(settings.lang, 'relayAlways')}</option>
-          <option value="never">{t(settings.lang, 'relayNever')}</option>
-        </select>
-      </div>
+      {/* B6: Invite New Device & Manage Paired Devices */}
+      {hosts.length > 0 && (
+        <div style={styles.card}>
+          <div style={styles.sectionTitle}>🔐 {t(settings.lang, 'inviteTitle')}</div>
+          <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginBottom: 8 }}>
+            {t(settings.lang, 'inviteDesc')}
+          </div>
+          <select
+            style={{ ...styles.select, marginBottom: 10 }}
+            value={manageHostPub}
+            onChange={(e) => {
+              setManageHostPub((e.target as HTMLSelectElement).value);
+              setInviteRes(null);
+              setPeersData(null);
+              setManageError('');
+            }}
+          >
+            {hosts.map((h) => (
+              <option key={h.hostSignPub} value={h.hostSignPub}>
+                {h.name} ({h.hostId})
+              </option>
+            ))}
+          </select>
+
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              style={styles.primaryBtn}
+              disabled={manageBusy}
+              onClick={() => runQuickAction('invite')}
+            >
+              {manageBusy ? t(settings.lang, 'inviteGenerating') : t(settings.lang, 'inviteGenBtn')}
+            </button>
+            <button
+              type="button"
+              style={styles.secondaryBtn}
+              disabled={manageBusy}
+              onClick={() => runQuickAction('peers')}
+            >
+              {t(settings.lang, 'peersLoadBtn')}
+            </button>
+          </div>
+
+          {manageError && <div style={styles.errBox}>{manageError}</div>}
+
+          {inviteRes?.ok && inviteRes.code && (
+            <div style={styles.inviteBox}>
+              <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginBottom: 6 }}>
+                Mã mời dùng 1 lần (hết hạn lúc{' '}
+                {inviteRes.exp ? new Date(inviteRes.exp * 1000).toLocaleTimeString() : '+10 phút'}):
+              </div>
+              <textarea
+                readOnly
+                rows={3}
+                style={{ ...styles.textarea, fontSize: '0.75rem' }}
+                value={inviteRes.code}
+              />
+              <button
+                type="button"
+                style={{ ...styles.secondaryBtn, marginTop: 8, width: '100%' }}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(inviteRes.code!);
+                    setInviteCopied(true);
+                    setTimeout(() => setInviteCopied(false), 2000);
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                {inviteCopied ? `✓ ${t(settings.lang, 'inviteCopied')}` : t(settings.lang, 'inviteCopyCode')}
+              </button>
+            </div>
+          )}
+
+          {peersData && (
+            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: '0.84rem', fontWeight: 700 }}>{t(settings.lang, 'peersTitle')}</div>
+              {peersData.peers.length === 0 ? (
+                <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>{t(settings.lang, 'peersEmpty')}</div>
+              ) : (
+                peersData.peers.map((p) => {
+                  const isSelf = p.signPub === peersData.selfPub;
+                  return (
+                    <div key={p.signPub} style={styles.peerRow}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: '0.86rem' }}>
+                          {p.deviceName || 'Thiết bị'}{' '}
+                          {isSelf && (
+                            <span style={{ color: '#4ade80', fontSize: '0.74rem' }}>
+                              ({t(settings.lang, 'peersThisDevice')})
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
+                          {p.pairedAt ? new Date(p.pairedAt).toLocaleDateString() : ''}
+                        </div>
+                      </div>
+                      {!isSelf && (
+                        <button
+                          type="button"
+                          style={styles.revokeBtn}
+                          disabled={manageBusy}
+                          onClick={() => runQuickAction('revoke', p.signPub)}
+                        >
+                          {t(settings.lang, 'peersRevoke')}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Default Touch Mode */}
       <div style={styles.card}>
@@ -240,5 +416,41 @@ const styles: Record<string, Record<string, string | number>> = {
     padding: '10px 4px',
     fontSize: '0.84rem',
     color: '#94a3b8',
+  },
+  errBox: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 8,
+    background: '#450a0a',
+    border: '1px solid #991b1b',
+    color: '#fecaca',
+    fontSize: '0.82rem',
+  },
+  inviteBox: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 10,
+    background: '#0f172a',
+    border: '1px solid #1d4ed8',
+  },
+  peerRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    padding: '8px 10px',
+    borderRadius: 10,
+    background: '#0f172a',
+    border: '1px solid #334155',
+  },
+  revokeBtn: {
+    padding: '6px 10px',
+    borderRadius: 8,
+    border: '1px solid #991b1b',
+    background: '#450a0a',
+    color: '#fecaca',
+    fontSize: '0.78rem',
+    fontWeight: 600,
+    cursor: 'pointer',
   },
 };

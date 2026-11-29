@@ -19,7 +19,6 @@ import (
 
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/input"
-	"miniremote/host/internal/turn"
 )
 
 // H264CodecCapability is the Constrained Baseline H.264 codec registered for iOS Safari & Android Chrome compatibility.
@@ -78,35 +77,38 @@ func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP str
 type Callbacks struct {
 	SendAnswer      func(sessionID, sdp string) error
 	SendCandidate   func(sessionID string, cand webrtc.ICECandidateInit) error
-	OnRelayChange   func(isRelay bool)
+	OnConnected     func(sessionID, peerPub, connType string)
 	OnPLI           func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
 	OnLatencyMarker func(ts uint32)
 	OnQuality       func(preset string)
+	OnInvite        func(peerPub string) (code string, exp int64, err error)
+	OnPeersList     func() []config.TrustedPeer
+	OnPeerRevoke    func(actorPub, targetPub string) error
 	OnClosed        func(sessionID string)
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
 type Session struct {
-	ID         string
-	PeerPub    string
-	ForceRelay bool
+	ID      string
+	PeerPub string
 
-	pc         *webrtc.PeerConnection
-	cfg        *config.Config
-	usage      *config.UsageTracker
-	inputCtrl  *input.Controller
-	cb         Callbacks
-	logger     *slog.Logger
+	pc        *webrtc.PeerConnection
+	cfg       *config.Config
+	inputCtrl *input.Controller
+	cb        Callbacks
+	logger    *slog.Logger
 
-	mu                 sync.Mutex
-	ctlDC              *webrtc.DataChannel
-	mouseDC            *webrtc.DataChannel
-	remoteDescSet      bool
-	pendingCandidates  []webrtc.ICECandidateInit
-	expectedFPs        map[string]bool
-	dtlsVerified       bool
-	isRelay            atomic.Bool
-	closed             atomic.Bool
+	mu                sync.Mutex
+	ctlDC             *webrtc.DataChannel
+	mouseDC           *webrtc.DataChannel
+	remoteDescSet     bool
+	pendingCandidates []webrtc.ICECandidateInit
+	lastOfferSDP      string
+	lastAnswerSDP     string
+	expectedFPs       map[string]bool
+	dtlsVerified      bool
+	connectedNotified bool
+	closed            atomic.Bool
 
 	// Bandwidth test state (upload from Controller -> Host)
 	bwUpID       string
@@ -117,10 +119,6 @@ type Session struct {
 	// Backpressure wake channel for Host -> Controller download test
 	bufLowCh chan struct{}
 
-	// Relay byte accounting deltas
-	lastTransportSent uint64
-	lastTransportRecv uint64
-
 	stopStats chan struct{}
 }
 
@@ -128,23 +126,20 @@ type Session struct {
 func NewSession(
 	api *webrtc.API,
 	cfg *config.Config,
-	usage *config.UsageTracker,
 	sessionID, peerPub string,
-	iceServers []turn.ICEServer,
-	forceRelay bool,
+	stunURLs []string,
 	cb Callbacks,
 	logger *slog.Logger,
 ) (*Session, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	policy := webrtc.ICETransportPolicyAll
-	if forceRelay {
-		policy = webrtc.ICETransportPolicyRelay
+	var iceServers []webrtc.ICEServer
+	if len(stunURLs) > 0 {
+		iceServers = append(iceServers, webrtc.ICEServer{URLs: stunURLs})
 	}
 	pc, err := api.NewPeerConnection(webrtc.Configuration{
-		ICEServers:         turn.ToPionList(iceServers),
-		ICETransportPolicy: policy,
+		ICEServers: iceServers,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("new peer connection: %w", err)
@@ -153,10 +148,8 @@ func NewSession(
 	s := &Session{
 		ID:          sessionID,
 		PeerPub:     peerPub,
-		ForceRelay:  forceRelay,
 		pc:          pc,
 		cfg:         cfg,
-		usage:       usage,
 		inputCtrl:   input.NewController(nil),
 		cb:          cb,
 		logger:      logger,
@@ -170,11 +163,7 @@ func NewSession(
 	return s, nil
 }
 
-// IsRelay returns true if the currently selected ICE candidate pair uses a TURN relay.
-// Hook for Phase 3/9 to automatically apply the low-bitrate "Tiết kiệm" preset.
-func (s *Session) IsRelay() bool {
-	return s.isRelay.Load()
-}
+	// Remove IsRelay; P2P-only transport.
 
 func (s *Session) wireHandlers() {
 	s.pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -310,6 +299,7 @@ func (s *Session) handleCtlText(raw []byte) {
 		S      string   `json:"s"`
 		Keys   []string `json:"keys"`
 		Preset string   `json:"preset"`
+		Pub    string   `json:"pub"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -355,6 +345,35 @@ func (s *Session) handleCtlText(raw []byte) {
 	case "quality":
 		if s.cb.OnQuality != nil {
 			s.cb.OnQuality(msg.Preset)
+		}
+	case "invite":
+		if s.cb.OnInvite != nil {
+			code, exp, err := s.cb.OnInvite(s.PeerPub)
+			if err != nil {
+				s.sendCtlJSON(map[string]any{"t": "invited", "ok": false, "error": err.Error()})
+			} else {
+				s.sendCtlJSON(map[string]any{"t": "invited", "ok": true, "code": code, "exp": exp})
+			}
+		}
+	case "peers_list":
+		if s.cb.OnPeersList != nil {
+			s.sendCtlJSON(map[string]any{
+				"t":       "peers",
+				"selfPub": s.PeerPub,
+				"peers":   s.cb.OnPeersList(),
+			})
+		}
+	case "peer_revoke":
+		if s.cb.OnPeerRevoke != nil && msg.Pub != "" {
+			if err := s.cb.OnPeerRevoke(s.PeerPub, msg.Pub); err != nil {
+				s.sendCtlJSON(map[string]any{"t": "notice", "msg": err.Error()})
+			} else if s.cb.OnPeersList != nil {
+				s.sendCtlJSON(map[string]any{
+					"t":       "peers",
+					"selfPub": s.PeerPub,
+					"peers":   s.cb.OnPeersList(),
+				})
+			}
 		}
 	case "bw_up_start":
 		s.mu.Lock()
@@ -460,7 +479,20 @@ func (s *Session) sendCtlJSON(v any) {
 }
 
 // HandleOffer processes an incoming WebRTC SDP Offer (initial or ICE restart) and sends Answer.
+// If the exact same offer SDP is retransmitted (e.g. after 3s timeout on a slow relay),
+// the cached Answer is re-sent idempotently without re-applying SetRemoteDescription.
 func (s *Session) HandleOffer(sdp string) error {
+	s.mu.Lock()
+	if s.lastOfferSDP == sdp && s.lastAnswerSDP != "" {
+		cached := s.lastAnswerSDP
+		s.mu.Unlock()
+		if s.cb.SendAnswer != nil {
+			return s.cb.SendAnswer(s.ID, cached)
+		}
+		return nil
+	}
+	s.mu.Unlock()
+
 	fps := extractSDPFingerprints(sdp)
 	if len(fps) == 0 {
 		return errors.New("offer SDP missing sha-256 DTLS fingerprint")
@@ -498,6 +530,11 @@ func (s *Session) HandleOffer(sdp string) error {
 	if err := s.pc.SetLocalDescription(answer); err != nil {
 		return fmt.Errorf("set local answer: %w", err)
 	}
+
+	s.mu.Lock()
+	s.lastOfferSDP = sdp
+	s.lastAnswerSDP = answer.SDP
+	s.mu.Unlock()
 
 	if s.cb.SendAnswer != nil {
 		if err := s.cb.SendAnswer(s.ID, answer.SDP); err != nil {
@@ -585,57 +622,23 @@ func (s *Session) checkSelectedPairAndNotify() {
 		return
 	}
 
-	relay := pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay
-	prevRelay := s.isRelay.Swap(relay)
-	if relay != prevRelay && s.cb.OnRelayChange != nil {
-		s.cb.OnRelayChange(relay)
-	}
-
-	// Account relay traffic bytes into monthly usage.json
-	stats := s.pc.GetStats()
-	var totalSent, totalRecv uint64
-	for _, st := range stats {
-		switch v := st.(type) {
-		case webrtc.TransportStats:
-			totalSent += v.BytesSent
-			totalRecv += v.BytesReceived
-		case webrtc.ICECandidatePairStats:
-			s.logger.Debug("ICE candidate pair", "session", s.ID, "state", string(v.State),
-				"nominated", v.Nominated, "reqSent", v.RequestsSent, "respRecv", v.ResponsesReceived,
-				"rttMs", int(v.CurrentRoundTripTime*1000))
-		}
-	}
-
+	connType := fmt.Sprintf("P2P (%s<->%s)", pair.Local.Typ.String(), pair.Remote.Typ.String())
 	s.mu.Lock()
-	var deltaSent, deltaRecv uint64
-	if totalSent > s.lastTransportSent {
-		deltaSent = totalSent - s.lastTransportSent
+	shouldNotify := !s.connectedNotified
+	if shouldNotify {
+		s.connectedNotified = true
 	}
-	if totalRecv > s.lastTransportRecv {
-		deltaRecv = totalRecv - s.lastTransportRecv
-	}
-	s.lastTransportSent = totalSent
-	s.lastTransportRecv = totalRecv
 	s.mu.Unlock()
-
-	if relay && s.usage != nil && (deltaSent > 0 || deltaRecv > 0) {
-		_ = s.usage.Add(deltaSent, deltaRecv)
-	}
-
-	var usageSnap *config.UsageSnapshot
-	if s.usage != nil && s.cfg != nil {
-		snap := s.usage.Snapshot(s.cfg.TURN.MonthlyBudgetMB, s.cfg.TURN.WarnAtPercent)
-		usageSnap = &snap
+	if shouldNotify && s.cb.OnConnected != nil {
+		s.cb.OnConnected(s.ID, s.PeerPub, connType)
 	}
 
 	s.sendCtlJSON(map[string]any{
 		"t":          "net",
-		"isRelay":    relay,
 		"localType":  pair.Local.Typ.String(),
 		"remoteType": pair.Remote.Typ.String(),
 		"localAddr":  fmt.Sprintf("%s:%d", pair.Local.Address, pair.Local.Port),
 		"remoteAddr": fmt.Sprintf("%s:%d", pair.Remote.Address, pair.Remote.Port),
-		"usage":      usageSnap,
 	})
 }
 

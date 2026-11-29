@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -22,52 +23,38 @@ type persistedIdentity struct {
 	CreatedAt   int64  `json:"createdAt"`
 }
 
-// LoadOrCreateIdentity loads identity.json from dir or generates and persists a new Identity.
-// Note: Plain JSON storage in Phase 2; DPAPI protection will be added in Phase 6.
-func LoadOrCreateIdentity(dir string) (*identity.Identity, bool, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, false, fmt.Errorf("mkdir %s: %w", dir, err)
+func decodePersistedIdentity(raw []byte) (*identity.Identity, error) {
+	var pi persistedIdentity
+	if err := json.Unmarshal(raw, &pi); err != nil {
+		return nil, fmt.Errorf("parse persisted identity: %w", err)
 	}
-	p := IdentityPath(dir)
-	raw, err := os.ReadFile(p)
-	if err == nil {
-		var pi persistedIdentity
-		if err := json.Unmarshal(raw, &pi); err != nil {
-			return nil, false, fmt.Errorf("parse %s: %w", p, err)
-		}
-		signSeed, err := hex.DecodeString(pi.SignSeedHex)
-		if err != nil || len(signSeed) != 32 {
-			return nil, false, errors.New("invalid signSeedHex in identity.json")
-		}
-		boxSec, err := hex.DecodeString(pi.BoxSecHex)
-		if err != nil || len(boxSec) != 32 {
-			return nil, false, errors.New("invalid boxSecHex in identity.json")
-		}
-		var s32, b32 [32]byte
-		copy(s32[:], signSeed)
-		copy(b32[:], boxSec)
-		id, err := identity.FromSeeds(s32, b32)
-		if err != nil {
-			return nil, false, err
-		}
-		if pi.NostrSecHex != "" {
-			id.NostrSec = pi.NostrSecHex
-		} else {
-			id.NostrSec = nostr.GeneratePrivateKey()
-		}
-		if pub, err := nostr.GetPublicKey(id.NostrSec); err == nil {
-			id.NostrPub = pub
-		}
-		return id, false, nil
+	signSeed, err := hex.DecodeString(pi.SignSeedHex)
+	if err != nil || len(signSeed) != 32 {
+		return nil, errors.New("invalid signSeedHex in identity")
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, false, fmt.Errorf("read %s: %w", p, err)
+	boxSec, err := hex.DecodeString(pi.BoxSecHex)
+	if err != nil || len(boxSec) != 32 {
+		return nil, errors.New("invalid boxSecHex in identity")
 	}
-
-	id, err := identity.Generate()
+	var s32, b32 [32]byte
+	copy(s32[:], signSeed)
+	copy(b32[:], boxSec)
+	id, err := identity.FromSeeds(s32, b32)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
+	if pi.NostrSecHex != "" {
+		id.NostrSec = pi.NostrSecHex
+	} else {
+		id.NostrSec = nostr.GeneratePrivateKey()
+	}
+	if pub, err := nostr.GetPublicKey(id.NostrSec); err == nil {
+		id.NostrPub = pub
+	}
+	return id, nil
+}
+
+func saveIdentityDPAPI(dpapiPath string, id *identity.Identity) error {
 	pi := persistedIdentity{
 		Version:     1,
 		SignSeedHex: hex.EncodeToString(id.SignSec.Seed()),
@@ -75,22 +62,87 @@ func LoadOrCreateIdentity(dir string) (*identity.Identity, bool, error) {
 		NostrSecHex: id.NostrSec,
 		CreatedAt:   time.Now().Unix(),
 	}
-	out, err := json.MarshalIndent(pi, "", "  ")
+	plain, err := json.Marshal(pi)
+	if err != nil {
+		return err
+	}
+	enc, err := ProtectMachine(plain)
+	if err != nil {
+		return err
+	}
+	tmp := dpapiPath + ".tmp"
+	if err := os.WriteFile(tmp, enc, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dpapiPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = ApplyRestrictedACL(dpapiPath)
+	return nil
+}
+
+// LoadOrCreateIdentity loads DPAPI-protected identity.dpapi from dir.
+// If a legacy plaintext identity.json exists, it is automatically migrated to identity.dpapi
+// with restricted ACLs and the legacy plaintext file is removed.
+func LoadOrCreateIdentity(dir string) (*identity.Identity, bool, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, false, fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	dpapiPath := IdentityDPAPIPath(dir)
+	legacyPath := IdentityPath(dir)
+
+	// 1. Prefer DPAPI-protected identity file
+	if enc, err := os.ReadFile(dpapiPath); err == nil {
+		plain, err := UnprotectMachine(enc)
+		if err != nil {
+			return nil, false, fmt.Errorf("unprotect %s: %w", dpapiPath, err)
+		}
+		id, err := decodePersistedIdentity(plain)
+		if err != nil {
+			return nil, false, err
+		}
+		// Clean up any leftover legacy plaintext file
+		_ = os.Remove(legacyPath)
+		return id, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("read %s: %w", dpapiPath, err)
+	}
+
+	// 2. Migrate legacy plaintext identity.json -> identity.dpapi
+	if raw, err := os.ReadFile(legacyPath); err == nil {
+		id, err := decodePersistedIdentity(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := saveIdentityDPAPI(dpapiPath, id); err != nil {
+			return nil, false, fmt.Errorf("migrate identity to DPAPI: %w", err)
+		}
+		_ = os.Remove(legacyPath)
+		return id, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("read %s: %w", legacyPath, err)
+	}
+
+	// 3. Generate fresh identity and protect with DPAPI
+	id, err := identity.Generate()
 	if err != nil {
 		return nil, false, err
 	}
-	if err := os.WriteFile(p, out, 0o600); err != nil {
-		return nil, false, fmt.Errorf("write %s: %w", p, err)
+	if err := saveIdentityDPAPI(dpapiPath, id); err != nil {
+		return nil, false, fmt.Errorf("write %s: %w", dpapiPath, err)
 	}
 	return id, true, nil
 }
 
 // TrustedPeer represents a paired Controller stored on the Host.
 type TrustedPeer struct {
-	SignPub    string `json:"signPub"`
-	BoxPub     string `json:"boxPub"`
-	DeviceName string `json:"deviceName"`
-	PairedAt   int64  `json:"pairedAt"`
+	SignPub         string `json:"signPub"`
+	BoxPub          string `json:"boxPub"`
+	DeviceName      string `json:"deviceName"`
+	PairedAt        int64  `json:"pairedAt"`
+	LastConnectedAt int64  `json:"lastConnectedAt,omitempty"`
+	InvitedBy       string `json:"invitedBy,omitempty"`
 }
 
 // TrustedStore manages the persistent allowlist in trusted.json.
@@ -142,9 +194,46 @@ func (ts *TrustedStore) Lookup(signPub string) ([32]byte, bool) {
 	return k, true
 }
 
+func (ts *TrustedStore) GetName(signPub string) string {
+	ts.mu.RLock()
+	p, ok := ts.peers[signPub]
+	ts.mu.RUnlock()
+	if ok && p.DeviceName != "" {
+		return p.DeviceName
+	}
+	if len(signPub) > 10 {
+		return signPub[:10] + "..."
+	}
+	return signPub
+}
+
+func (ts *TrustedStore) List() []TrustedPeer {
+	ts.mu.RLock()
+	list := make([]TrustedPeer, 0, len(ts.peers))
+	for _, p := range ts.peers {
+		list = append(list, p)
+	}
+	ts.mu.RUnlock()
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].PairedAt > list[j].PairedAt
+	})
+	return list
+}
+
 func (ts *TrustedStore) Add(peer TrustedPeer) error {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	if existing, ok := ts.peers[peer.SignPub]; ok {
+		if peer.PairedAt == 0 {
+			peer.PairedAt = existing.PairedAt
+		}
+		if peer.LastConnectedAt == 0 {
+			peer.LastConnectedAt = existing.LastConnectedAt
+		}
+		if peer.InvitedBy == "" {
+			peer.InvitedBy = existing.InvitedBy
+		}
+	}
 	if peer.PairedAt == 0 {
 		peer.PairedAt = time.Now().Unix()
 	}
@@ -152,21 +241,27 @@ func (ts *TrustedStore) Add(peer TrustedPeer) error {
 	return ts.saveLocked()
 }
 
-func (ts *TrustedStore) Remove(signPub string) error {
+func (ts *TrustedStore) TouchConnected(signPub string) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	delete(ts.peers, signPub)
-	return ts.saveLocked()
+	p, ok := ts.peers[signPub]
+	if !ok {
+		return
+	}
+	p.LastConnectedAt = time.Now().Unix()
+	ts.peers[signPub] = p
+	_ = ts.saveLocked()
 }
 
-func (ts *TrustedStore) List() []TrustedPeer {
-	ts.mu.RLock()
-	defer ts.mu.RUnlock()
-	out := make([]TrustedPeer, 0, len(ts.peers))
-	for _, p := range ts.peers {
-		out = append(out, p)
+func (ts *TrustedStore) Revoke(signPub string) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if _, ok := ts.peers[signPub]; !ok {
+		return false
 	}
-	return out
+	delete(ts.peers, signPub)
+	_ = ts.saveLocked()
+	return true
 }
 
 func (ts *TrustedStore) saveLocked() error {
@@ -174,9 +269,18 @@ func (ts *TrustedStore) saveLocked() error {
 	for _, p := range ts.peers {
 		list = append(list, p)
 	}
-	out, err := json.MarshalIndent(list, "", "  ")
+	b, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(ts.path, out, 0o600)
+	tmp := ts.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, ts.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = ApplyRestrictedACL(ts.path)
+	return nil
 }

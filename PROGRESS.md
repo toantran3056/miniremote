@@ -1,8 +1,8 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** **Phase 5 — Ứng dụng Controller hoàn chỉnh (PWA)** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
-- **Phase tiếp theo:** Phase 6 — Cài đặt & quản lý Host (localui, DPAPI) (chưa bắt đầu)
+- **Phase hiện tại:** **Phần A (Sửa lỗi xoay màn hình, Bỏ TURN, Kết nối P2P bền) + Phần B (Phase 6 — Ghép nối & Bảo mật)** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase tiếp theo:** Phase 7 — Clipboard & truyền file (chưa bắt đầu)
 
 ---
 
@@ -85,3 +85,25 @@
 - `go test -v ./...`: **PASS** cả 8 package (thêm `TestPairTokenOneTimeAndExpiry`).
 - `npm.cmd test` (Vitest): **PASS** (15/15 tests: `input`, `envelope`, `controller` — lưu/đọc/đổi tên/xoá máy, presence 90s + Ed25519, parse `mr1:...`, đổi chất lượng).
 - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` kèm `manifest.webmanifest`, `sw.js`, 5 icon; `app.js` 16.34 KB gzip).
+
+---
+
+## Phần A (A1–A3) + Phần B (Phase 6 — Ghép nối & Bảo mật) (2026-11-29)
+- **A1 (Sửa lỗi xoay màn hình iOS):** Thay `left:50%; transform:translateX(-50%)` + `backdropFilter` bằng wrapper flex `toolbarWrap` (`zIndex: 1000`, `pointerEvents: none`) bọc toolbar (`pointerEvents: auto`, chặn nổi bọt), lắng nghe `resize`, `orientationchange` (+ delay 150ms/350ms cho iOS WebKit) và `visualViewport.resize`, kẹp nút nổi `☰` theo safe-area (`web/src/features/layout.ts`).
+- **A2 (Bỏ hoàn toàn TURN/Metered):** Xoá `host/internal/turn/`, `host/internal/config/usage.go`, `web/src/ui/relay-modal.tsx`, cờ `allowRelay`/`forceRelay`, mục TURN trong `config.example.json`, `diag --rtc` và Cài đặt; chuyển `ProbeSTUN`/`ProbeInboundFiltering` sang `host/internal/netmap/stun_diag.go`. `config.json` cũ có `turn` vẫn đọc bình thường.
+- **A3 (Kết nối P2P bền hơn & phát hiện nguyên nhân thất bại ngẫu nhiên):**
+  - *Phát hiện:* (1) Relay công cộng đôi khi chậm hoặc rớt gói `hello`/`offer` đầu tiên khi WebSocket vừa nối; (2) trước đây `HandleOffer` không khử trùng offer gửi lại và `hello` trùng `sessionId` lại tạo phiên mới đè phiên cũ; (3) timeout 8 giây quá ngắn khi 5G cần thêm thời gian trickle ICE.
+  - *Khắc phục:* Timeout mỗi lần thử **20 giây**, tự gửi lại `hello`/`offer` sau mỗi **3 giây** nếu chưa có phản hồi (Host khử trùng `hello` gửi lại `welcome` và khử trùng `offer` gửi lại `answer` đã cache), tự thử lại tối đa **2 lần** (tổng 3 lần), hiển thị tiến trình `"Đang tìm máy..."` → `"Đang thiết lập kết nối trực tiếp..."` → `"Đã kết nối"`, lỗi cuối kèm nút **Thử lại** + **Copy log chẩn đoán**; UPnP tiếp tục gia hạn tự động trước khi hết hạn (`StartRenew`).
+- **B1–B3 (Allowlist, Presence tối thiểu, DPAPI + ACL):**
+  - Im lặng tuyệt đối với người lạ/thiết bị thu hồi/replay/sai chữ ký + giới hạn tốc độ xử lý message lỗi (`host/internal/signal/ratelimit.go`).
+  - Bảo vệ khoá Host bằng Windows DPAPI (`CryptProtectData`, machine-scope) trong `identity.dpapi` + ACL chỉ cấp `SYSTEM`, `Administrators`, user hiện tại (`host/internal/config/dpapi_windows.go`); tự chuyển đổi `identity.json` cũ và xoá bản plaintext.
+- **B4–B5 (Win32 Tray Icon & Local Management UI):**
+  - `host/internal/tray/tray_windows.go`: biểu tượng khay hệ thống thuần Win32 (`Shell_NotifyIconW`), tooltip trạng thái, thông báo Windows khi kết nối/ngắt, menu (Hiện mã ghép nối, Thiết bị tin cậy, Ngắt kết nối ngay, Mở thư mục log, Thoát).
+  - `host/internal/localui/server.go`: HTTP chỉ nghe `127.0.0.1:<random>`, bảo vệ bằng token ngẫu nhiên + kiểm tra `Host` header (chống DNS rebinding) + `Origin`, sinh QR SVG nội bộ (không gọi mạng ngoài), đổi tên máy, thu hồi thiết bị (ngắt ngay nếu đang kết nối), xem nhật ký phiên.
+- **B6–B7 (Mời thiết bị mới & Nhật ký phiên):**
+  - Controller trong Cài đặt hỗ trợ **Mời thiết bị mới** (`{t:"invite"}` qua `ctl`) và **Xem/Thu hồi thiết bị đã ghép nối** (`{t:"peers_list"}` / `{t:"peer_revoke"}`); Host ghi nhật ký thiết bị nào mời thiết bị nào và lịch sử phiên vào `%ProgramData%\MiniRemote\logs\sessions.log` (không ghi clipboard/file/phím).
+
+**Kết quả kiểm tra tự động (Phần A + Phase 6):**
+- `go test -v ./...`: **PASS** cả 8 package (`capture`, `config` gồm `TestDPAPIEncryptDecryptAndLegacyMigration` & `TestLegacyConfigIgnoresTurnField`, `encode`, `input`, `localui` gồm `TestLocalUISecurityAndEndpoints`, `netmap`, `peer`, `signal` gồm `TestStrangerRevokedReplayAndRateLimit`).
+- `npm.cmd test` (Vitest): **PASS** (17/17 tests, gồm `Rotation & FAB clamping (A1)`).
+- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` PWA).

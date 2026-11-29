@@ -11,7 +11,11 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 ```
 
 ## Mẹo mạng
-Để ưu tiên kết nối trực tiếp (không cần máy chủ trung gian) khi điều khiển từ 4G/5G, nên nối máy Windows (Host) trực tiếp vào modem nhà mạng bằng Wi-Fi hoặc dây LAN (không bắt buộc).
+Để ưu tiên kết nối trực tiếp khi điều khiển từ 4G/5G, nên nối máy Windows (Host) trực tiếp vào modem nhà mạng bằng Wi-Fi hoặc dây LAN (không bắt buộc).
+
+## Quản lý Host (Khay hệ thống)
+Khi `mrhost.exe run-console` đang chạy, biểu tượng **MiniRemote** xuất hiện ở khay hệ thống (System Tray) góc dưới phải Windows:
+- Bấm chuột phải/trái để mở **Trang quản lý local** (`127.0.0.1`, bảo vệ bằng token): tạo mã QR ghép nối mới, đổi tên máy, xem/thu hồi thiết bị tin cậy (ngắt ngay nếu đang kết nối) và xem nhật ký phiên.
 
 ## Cài app điều khiển (PWA)
 Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:

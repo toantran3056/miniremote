@@ -37,11 +37,8 @@ Hai thiết bị đều nằm sau NAT (modem nhà, CGNAT của nhà mạng 4G), 
 - Bật cả **IPv6**: Viettel/VNPT/FPT cấp IPv6 khá phổ biến, nên IPv6 thường nối thẳng được kể cả khi IPv4 bị CGNAT.
 - Video, input, file, clipboard đều đi qua kết nối WebRTC này (SRTP + DTLS, đã mã hoá sẵn).
 
-### Lớp 3: TURN relay dự phòng (gói miễn phí, người dùng đăng ký một lần)
-- Khoảng 10–20% trường hợp (hay gặp khi một đầu dùng 4G, NAT đối xứng) không nối thẳng được. Khi đó ICE tự chuyển sang TURN.
-- Nhà cung cấp chính: **Cloudflare Realtime TURN** (gói miễn phí). Dự phòng: **Metered.ca TURN** (gói miễn phí). Agent phải **đọc tài liệu hiện hành** của nhà cung cấp để lấy đúng endpoint/hạn mức, không viết theo trí nhớ.
-- **API key TURN chỉ nằm trên Host.** Khi Controller đã xác thực qua signaling, Host gọi API nhà cung cấp để sinh **credential TURN ngắn hạn** (TTL khoảng 1–24 giờ) rồi gửi cho Controller trong gói `welcome`. Web app không bao giờ chứa key.
-- Có công tắc "Buộc dùng TURN" (`iceTransportPolicy: "relay"`) để kiểm thử.
+### Lớp 3: TURN relay dự phòng *(đã loại bỏ theo yêu cầu)*
+- **Đã loại bỏ hoàn toàn** (xem `DECISIONS.md` ngày 2026-11-29): kết nối P2P trực tiếp qua STUN công cộng + UPnP/NAT-PMP + IPv6 đã hoạt động trên mọi mạng sử dụng; không dùng máy chủ trung gian bên thứ ba.
 
 ```
  Controller (PWA)                 Nostr relays / MQTT brokers                 Host (Windows Service)

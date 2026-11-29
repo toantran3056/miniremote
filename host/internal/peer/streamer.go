@@ -34,13 +34,6 @@ var (
 		FPS:        30,
 		BitrateBPS: 2_500_000,
 	}
-	PresetRelaySaver = VideoPreset{
-		Name:       "relay-saver-720p",
-		MaxW:       1280,
-		MaxH:       720,
-		FPS:        20,
-		BitrateBPS: 600_000,
-	}
 	PresetSmooth720p60 = VideoPreset{
 		Name:       "smooth-720p60",
 		MaxW:       1280,
@@ -97,7 +90,6 @@ type VideoStreamer struct {
 	ctrlMu        sync.Mutex
 	preset        VideoPreset
 	userQuality   string // "auto", "smooth", "sharp", "saver"
-	isRelay       bool
 	presetChanged bool
 	forceKey      bool
 	markerActive  bool
@@ -132,7 +124,7 @@ type VideoStreamer struct {
 }
 
 // NewVideoStreamer creates a VideoStreamer with an H.264 TrackLocalStaticSample.
-func NewVideoStreamer(initialRelay bool, onStats func(HostPipelineStats), logger *slog.Logger) (*VideoStreamer, error) {
+func NewVideoStreamer(onStats func(HostPipelineStats), logger *slog.Logger) (*VideoStreamer, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -141,16 +133,12 @@ func NewVideoStreamer(initialRelay bool, onStats func(HostPipelineStats), logger
 		return nil, err
 	}
 	preset := PresetDirectP2P
-	if initialRelay {
-		preset = PresetRelaySaver
-	}
 	vs := &VideoStreamer{
 		Track:       track,
 		onStats:     onStats,
 		logger:      logger,
 		preset:      preset,
 		userQuality: "auto",
-		isRelay:     initialRelay,
 		forceKey:    true,
 		wakeCh:      make(chan struct{}, 1),
 	}
@@ -194,11 +182,7 @@ func (vs *VideoStreamer) applyPresetLocked() {
 	case "saver":
 		want = PresetSaver
 	default:
-		if vs.isRelay {
-			want = PresetRelaySaver
-		} else {
-			want = PresetDirectP2P
-		}
+		want = PresetDirectP2P
 	}
 	if vs.preset.Name != want.Name {
 		vs.preset = want
@@ -207,13 +191,6 @@ func (vs *VideoStreamer) applyPresetLocked() {
 		vs.capTargetFPS.Store(int32(want.FPS))
 		vs.logger.Info("switching video preset", "mode", vs.userQuality, "preset", want.Name, "maxW", want.MaxW, "fps", want.FPS, "bitrate", want.BitrateBPS)
 	}
-}
-
-func (vs *VideoStreamer) SetRelayMode(isRelay bool) {
-	vs.ctrlMu.Lock()
-	vs.isRelay = isRelay
-	vs.applyPresetLocked()
-	vs.ctrlMu.Unlock()
 }
 
 // SetQualityPreset switches the target quality mode ("auto", "smooth", "sharp", "saver").

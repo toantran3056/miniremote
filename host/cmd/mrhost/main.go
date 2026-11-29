@@ -23,13 +23,14 @@ import (
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/encode"
 	"miniremote/host/internal/identity"
+	"miniremote/host/internal/localui"
 	"miniremote/host/internal/netmap"
 	"miniremote/host/internal/peer"
 	mrsig "miniremote/host/internal/signal"
-	"miniremote/host/internal/turn"
+	"miniremote/host/internal/tray"
 )
 
-const appVersion = "0.3.0-dev"
+const appVersion = "0.6.0-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -175,7 +176,7 @@ func runRTCDiag(dataDir string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	nat := turn.ProbeSTUN(ctx, cfg.Network.STUNServers)
+	nat := netmap.ProbeSTUN(ctx, cfg.Network.STUNServers)
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "NET\tSTUN SERVER\tPUBLIC ADDR\tRTT(ms)\tERROR")
 	fmt.Fprintln(tw, "---\t-----------\t-----------\t-------\t-----")
@@ -216,13 +217,13 @@ func runRTCDiag(dataDir string) {
 		stunVerify = netmap.MakeSTUNVerifier(diagUDP, cfg.Network.STUNServers)
 	}
 	mapping := netmap.MapUDP(ctx, diagPort, stunVerify, nmLogger)
-	var inRes turn.InboundFilterResult
+	var inRes netmap.InboundFilterResult
 	if mapping.Res.OK {
 		fmt.Printf("Status  : OK (%s)\n", mapping.Res.Note)
 		fmt.Printf("Method  : %s\n", mapping.Res.Method)
 		fmt.Printf("Mapped  : %s:%d -> local UDP %d\n", mapping.Res.ExternalIP, mapping.Res.ExternalPort, mapping.Res.InternalPort)
 		if diagUDP != nil {
-			inRes = turn.ProbeInboundFiltering(ctx, diagUDP)
+			inRes = netmap.ProbeInboundFiltering(ctx, diagUDP)
 			fmt.Printf("Inbound : %s\n", inRes.StatusText)
 			if inRes.Server != "" {
 				fmt.Printf("Filter  : %s (via %s)\n", inRes.FilteringType, inRes.Server)
@@ -233,7 +234,7 @@ func runRTCDiag(dataDir string) {
 		fmt.Printf("Status  : Không khả dụng (%s)\n", mapping.Res.Note)
 		fmt.Printf("Method  : %s (UDP port %d, router raw IP=%q)\n", mapping.Res.Method, icePort, mapping.Res.RawRouterIP)
 		if diagUDP != nil {
-			inRes = turn.ProbeInboundFiltering(ctx, diagUDP)
+			inRes = netmap.ProbeInboundFiltering(ctx, diagUDP)
 			fmt.Printf("Inbound : %s\n", inRes.StatusText)
 			if inRes.Server != "" {
 				fmt.Printf("Filter  : %s (via %s)\n", inRes.FilteringType, inRes.Server)
@@ -244,64 +245,9 @@ func runRTCDiag(dataDir string) {
 	hasIPv6 := strings.HasPrefix(nat.IPv6Status, "Available")
 	if inRes.InboundOpen || hasIPv6 {
 		fmt.Printf("Kết luận: Mạng Host: 1 lớp NAT – từ 4G/5G có thể kết nối trực tiếp\n")
-	} else if mapping.Res.ExternalIPKind == netmap.ExtIPPrivate || (inRes.ServerSupport && !inRes.InboundOpen) {
-		fmt.Printf("Kết luận: Mạng Host: 2 lớp NAT – từ 4G/5G cần trung gian. Mẹo: nối Host vào modem nhà mạng\n")
 	} else {
-		fmt.Printf("Kết luận: Mạng Host: 2 lớp NAT – từ 4G/5G cần trung gian. Mẹo: nối Host vào modem nhà mạng\n")
+		fmt.Printf("Kết luận: Mạng Host: 2 lớp NAT – từ 4G/5G có thể khó nối thẳng. Mẹo: nối Host vào modem nhà mạng\n")
 	}
-
-	fmt.Printf("\n=== TURN Providers (Live Allocate Check) ===\n")
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	mgr := turn.NewManager(cfg.TURN, logger)
-	providers := mgr.Providers()
-	if len(providers) == 0 {
-		fmt.Printf("No TURN providers enabled in %s.\n", config.ConfigPath(dataDir))
-		fmt.Printf("Tip: copy config.example.json to %s and add your Metered.ca API key.\n", config.ConfigPath(dataDir))
-	} else {
-		tw2 := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw2, "PROVIDER\tTRANSPORT\tURL\tSTATUS\tRTT(ms)\tRELAY ADDR\tERROR")
-		fmt.Fprintln(tw2, "--------\t---------\t---\t------\t-------\t----------\t-----")
-		for _, p := range providers {
-			pCtx, pCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			servers, err := p.GetICEServers(pCtx)
-			if err != nil {
-				fmt.Fprintf(tw2, "%s\t-\t-\tFAIL\t-\t-\tfetch creds: %v\n", p.Name(), err)
-				pCancel()
-				continue
-			}
-			for _, srv := range servers {
-				for _, r := range turn.ProbeTURNServer(pCtx, p.Name(), srv) {
-					st, rtt, relay, errStr := "FAIL", "-", "-", r.Error
-					if r.OK {
-						st = "OK"
-						rtt = fmt.Sprintf("%d", r.LatencyMS)
-						relay = r.RelayAddr
-						errStr = "-"
-					}
-					fmt.Fprintf(tw2, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-						r.Provider, strings.ToUpper(r.Transport), r.URL, st, rtt, relay, errStr)
-				}
-			}
-			pCancel()
-		}
-		_ = tw2.Flush()
-	}
-
-	fmt.Printf("\n=== Monthly TURN Relay Usage ===\n")
-	ut, err := config.LoadUsageTracker(dataDir)
-	if err != nil {
-		fmt.Printf("Usage tracker error: %v\n", err)
-		return
-	}
-	snap := ut.Snapshot(cfg.TURN.MonthlyBudgetMB, cfg.TURN.WarnAtPercent)
-	status := "OK"
-	if snap.Exceeded {
-		status = "EXCEEDED"
-	} else if snap.Warning {
-		status = "WARNING"
-	}
-	fmt.Printf("Month: %s | Used: %.2f MB / %.0f MB (%.1f%%) | Sent: %d B | Recv: %d B | Status: %s\n",
-		snap.Month, snap.UsedMB, snap.BudgetMB, snap.Percent, snap.BytesSent, snap.BytesRecv, status)
 }
 
 func runConsole(args []string) {
@@ -312,6 +258,7 @@ func runConsole(args []string) {
 	disableCSV := fs.String("disable-relay", "", "comma-separated relay/broker URLs to exclude")
 	noNostr := fs.Bool("no-nostr", false, "disable all Nostr relays")
 	noMQTT := fs.Bool("no-mqtt", false, "disable all MQTT brokers")
+	noTray := fs.Bool("no-tray", false, "disable Windows system tray icon")
 	verbose := fs.Bool("verbose", false, "enable debug logging")
 	_ = fs.Parse(args)
 
@@ -343,11 +290,6 @@ func runConsole(args []string) {
 	trustedStore, err := config.LoadTrustedStore(*dataDir)
 	if err != nil {
 		logger.Error("failed to load trusted store", "err", err)
-		os.Exit(1)
-	}
-	usageTracker, err := config.LoadUsageTracker(*dataDir)
-	if err != nil {
-		logger.Error("failed to load usage tracker", "err", err)
 		os.Exit(1)
 	}
 
@@ -404,18 +346,144 @@ func runConsole(args []string) {
 		}
 	}
 
-	modeLabel := "Phase 2 (Signaling + WebRTC P2P/TURN)"
+	modeLabel := "P2P Direct (Signaling + WebRTC)"
 	if *signalOnly {
 		modeLabel = "Phase 1 (--signal-only)"
 	}
 
+	var (
+		cfgMu      sync.RWMutex
+		pairMu     sync.Mutex
+		sessMu     sync.Mutex
+		sessions   = map[string]*peer.Session{}
+		activeMeta = map[string]struct {
+			peerPub   string
+			device    string
+			connType  string
+			startedAt time.Time
+		}{}
+	)
+
+	getHostName := func() string {
+		cfgMu.RLock()
+		defer cfgMu.RUnlock()
+		return cfg.HostName
+	}
+
+	mintPairCode := func(invitedBy string) (string, int64, error) {
+		tok, err := identity.RandomToken16()
+		if err != nil {
+			return "", 0, err
+		}
+		exp := time.Now().Add(10 * time.Minute).Unix()
+		if err := config.WritePairTokenWithActor(*dataDir, tok, exp, invitedBy); err != nil {
+			return "", 0, err
+		}
+		code, err := identity.EncodePairingCode(identity.PairingCode{
+			V:           1,
+			Name:        getHostName(),
+			HostSignPub: id.SignPubB64(),
+			HostBoxPub:  id.BoxPubB64(),
+			PairToken:   tok,
+			Exp:         exp,
+		})
+		return code, exp, err
+	}
+
+	activeDeviceName := func() string {
+		sessMu.Lock()
+		defer sessMu.Unlock()
+		for _, m := range activeMeta {
+			if m.device != "" {
+				return m.device
+			}
+		}
+		return ""
+	}
+
+	disconnectAll := func() {
+		sessMu.Lock()
+		list := make([]*peer.Session, 0, len(sessions))
+		for _, s := range sessions {
+			list = append(list, s)
+		}
+		sessMu.Unlock()
+		for _, s := range list {
+			s.Close()
+		}
+	}
+
+	revokeAndDisconnect := func(targetPub string) error {
+		trustedStore.Revoke(targetPub)
+		sessMu.Lock()
+		var toClose []*peer.Session
+		for _, s := range sessions {
+			if s.PeerPub == targetPub {
+				toClose = append(toClose, s)
+			}
+		}
+		sessMu.Unlock()
+		for _, s := range toClose {
+			s.Close()
+		}
+		logger.Info("revoked trusted device", "peer", targetPub, "closedSessions", len(toClose))
+		return nil
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// B5: Start Local Management UI (127.0.0.1 random port + bearer token)
+	uiSrv, err := localui.Start(localui.Backend{
+		HostName:      getHostName,
+		HostID:        func() string { return id.HostID() },
+		ActiveDevice:  activeDeviceName,
+		ListPeers:     func() []config.TrustedPeer { return trustedStore.List() },
+		RecentLogs:    func() []string { return config.ReadRecentSessionLogs(*dataDir, 40) },
+		CreatePair:    func() (string, int64, error) { return mintPairCode("") },
+		RevokePeer:    revokeAndDisconnect,
+		DisconnectNow: disconnectAll,
+		RenameHost: func(newName string) error {
+			cfgMu.Lock()
+			cfg.HostName = newName
+			cfgMu.Unlock()
+			return config.SaveHostName(*dataDir, newName)
+		},
+	})
+	if err != nil {
+		logger.Warn("localui failed to start", "err", err)
+	} else {
+		defer uiSrv.Close()
+	}
+
+	// B4: Start Windows System Tray Icon
+	var trayIcon *tray.Tray
+	if !*noTray {
+		trayIcon = tray.Start(tray.Callbacks{
+			LocalUIURL: func() string {
+				if uiSrv != nil {
+					return uiSrv.URL()
+				}
+				return ""
+			},
+			LogsDir:      func() string { return config.LogsDir(*dataDir) },
+			ActiveDevice: activeDeviceName,
+			OnDisconnect: disconnectAll,
+			OnQuit:       stop,
+		})
+		defer trayIcon.Close()
+	}
+
 	fmt.Println("============================================================")
 	fmt.Printf("MiniRemote Host — %s\n", modeLabel)
-	fmt.Printf("Data Dir  : %s (identity %s)\n", *dataDir, map[bool]string{true: "NEW", false: "loaded"}[created])
-	fmt.Printf("Host Name : %s\n", cfg.HostName)
+	fmt.Printf("Data Dir  : %s (identity %s, DPAPI)\n", *dataDir, map[bool]string{true: "NEW", false: "loaded"}[created])
+	fmt.Printf("Host Name : %s\n", getHostName())
 	fmt.Printf("Host ID   : %s\n", id.HostID())
 	fmt.Printf("Topic     : %s\n", id.Topic())
 	fmt.Printf("Paired    : %d trusted controller(s)\n", len(trustedStore.List()))
+	if uiSrv != nil {
+		fmt.Printf("Local UI  : %s\n", uiSrv.URL())
+	}
 	fmt.Printf("Pair Exp  : %s (10m, for new devices)\n", time.Unix(pairExp, 0).Format(time.RFC3339))
 	fmt.Println("------------------------------------------------------------")
 	fmt.Printf("Pairing Code (only needed for NEW devices):\n%s\n", pairCode)
@@ -423,14 +491,10 @@ func runConsole(args []string) {
 	qrterminal.GenerateHalfBlock(pairCode, qrterminal.L, os.Stdout)
 	fmt.Println("============================================================")
 
-	turnMgr := turn.NewManager(cfg.TURN, logger)
 	icePort, err := config.EnsureICEPort(*dataDir, cfg)
 	if err != nil {
 		logger.Warn("could not persist icePort; using ephemeral", "err", err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	var (
 		udpConn        net.PacketConn
@@ -441,7 +505,6 @@ func runConsole(args []string) {
 	if !*signalOnly && icePort > 0 {
 		if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
 			udpConn = c
-			// Run UPnP + STUN port verification BEFORE passing udpConn to Pion ICEUDPMux!
 			stunVerify := netmap.MakeSTUNVerifier(udpConn, cfg.Network.STUNServers)
 			portMapping = netmap.MapUDP(ctx, icePort, stunVerify, logger)
 			if portMapping.Res.OK {
@@ -470,14 +533,8 @@ func runConsole(args []string) {
 	rtcAPI := peer.NewAPIWithOptions(cfg, udpMux, mappedPublicIP, true)
 	hostTopic := id.Topic()
 
-	var (
-		pairMu sync.Mutex
-
-		sessMu   sync.Mutex
-		sessions = map[string]*peer.Session{}
-	)
-
 	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
+	invalidLimiter := mrsig.NewInvalidRateLimiter(30)
 
 	var mux *mrsig.Multiplexer
 
@@ -498,6 +555,14 @@ func runConsole(args []string) {
 		}
 	}
 
+	buildSTUNList := func() []map[string]any {
+		out := make([]map[string]any, 0, len(cfg.Network.STUNServers))
+		for _, u := range cfg.Network.STUNServers {
+			out = append(out, map[string]any{"urls": []string{u}})
+		}
+		return out
+	}
+
 	mux = mrsig.NewMultiplexer(mrsig.MuxConfig{
 		NostrRelays:   nostrRelays,
 		MQTTBrokers:   mqttBrokers,
@@ -515,7 +580,10 @@ func runConsole(args []string) {
 		OnMessage: func(d mrsig.Delivery) {
 			plain, isTrusted, err := verifier.Open(d.Envelope)
 			if err != nil {
-				logger.Debug("dropped invalid/untrusted envelope", "via", d.SourceKind, "url", d.SourceURL, "err", err)
+				// B1: strict silence + rate-limited handling of invalid/untrusted/replayed messages
+				if invalidLimiter.Allow(time.Now()) {
+					logger.Debug("dropped invalid/untrusted envelope", "via", d.SourceKind, "url", d.SourceURL, "err", err)
+				}
 				return
 			}
 
@@ -528,15 +596,15 @@ func runConsole(args []string) {
 				Seq        int    `json:"seq"`
 				SessionID  string `json:"sessionId"`
 				Caps       struct {
-					Video      []string `json:"video"`
-					AllowRelay bool     `json:"allowRelay"`
-					ForceRelay bool     `json:"forceRelay"`
+					Video []string `json:"video"`
 				} `json:"caps"`
 				SDP       string                  `json:"sdp"`
 				Candidate webrtc.ICECandidateInit `json:"candidate"`
 			}
 			if err := json.Unmarshal(plain, &msg); err != nil {
-				logger.Debug("malformed plaintext json", "err", err)
+				if invalidLimiter.Allow(time.Now()) {
+					logger.Debug("malformed plaintext json", "err", err)
+				}
 				return
 			}
 
@@ -544,7 +612,7 @@ func runConsole(args []string) {
 			case "pair":
 				pairMu.Lock()
 				_, already := trustedStore.Lookup(d.Envelope.From)
-				validTok := config.ConsumePairToken(*dataDir, msg.PairToken, time.Now().Unix())
+				validTok, invitedBy := config.ConsumePairTokenWithActor(*dataDir, msg.PairToken, time.Now().Unix())
 				var peerBox [32]byte
 				okPair := false
 				if already || validTok {
@@ -553,13 +621,17 @@ func runConsole(args []string) {
 							SignPub:    d.Envelope.From,
 							BoxPub:     msg.CtrlBoxPub,
 							DeviceName: msg.DeviceName,
+							InvitedBy:  invitedBy,
 						}); err == nil {
 							peerBox = pk
 							okPair = true
-							logger.Info("controller paired & persisted", "device", msg.DeviceName, "via", d.SourceKind)
+							if invitedBy != "" {
+								config.LogInviteEvent(*dataDir, invitedBy, msg.DeviceName)
+							}
+							logger.Info("controller paired & persisted", "device", msg.DeviceName, "invitedBy", invitedBy, "via", d.SourceKind)
 						}
 					}
-				} else {
+				} else if invalidLimiter.Allow(time.Now()) {
 					logger.Warn("rejected pair attempt (invalid/expired/used token)", "device", msg.DeviceName)
 				}
 				pairMu.Unlock()
@@ -568,7 +640,7 @@ func runConsole(args []string) {
 					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
 						"type":     "paired",
 						"ok":       true,
-						"hostName": cfg.HostName,
+						"hostName": getHostName(),
 					})
 				}
 
@@ -598,26 +670,29 @@ func runConsole(args []string) {
 				if !ok {
 					return
 				}
-				usageSnap := usageTracker.Snapshot(cfg.TURN.MonthlyBudgetMB, cfg.TURN.WarnAtPercent)
-				var iceServers []turn.ICEServer
-				if msg.Caps.AllowRelay || msg.Caps.ForceRelay {
-					turnCtx, turnCancel := context.WithTimeout(ctx, 10*time.Second)
-					iceServers = turnMgr.GetICEServers(turnCtx, cfg.Network.STUNServers, &usageSnap)
-					turnCancel()
-				} else {
-					// Direct P2P only: never issue TURN credentials unless Controller explicitly sent allowRelay:true.
-					for _, u := range cfg.Network.STUNServers {
-						iceServers = append(iceServers, turn.ICEServer{URLs: []string{u}})
-					}
-				}
+				iceServers := buildSTUNList()
 
-				// Create optional VideoStreamer if Controller requested H.264 video (Phase 3)
+				// A3: If Controller retransmits hello for an already-created session, resend welcome idempotently.
+				sessMu.Lock()
+				if existing, exists := sessions[msg.SessionID]; exists && existing.PeerPub == d.Envelope.From {
+					sessMu.Unlock()
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":       "welcome",
+						"sessionId":  msg.SessionID,
+						"iceServers": iceServers,
+						"screen":     map[string]int{"w": 0, "h": 0},
+					})
+					logger.Debug("deduplicated hello -> resent welcome", "session", msg.SessionID)
+					return
+				}
+				sessMu.Unlock()
+
 				wantVideo := len(msg.Caps.Video) > 0
 				var streamer *peer.VideoStreamer
 				var sess *peer.Session
 				if wantVideo {
 					var sErr error
-					streamer, sErr = peer.NewVideoStreamer(msg.Caps.ForceRelay, func(st peer.HostPipelineStats) {
+					streamer, sErr = peer.NewVideoStreamer(func(st peer.HostPipelineStats) {
 						if sess != nil {
 							sess.SendHostStats(st)
 						}
@@ -627,15 +702,12 @@ func runConsole(args []string) {
 					}
 				}
 
-				// Create Host Pion Session ready for incoming Offer
 				sess, err = peer.NewSession(
 					rtcAPI,
 					cfg,
-					usageTracker,
 					msg.SessionID,
 					d.Envelope.From,
-					iceServers,
-					msg.Caps.ForceRelay,
+					cfg.Network.STUNServers,
 					peer.Callbacks{
 						SendAnswer: func(sid, sdp string) error {
 							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
@@ -653,10 +725,20 @@ func runConsole(args []string) {
 							})
 							return nil
 						},
-						OnRelayChange: func(isRelay bool) {
-							logger.Info("active transport relay state changed", "session", msg.SessionID, "isRelay", isRelay)
-							if streamer != nil {
-								streamer.SetRelayMode(isRelay)
+						OnConnected: func(sid, pPub, connType string) {
+							trustedStore.TouchConnected(pPub)
+							devName := trustedStore.GetName(pPub)
+							sessMu.Lock()
+							activeMeta[sid] = struct {
+								peerPub   string
+								device    string
+								connType  string
+								startedAt time.Time
+							}{peerPub: pPub, device: devName, connType: connType, startedAt: time.Now()}
+							sessMu.Unlock()
+							config.LogSessionEvent(*dataDir, "connected", devName, connType, 0)
+							if trayIcon != nil {
+								trayIcon.SetConnected(devName)
 							}
 						},
 						OnPLI: func() {
@@ -674,13 +756,34 @@ func runConsole(args []string) {
 								streamer.SetQualityPreset(preset)
 							}
 						},
+						OnInvite: func(pPub string) (string, int64, error) {
+							inviter := trustedStore.GetName(pPub)
+							logger.Info("remote invite requested", "by", inviter)
+							return mintPairCode(inviter)
+						},
+						OnPeersList: func() []config.TrustedPeer {
+							return trustedStore.List()
+						},
+						OnPeerRevoke: func(_ string, targetPub string) error {
+							return revokeAndDisconnect(targetPub)
+						},
 						OnClosed: func(sid string) {
 							if streamer != nil {
 								streamer.Stop()
 							}
 							sessMu.Lock()
+							meta, hadMeta := activeMeta[sid]
+							delete(activeMeta, sid)
 							delete(sessions, sid)
+							remaining := len(activeMeta)
 							sessMu.Unlock()
+							if hadMeta {
+								dur := time.Since(meta.startedAt)
+								config.LogSessionEvent(*dataDir, "disconnected", meta.device, meta.connType, dur)
+								if remaining == 0 && trayIcon != nil {
+									trayIcon.SetIdle(meta.device)
+								}
+							}
 						},
 					},
 					logger,
@@ -699,7 +802,6 @@ func runConsole(args []string) {
 				}
 
 				sessMu.Lock()
-				// Close any previous session from same or older controller cleanly
 				for oldID, oldSess := range sessions {
 					if oldID != msg.SessionID {
 						go oldSess.Close()
@@ -713,10 +815,9 @@ func runConsole(args []string) {
 					"type":       "welcome",
 					"sessionId":  msg.SessionID,
 					"iceServers": iceServers,
-					"turnUsage":  usageSnap,
 					"screen":     map[string]int{"w": 0, "h": 0},
 				})
-				logger.Info("hello -> welcome sent", "session", msg.SessionID, "iceServers", len(iceServers), "forceRelay", msg.Caps.ForceRelay)
+				logger.Info("hello -> welcome sent", "session", msg.SessionID, "stunServers", len(iceServers))
 
 			case "offer":
 				if *signalOnly || !isTrusted || msg.SessionID == "" {

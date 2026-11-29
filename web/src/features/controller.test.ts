@@ -3,6 +3,7 @@ import { toBase64Url, utf8ToBytes } from '../crypto/encoding';
 import { decodePairingCode, generateIdentity, hostIdFromPub } from '../crypto/identity';
 import { deleteHost, listSavedHosts, renameHost, type SavedHost, saveHost } from '../crypto/store';
 import { sealEnvelope } from '../signal/envelope';
+import { clampFabPosition } from './layout';
 import { PRESENCE_OFFLINE_MS, PresenceTracker, verifyPresenceEnvelope } from './presence';
 import { buildQualityCommand, isQualityPreset, QUALITY_OPTIONS } from './quality';
 
@@ -162,5 +163,33 @@ describe('Quality preset switching', () => {
       expect(buildQualityCommand(opt.id)).toEqual({ t: 'quality', preset: opt.id });
     }
     expect(isQualityPreset('ultra')).toBe(false);
+  });
+});
+
+describe('Rotation & FAB clamping (A1)', () => {
+  it('clamps FAB into portrait viewport with iOS safe-area after rotating from landscape', () => {
+    // FAB was near right edge in landscape (844x390), then rotated to portrait (390x844) with iPhone notch
+    const clamped = clampFabPosition(
+      { x: 780, y: 12 },
+      { width: 390, height: 844 },
+      { top: 59, right: 0, bottom: 34, left: 0 },
+      44,
+      8,
+    );
+    expect(clamped.x).toBe(390 - 44 - 8); // 338
+    expect(clamped.y).toBe(59 + 8); // 67 (below Dynamic Island / notch)
+  });
+
+  it('clamps FAB into landscape viewport with side safe-area after rotating from portrait', () => {
+    // FAB was near bottom in portrait (390x844), then rotated to landscape (844x390) with side safe-area
+    const clamped = clampFabPosition(
+      { x: 4, y: 760 },
+      { width: 844, height: 390 },
+      { top: 0, right: 47, bottom: 21, left: 47 },
+      44,
+      8,
+    );
+    expect(clamped.x).toBe(47 + 8); // 55
+    expect(clamped.y).toBe(390 - 21 - 44 - 8); // 317
   });
 });

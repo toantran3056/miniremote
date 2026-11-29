@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DeviceIdentity } from '../crypto/identity';
 import { type SavedHost, saveHost } from '../crypto/store';
 import { t } from '../features/i18n';
+import { clampFabPosition, getSafeAreaInsets, getViewportSize } from '../features/layout';
 import { WakeLockManager } from '../features/pwa';
 import { QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
 import type { AppSettings } from '../features/settings';
@@ -9,7 +10,6 @@ import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
 import { attachMobileIme } from '../input/ime';
 import { type SimpleTouch, TouchGestureController, type TouchMode } from '../input/touch';
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
-import { RelayConsentModal } from './relay-modal';
 
 interface LatencyStats {
   current: number | null;
@@ -124,7 +124,9 @@ export function ViewerScreen({
 
   const [showOverlay, setShowOverlay] = useState(false);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
-  const [fabPos, setFabPos] = useState({ x: 12, y: 54 });
+  const [fabPos, setFabPos] = useState(() =>
+    clampFabPosition({ x: 12, y: 54 }, getViewportSize(), getSafeAreaInsets()),
+  );
   const fabDragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -194,7 +196,6 @@ export function ViewerScreen({
     const client = new RtcClient({
       identity,
       host,
-      relayPolicy: settings.relayPolicy,
       nostrRelays: settings.nostrRelays,
       mqttBrokers: settings.mqttBrokers,
       wantVideo: true,
@@ -267,22 +268,30 @@ export function ViewerScreen({
       }
     };
 
-    const onResizeOrOrient = () => {
+    const syncViewportLayout = () => {
       // Reset zoom/pan on orientation change so video always fits the new viewport cleanly
       setViewTransform({ scale: 1, panX: 0, panY: 0 });
-      setFabPos((p) => ({
-        x: Math.min(p.x, Math.max(8, window.innerWidth - 52)),
-        y: Math.min(p.y, Math.max(48, window.innerHeight - 52)),
-      }));
+      const vp = getViewportSize();
+      const safe = getSafeAreaInsets();
+      setFabPos((p) => clampFabPosition(p, vp, safe));
+    };
+
+    const onOrientChange = () => {
+      syncViewportLayout();
+      // iOS WebKit settles visualViewport and safe-area-inset asynchronously after rotation
+      setTimeout(syncViewportLayout, 150);
+      setTimeout(syncViewportLayout, 350);
     };
 
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('orientationchange', onResizeOrOrient);
-    window.addEventListener('resize', onResizeOrOrient);
+    window.addEventListener('orientationchange', onOrientChange);
+    window.addEventListener('resize', syncViewportLayout);
+    window.visualViewport?.addEventListener('resize', syncViewportLayout);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('orientationchange', onResizeOrOrient);
-      window.removeEventListener('resize', onResizeOrOrient);
+      window.removeEventListener('orientationchange', onOrientChange);
+      window.removeEventListener('resize', syncViewportLayout);
+      window.visualViewport?.removeEventListener('resize', syncViewportLayout);
     };
   }, []);
 
@@ -709,33 +718,70 @@ export function ViewerScreen({
         )}
       </div>
 
-      {/* Connecting / Reconnecting banner */}
-      {(!isOpen || reconnecting) && (
+      {/* Connecting / Reconnecting progress banner */}
+      {(!isOpen || reconnecting) && rtcState?.connectPhase !== 'failed' && (
         <div style={styles.connectingBanner}>
-          {reconnecting ? t(settings.lang, 'reconnecting') : t(settings.lang, 'connecting')} ({host.name})
+          {reconnecting
+            ? t(settings.lang, 'reconnecting')
+            : rtcState?.connectPhase === 'connecting'
+              ? t(settings.lang, 'phaseConnecting')
+              : t(settings.lang, 'phaseFinding')}{' '}
+          ({host.name})
+          {rtcState && rtcState.attempt > 1 && (
+            <div style={{ fontSize: '0.76rem', color: '#93c5fd', marginTop: 4 }}>
+              Lần thử {rtcState.attempt}/{rtcState.maxAttempts}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Friendly final connection error modal (A3) */}
+      {rtcState?.connectPhase === 'failed' && (
+        <div style={styles.errorModalBackdrop}>
+          <div style={styles.errorModalCard}>
+            <div style={{ fontWeight: 700, fontSize: '1rem', marginBottom: 8 }}>
+              Không kết nối được
+            </div>
+            <div style={{ fontSize: '0.88rem', color: '#cbd5e1', lineHeight: 1.5, marginBottom: 14 }}>
+              {rtcState.errorMessage ||
+                `Không kết nối trực tiếp được tới ${host.name}. Kiểm tra máy đang bật và có Internet.`}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                type="button"
+                style={styles.modalPrimaryBtn}
+                onClick={() => {
+                  setReconnecting(false);
+                  rtcRef.current?.retryNow();
+                }}
+              >
+                ↻ {t(settings.lang, 'retry')}
+              </button>
+              <button
+                type="button"
+                style={styles.modalSecondaryBtn}
+                onClick={async () => {
+                  const txt = rtcRef.current?.formatDiagLog() ?? '';
+                  try {
+                    await navigator.clipboard.writeText(txt);
+                    showToast(t(settings.lang, 'copiedDiagLog'));
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                📋 {t(settings.lang, 'copyDiagLog')}
+              </button>
+              <button type="button" style={styles.modalSecondaryBtn} onClick={handleDisconnect}>
+                ← {t(settings.lang, 'back')}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
       {/* Toast */}
       {toastMsg && <div style={styles.toast}>{toastMsg}</div>}
-
-      {/* Relay Consent Modal */}
-      {rtcState?.relayPrompt && (
-        <RelayConsentModal
-          prompt={rtcState.relayPrompt}
-          onApprove={() => rtcRef.current?.approveRelay()}
-          onCancel={() => rtcRef.current?.cancelRelay()}
-          onCopyDiagLog={async () => {
-            const txt = rtcRef.current?.formatDiagLog() ?? '';
-            try {
-              await navigator.clipboard.writeText(txt);
-              showToast('Đã copy log chẩn đoán');
-            } catch {
-              // ignore
-            }
-          }}
-        />
-      )}
 
       {/* Quality Selector Popover */}
       {qualityMenuOpen && (
@@ -770,12 +816,14 @@ export function ViewerScreen({
         </div>
       )}
 
-      {/* Top Toolbar (single-row, safe-area aware) or Draggable FAB */}
+      {/* Top Toolbar (single-row, safe-area aware, no transform translateX for iOS rotation stability) or Draggable FAB */}
       {toolbarCollapsed ? (
         <button
           type="button"
           style={{ ...styles.fab, left: `${fabPos.x}px`, top: `${fabPos.y}px` }}
+          onTouchStart={(e) => e.stopPropagation()}
           onPointerDown={(e) => {
+            e.stopPropagation();
             (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
             fabDragRef.current = {
               active: true,
@@ -791,12 +839,16 @@ export function ViewerScreen({
             const dx = e.clientX - fabDragRef.current.startX;
             const dy = e.clientY - fabDragRef.current.startY;
             if (Math.hypot(dx, dy) > 6) fabDragRef.current.moved = true;
-            setFabPos({
-              x: Math.max(8, Math.min(window.innerWidth - 48, fabDragRef.current.origX + dx)),
-              y: Math.max(8, Math.min(window.innerHeight - 48, fabDragRef.current.origY + dy)),
-            });
+            setFabPos(
+              clampFabPosition(
+                { x: fabDragRef.current.origX + dx, y: fabDragRef.current.origY + dy },
+                getViewportSize(),
+                getSafeAreaInsets(),
+              ),
+            );
           }}
-          onPointerUp={() => {
+          onPointerUp={(e) => {
+            e.stopPropagation();
             const wasMoved = fabDragRef.current.moved;
             fabDragRef.current.active = false;
             if (!wasMoved) setToolbarCollapsed(false);
@@ -806,76 +858,82 @@ export function ViewerScreen({
           ☰
         </button>
       ) : (
-        <div style={styles.toolbar}>
-          <span
-            style={{
-              ...styles.badge,
-              background: !isOpen ? '#334155' : rtcState?.isRelay ? '#854d0e' : '#14532d',
-              color: !isOpen ? '#e2e8f0' : rtcState?.isRelay ? '#fef08a' : '#86efac',
-            }}
+        <div style={styles.toolbarWrap}>
+          <div
+            style={styles.toolbar}
+            onTouchStart={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
           >
-            {!isOpen ? '...' : rtcState?.isRelay ? 'TURN' : 'P2P'}
-          </span>
+            <span
+              style={{
+                ...styles.badge,
+                background: !isOpen ? '#334155' : '#14532d',
+                color: !isOpen ? '#e2e8f0' : '#86efac',
+              }}
+            >
+              {!isOpen ? '...' : 'P2P'}
+            </span>
 
-          <button type="button" style={styles.tbBtn} onClick={cycleTouchMode}>
-            {touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom'}
-          </button>
+            <button type="button" style={styles.tbBtn} onClick={cycleTouchMode}>
+              {touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom'}
+            </button>
 
-          <button
-            type="button"
-            style={{ ...styles.tbBtn, background: qualityMenuOpen ? '#0284c7' : '#334155' }}
-            onClick={() => setQualityMenuOpen((v) => !v)}
-          >
-            {settings.lang === 'en' ? currentQualityOpt.shortEn : currentQualityOpt.shortVi}
-          </button>
+            <button
+              type="button"
+              style={{ ...styles.tbBtn, background: qualityMenuOpen ? '#0284c7' : '#334155' }}
+              onClick={() => setQualityMenuOpen((v) => !v)}
+            >
+              {settings.lang === 'en' ? currentQualityOpt.shortEn : currentQualityOpt.shortVi}
+            </button>
 
-          <button
-            type="button"
-            style={{ ...styles.tbBtn, background: imeOpen ? '#0284c7' : '#334155' }}
-            onClick={() => setImeOpen((v) => !v)}
-            title="Bàn phím"
-          >
-            ⌨
-          </button>
+            <button
+              type="button"
+              style={{ ...styles.tbBtn, background: imeOpen ? '#0284c7' : '#334155' }}
+              onClick={() => setImeOpen((v) => !v)}
+              title="Bàn phím"
+            >
+              ⌨
+            </button>
 
-          <button
-            type="button"
-            style={{ ...styles.tbBtn, background: showOverlay ? '#0284c7' : '#334155' }}
-            onClick={() => setShowOverlay((v) => !v)}
-            title="Thông số"
-          >
-            ⓘ
-          </button>
+            <button
+              type="button"
+              style={{ ...styles.tbBtn, background: showOverlay ? '#0284c7' : '#334155' }}
+              onClick={() => setShowOverlay((v) => !v)}
+              title="Thông số"
+            >
+              ⓘ
+            </button>
 
-          <button
-            type="button"
-            style={{ ...styles.tbBtn, background: latencyActive ? '#0284c7' : '#334155' }}
-            onClick={() => {
-              const next = !latencyActive;
-              setLatencyActive(next);
-              if (next) setShowOverlay(true);
-            }}
-            title="Đo độ trễ"
-          >
-            ⏱
-          </button>
+            <button
+              type="button"
+              style={{ ...styles.tbBtn, background: latencyActive ? '#0284c7' : '#334155' }}
+              onClick={() => {
+                const next = !latencyActive;
+                setLatencyActive(next);
+                if (next) setShowOverlay(true);
+              }}
+              title="Đo độ trễ"
+            >
+              ⏱
+            </button>
 
-          <button type="button" style={styles.tbBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
-            ⛶
-          </button>
+            <button type="button" style={styles.tbBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
+              ⛶
+            </button>
 
-          <button type="button" style={styles.tbBtn} onClick={() => setToolbarCollapsed(true)} title="Thu gọn">
-            ▴
-          </button>
+            <button type="button" style={styles.tbBtn} onClick={() => setToolbarCollapsed(true)} title="Thu gọn">
+              ▴
+            </button>
 
-          <button
-            type="button"
-            style={{ ...styles.tbBtn, background: '#991b1b' }}
-            onClick={handleDisconnect}
-            title="Ngắt kết nối"
-          >
-            ✕
-          </button>
+            <button
+              type="button"
+              style={{ ...styles.tbBtn, background: '#991b1b' }}
+              onClick={handleDisconnect}
+              title="Ngắt kết nối"
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -923,10 +981,10 @@ export function ViewerScreen({
               {!isOpen
                 ? reconnecting
                   ? t(settings.lang, 'reconnecting')
-                  : t(settings.lang, 'connecting')
-                : rtcState?.isRelay
-                  ? 'Đang qua trung gian (TURN)'
-                  : 'Trực tiếp (P2P)'}
+                  : rtcState?.connectPhase === 'connecting'
+                    ? t(settings.lang, 'phaseConnecting')
+                    : t(settings.lang, 'phaseFinding')
+                : 'Trực tiếp (P2P)'}
             </strong>
             {' · '}
             {vStats?.width ? `${vStats.width}×${vStats.height}` : 'đang chờ hình...'}
@@ -997,6 +1055,7 @@ const styles: Record<string, Record<string, string | number>> = {
     overflow: 'hidden',
     touchAction: 'none',
     background: '#000',
+    zIndex: 1,
   },
   video: {
     width: '100%',
@@ -1033,32 +1092,44 @@ const styles: Record<string, Record<string, string | number>> = {
     top: '50%',
     left: '50%',
     transform: 'translate(-50%, -50%)',
-    background: 'rgba(15, 23, 42, 0.88)',
+    background: 'rgba(15, 23, 42, 0.92)',
     border: '1px solid #334155',
     color: '#e2e8f0',
-    padding: '10px 18px',
+    padding: '12px 18px',
     borderRadius: 12,
     fontSize: '0.9rem',
-    zIndex: 30,
+    textAlign: 'center',
+    zIndex: 500,
     pointerEvents: 'none',
   },
-  toolbar: {
+  toolbarWrap: {
     position: 'fixed',
-    top: 'calc(env(safe-area-inset-top, 0px) + 8px)',
-    left: '50%',
-    transform: 'translateX(-50%)',
+    top: 0,
+    left: 0,
+    right: 0,
+    paddingTop: 'calc(env(safe-area-inset-top, 0px) + 8px)',
+    paddingLeft: 'calc(env(safe-area-inset-left, 0px) + 8px)',
+    paddingRight: 'calc(env(safe-area-inset-right, 0px) + 8px)',
+    display: 'flex',
+    justifyContent: 'center',
+    pointerEvents: 'none',
+    zIndex: 1000,
+  },
+  toolbar: {
+    position: 'relative',
     display: 'flex',
     flexWrap: 'nowrap',
     alignItems: 'center',
     gap: 5,
-    maxWidth: 'calc(100vw - 16px)',
+    maxWidth: '100%',
     overflowX: 'auto',
-    background: 'rgba(15, 23, 42, 0.88)',
-    backdropFilter: 'blur(8px)',
+    background: 'rgba(15, 23, 42, 0.92)',
     padding: '5px 8px',
     borderRadius: 999,
     border: '1px solid #334155',
-    zIndex: 40,
+    pointerEvents: 'auto',
+    touchAction: 'manipulation',
+    zIndex: 1001,
   },
   badge: {
     fontSize: '0.72rem',
@@ -1085,15 +1156,54 @@ const styles: Record<string, Record<string, string | number>> = {
     height: 44,
     borderRadius: '50%',
     border: '1px solid #475569',
-    background: 'rgba(15, 23, 42, 0.88)',
+    background: 'rgba(15, 23, 42, 0.92)',
     color: '#f8fafc',
     fontSize: '1.15rem',
     cursor: 'grab',
-    zIndex: 40,
+    zIndex: 1000,
+    pointerEvents: 'auto',
     touchAction: 'none',
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  errorModalBackdrop: {
+    position: 'fixed',
+    inset: 0,
+    background: 'rgba(0, 0, 0, 0.72)',
+    zIndex: 1200,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 16,
+  },
+  errorModalCard: {
+    width: 'min(360px, 100%)',
+    background: '#1e293b',
+    border: '1px solid #475569',
+    borderRadius: 16,
+    padding: 18,
+    color: '#f8fafc',
+  },
+  modalPrimaryBtn: {
+    minHeight: 46,
+    borderRadius: 10,
+    border: 'none',
+    background: '#2563eb',
+    color: '#fff',
+    fontWeight: 600,
+    fontSize: '0.94rem',
+    cursor: 'pointer',
+  },
+  modalSecondaryBtn: {
+    minHeight: 44,
+    borderRadius: 10,
+    border: '1px solid #475569',
+    background: '#0f172a',
+    color: '#e2e8f0',
+    fontWeight: 600,
+    fontSize: '0.88rem',
+    cursor: 'pointer',
   },
   keyBar: {
     position: 'fixed',

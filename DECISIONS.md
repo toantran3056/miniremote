@@ -137,3 +137,20 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Token ghép nối 1 lần (hết hạn 10 phút) được ghi nguyên tử vào `%ProgramData%\MiniRemote\pair_token.json`. Khi chạy `mrhost.exe pair` ở cửa sổ khác, tiến trình `run-console` đang chạy sẽ tự nhận và tiêu thụ token mới ngay lập tức (dùng 1 lần).
 4. **PWA cho GitHub Pages subpath (`/miniremote/`):**
    - Dùng `vite-plugin-pwa` (`registerType: 'prompt'`) với `start_url: './'`, `scope: './'`, bộ icon PNG `192`, `512`, `maskable-512`, `apple-touch-icon-180` và xử lý `env(safe-area-inset-*)` cho tai thỏ / thanh home trên iOS.
+
+---
+
+## 2026-11-29 — Quyết định Phần A & Phase 6 (Bỏ TURN, Bỏ mật khẩu chủ, Bảo mật & Local UI)
+
+1. **Bỏ hoàn toàn máy chủ trung gian (TURN / Metered.ca) — Quyết định người dùng (A2):**
+   - P2P trực tiếp (STUN công cộng + UPnP/NAT-PMP + IPv6) đã hoạt động trên mọi tổ hợp mạng thực tế; không muốn lưu lượng đi qua bên thứ ba.
+   - Đã xoá toàn bộ `host/internal/turn/`, `host/internal/config/usage.go`, `web/src/ui/relay-modal.tsx`, cờ `allowRelay`/`forceRelay`, mục TURN trong `config.example.json`, `diag --rtc` và Cài đặt. `config.json` cũ có mục `turn` được bỏ qua im lặng (không lỗi).
+2. **Sửa lỗi xoay màn hình iOS không bấm được toolbar (A1):**
+   - Nguyên nhân thật: trên iOS WebKit PWA, `position: fixed; left: 50%; transform: translateX(-50%)` + `backdrop-filter` trên toolbar kết hợp với lớp `<video>` có `transform` khiến vùng hit-test bị lệch/mất sau khi xoay ngang↔dọc, cộng với `visualViewport` & `env(safe-area-inset-*)` cập nhật trễ sau `orientationchange`.
+   - Sửa bằng wrapper flex toàn chiều ngang (`toolbarWrap`, `zIndex: 1000`, `pointerEvents: none`) bọc pill toolbar (`pointerEvents: auto`, bỏ `transform: translateX(-50%)`, chặn nổi bọt `touchstart`/`pointerdown`), gán `zIndex: 1` cho stage, và lắng nghe `resize` + `orientationchange` (+ delay 150ms/350ms) + `visualViewport.resize` để kẹp vị trí nút nổi `☰` theo safe-area (`clampFabPosition`).
+3. **Thay "Ghép nối từ xa bằng mật khẩu chủ" bằng "Mời thiết bị mới từ thiết bị đã ghép nối" (Phase 6):**
+   - **Lý do:** Trao đổi challenge/response qua relay công cộng cho phép người ngoài thu thập và dò mật khẩu offline nếu không triển khai PAKE; quá phức tạp so với nhu cầu thực tế.
+   - **Cơ chế mới:** Trong phiên WebRTC đã xác thực, Controller gửi `{t:"invite"}` qua `ctl` → Host sinh `pairToken` dùng 1 lần (10 phút), trả `{t:"invited", code, exp}` và ghi nhật ký thiết bị nào đã mời thiết bị nào. Đồng thời hỗ trợ xem/thu hồi thiết bị tin cậy qua `{t:"peers_list"}` / `{t:"peer_revoke"}` và trang quản lý local (`localui`).
+4. **Bảo mật Host (DPAPI + ACL + Tray + LocalUI):**
+   - Khoá Host lưu bằng Windows DPAPI (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE`) trong `identity.dpapi` với ACL chỉ cấp cho `SYSTEM`, `Administrators` và user hiện tại; tự động chuyển đổi `identity.json` cũ sang `identity.dpapi` rồi xoá file plaintext cũ.
+   - Tray icon viết bằng Win32 API thuần (`Shell_NotifyIconW`, không phụ thuộc thư viện ngoài), mở `localui` (`127.0.0.1:<random-port>/?token=<random>`) có kiểm tra `Host` header (chống DNS rebinding), `Origin` và token (403 nếu sai).

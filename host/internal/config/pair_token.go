@@ -9,11 +9,12 @@ import (
 )
 
 // PairTokenRecord stores the currently active one-time pairing token on disk so
-// `mrhost.exe pair` can mint a fresh token while `run-console` (or the service) is running.
+// `mrhost.exe pair`, localui, or a remote invite can mint a fresh token while Host is running.
 type PairTokenRecord struct {
 	Token     string `json:"token"`
 	ExpiresAt int64  `json:"expiresAt"`
 	Used      bool   `json:"used"`
+	InvitedBy string `json:"invitedBy,omitempty"`
 }
 
 var pairFileMu sync.Mutex
@@ -24,6 +25,11 @@ func PairTokenPath(dataDir string) string {
 
 // WritePairToken persists a new one-time pairing token atomically.
 func WritePairToken(dataDir, token string, expiresAt int64) error {
+	return WritePairTokenWithActor(dataDir, token, expiresAt, "")
+}
+
+// WritePairTokenWithActor persists a one-time pairing token along with the inviter label (e.g. device name).
+func WritePairTokenWithActor(dataDir, token string, expiresAt int64, invitedBy string) error {
 	pairFileMu.Lock()
 	defer pairFileMu.Unlock()
 
@@ -34,6 +40,7 @@ func WritePairToken(dataDir, token string, expiresAt int64) error {
 		Token:     token,
 		ExpiresAt: expiresAt,
 		Used:      false,
+		InvitedBy: invitedBy,
 	}
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -44,14 +51,24 @@ func WritePairToken(dataDir, token string, expiresAt int64) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = ApplyRestrictedACL(p)
+	return nil
 }
 
 // ConsumePairToken validates candidate against the stored one-time pairing token.
-// If valid and unexpired, it marks the token as used on disk and returns true.
 func ConsumePairToken(dataDir, candidate string, nowUnix int64) bool {
+	ok, _ := ConsumePairTokenWithActor(dataDir, candidate, nowUnix)
+	return ok
+}
+
+// ConsumePairTokenWithActor validates candidate, marks it used on disk, and returns (true, invitedBy).
+func ConsumePairTokenWithActor(dataDir, candidate string, nowUnix int64) (bool, string) {
 	if candidate == "" {
-		return false
+		return false, ""
 	}
 	pairFileMu.Lock()
 	defer pairFileMu.Unlock()
@@ -59,17 +76,17 @@ func ConsumePairToken(dataDir, candidate string, nowUnix int64) bool {
 	p := PairTokenPath(dataDir)
 	b, err := os.ReadFile(p)
 	if err != nil {
-		return false
+		return false, ""
 	}
 	var rec PairTokenRecord
 	if err := json.Unmarshal(b, &rec); err != nil {
-		return false
+		return false, ""
 	}
 	if rec.Used || rec.Token == "" || nowUnix > rec.ExpiresAt {
-		return false
+		return false, ""
 	}
 	if subtle.ConstantTimeCompare([]byte(rec.Token), []byte(candidate)) != 1 {
-		return false
+		return false, ""
 	}
 	rec.Used = true
 	if out, err := json.MarshalIndent(rec, "", "  "); err == nil {
@@ -78,5 +95,5 @@ func ConsumePairToken(dataDir, candidate string, nowUnix int64) bool {
 			_ = os.Rename(tmp, p)
 		}
 	}
-	return true
+	return true, rec.InvitedBy
 }

@@ -83,14 +83,13 @@ Ví dụ: `1|abc...|def...|ghi...|1732860000|jkl...|mno...`
 2. Kiểm tra thời gian: `|now - ts| <= 120` giây.
 3. Kiểm tra chống replay: `id` chưa xuất hiện trong cache (TTL tối thiểu 10 phút).
 4. Kiểm tra chữ ký Ed25519 `sig` bằng public key `from`.
-5. Kiểm tra allowlist (phía Host): `from` phải nằm trong danh sách tin cậy, **ngoại trừ** các message ghép nối (`pair`, `pwauth`, `pwproof`). Nếu không hợp lệ: **bỏ qua im lặng**, không phản hồi.
+5. Kiểm tra allowlist (phía Host): `from` phải nằm trong danh sách tin cậy, **ngoại trừ** message ghép nối (`pair`). Nếu không hợp lệ: **bỏ qua im lặng**, không phản hồi (kèm giới hạn tốc độ xử lý message lỗi).
 6. Giải mã `box` bằng `nacl.box.open(box, nonce, senderBoxPub, myBoxSec)`.
-   - Lưu ý cho `pair` / `pwauth`: vì Host chưa biết `ctrlBoxPub`, envelope của `pair` / `pwauth` đính kèm `senderBoxPub` ở trường tuỳ chọn `"fromBox": "<32B base64url>"` trong envelope (nếu có mặt thì đưa vào chuỗi ký? Để giữ `canonicalInput` cố định cho mọi envelope, `fromBox` được xác thực bằng cách so khớp `ctrlBoxPub` bên trong plaintext `box` sau khi mở, và `sig` vẫn ký trên `v|id|from|to|ts|nonce|box`).
-   - Cụ thể: khi `from` chưa có trong allowlist, Host dùng `envelope.fromBox` (nếu có) để thử `nacl.box.open`, sau đó chỉ chấp nhận nếu `plaintext.type` là `pair` / `pwauth` / `pwproof` và `plaintext.ctrlBoxPub == envelope.fromBox`.
+   - Lưu ý cho `pair`: vì Host chưa biết `ctrlBoxPub`, envelope của `pair` đính kèm `senderBoxPub` ở trường tuỳ chọn `"fromBox": "<32B base64url>"` trong envelope. Host dùng `envelope.fromBox` để thử `nacl.box.open`, chỉ chấp nhận nếu `plaintext.type == "pair"` và `plaintext.ctrlBoxPub == envelope.fromBox`.
 
 ### 3.3 Gói `presence` (Heartbeat)
-Host gửi mỗi 30 giây khi rảnh để Controller biết trạng thái online/offline.
-- Để không lộ thông tin cho người lạ nhưng không cần mã hoá riêng cho từng Controller: `presence` có thể dùng envelope với `to: ""`, `box` rỗng hoặc mã hoá đối xứng bằng `SHA256("miniremote/presence/" + hostBoxPub)` (NaCl secretbox), ký bằng `hostSignSec`. Chi tiết sẽ hoàn thiện ở Phase 1/5.
+Host gửi 1 lần sau 2 giây kể từ lúc khởi động, sau đó tối đa 1 lần/30 giây để Controller biết trạng thái online/offline.
+- Payload tối thiểu `{"type":"presence"}`, `to: ""`, ký bằng `hostSignSec` — **không** chứa tên máy, IP hay thông tin định danh dạng rõ. Controller xác thực chữ ký Ed25519 của `env.from` thuộc danh sách Host đã ghép nối.
 
 ### 3.4 Vận chuyển (Transport Mapping)
 - **Nostr**:
