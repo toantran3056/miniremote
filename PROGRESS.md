@@ -1,7 +1,7 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** Phase 2.1 (Ưu tiên P2P / UPnP / Hỏi trước khi dùng TURN) + Phase 3 (Stream màn hình) — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase hiện tại:** Phase 3.1 — Tối ưu hiệu năng stream & Sửa UPnP (**CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**)
 - **Phase tiếp theo:** Phase 4 — Điều khiển chuột, bàn phím, cảm ứng (chưa bắt đầu)
 
 ---
@@ -17,30 +17,28 @@
 
 ---
 
-## Chi tiết theo từng Phase
+## Bảng số liệu trước / sau tối ưu (Phase 3.1 — máy i7-11800H, 1080p)
 
-### Phase 0, 1, 2 — [ĐÃ HOÀN THÀNH]
-- Phase 0: Môi trường, khung dự án, OpenH264 v2.7.0 cgo.
-- Phase 1: Signaling Nostr + MQTT không server, test vector chéo Go ↔ TS, `debug-signal.html`, GitHub Pages CI (đã test Wi-Fi ↔ 4G đạt).
-- Phase 2: Identity bền vững (`%ProgramData%\MiniRemote` + IndexedDB), WebRTC Pion v4, TURN Metered.ca + bộ đếm hạn mức 500 MB/tháng, `debug-rtc.html`, `diag --rtc`, gỡ OpenH264 DLL khỏi Git.
+| Hạng mục | Trước (Phase 3) | Sau (Phase 3.1) |
+|---|---|---|
+| Chuyển màu BGRA → I420 (1080p, C `-O2`) | `2.98 ms/frame` | `2.98 ms/frame` (< 8 ms mục tiêu) |
+| OpenH264 1080p (Motion) | `15.10 ms` (1 slice, ScreenMode; YouTube thực tế ~7 fps) | **`0.88 ms/frame`** (4 slices `SM_FIXEDSLCNUM_SLICE`, `CAMERA_VIDEO_REAL_TIME`, `LOW_COMPLEXITY`) |
+| OpenH264 1080p (Office text) | `9.31 ms/frame` (ScreenMode) | **`4.25 ms/frame`** (CameraMode, 4 slices) |
+| Media Foundation HW H.264 (Intel QSV MFT, CPU NV12) | Chưa có | Đã triển khai & test pass (`37.86 ms/frame` do CPU→GPU copy; `NewBestEncoder` tự benchmark < 15 ms nên tự chọn 4-slice OpenH264 nhanh hơn) |
+| Kiến trúc pipeline | 1 luồng capture+encode, dễ tích luỹ trễ | **2 luồng tách biệt + khe đơn latest-frame-wins** (0 hàng chờ), `Duration` theo timestamp capture thật, tự hạ bậc `1080p → 900p → 720p` |
+| UPnP (`diag --rtc` trên mạng nhà) | Lỗi do router trả external IP `""` | **OK** (`UPnP-IGDv2`, mapped & kiểm chứng STUN khớp **`116.108.185.34:51250`**) |
 
-### Phase 2.1 (Phần A): Ưu tiên kết nối trực tiếp — [HOÀN THÀNH CODE & TEST TỰ ĐỘNG] (2026-11-29)
-- **A1 (Hỏi trước khi dùng trung gian):** Mặc định Host chỉ gửi STUN và không bật TURN trừ khi nhận `caps.allowRelay: true`. Controller đặt timeout 8 giây cho kết nối trực tiếp; nếu không nối thẳng được sẽ hiện hộp thoại xin phép dùng Metered.ca (kèm dung lượng đã dùng tháng này), hỗ trợ Cài đặt "Máy chủ trung gian" (`Hỏi mỗi lần` / `Luôn cho phép` / `Không bao giờ`) và nhãn cam **"Đang qua trung gian"**.
-- **A2 (UPnP / NAT-PMP tự động):** `host/internal/netmap/` + cổng UDP cố định `40000..60000` (`config.json` → `network.icePort`) + Pion `ICEUDPMux` + `SetNAT1To1IPs(..., ICECandidateTypeSrflx)` khi IP ngoài là IPv4 public thật; tự gia hạn lease và gỡ mapping khi thoát; bổ sung mục UPnP vào `diag --rtc`.
-- **A3 (IPv6):** Kiểm tra IPv6 global; nếu không có thì in `"Host không có IPv6 global, bỏ qua"`.
-- **A4 (Chẩn đoán ICE):** `debug-rtc.html` hiển thị bảng đầy đủ tất cả local/remote candidates và candidate pairs (hiện `"ẩn bởi trình duyệt"` khi bị che IP), xuất toàn bộ vào **Copy log**; Host `--verbose` in candidate & kết quả cặp.
-- **A5 (Sửa lỗi nhỏ):** Hàng đợi publish khi chưa có transport signaling kết nối (timeout 10s), sửa dính chữ dòng thời gian thiết lập, thêm ghi chú dữ liệu ghép nối lưu riêng từng trình duyệt.
+---
 
-### Phase 3 (Phần B): Stream màn hình — [HOÀN THÀNH CODE & TEST TỰ ĐỘNG] (2026-11-29)
-- **B1 (`host/internal/capture/`):** Capture màn hình chính bằng C/cgo (DXGI Desktop Duplication copy staging texture đọc theo `RowPitch`, xử lý `DXGI_ERROR_ACCESS_LOST`, fallback GDI BitBlt), vẽ con trỏ chuột (`GetCursorInfo` + `DrawIconEx`), `PER_MONITOR_AWARE_V2`, `runtime.LockOSThread()`.
-- **B2 (`host/internal/encode/colorconv*`):** BGRA → I420 + scale chẵn viết bằng C (`-O2`) kèm `I420Pool` (không cấp phát mỗi frame). **Benchmark 1080p: ~3.4 ms/frame** (< 8 ms mục tiêu).
-- **B3 (`host/internal/encode/openh264*`):** `Encoder` interface + OpenH264 (`SCREEN_CONTENT_REAL_TIME`, `RC_BITRATE_MODE`, Constrained Baseline CAVLC, không B-frame, single slice, Annex-B kèm SPS/PPS mỗi IDR, giới hạn PLI/FIR tối đa 1 lần / 2 giây). P2P 1080p30 ~2.5 Mbps; tự chuyển preset "Tiết kiệm" 720p20 ~600 kbps khi qua trung gian; màn hình đứng yên không encode/gửi. **Benchmark convert+encode 1080p: ~17 ms/frame**.
-- **B4 (`host/internal/peer/streamer.go`):** Đăng ký H.264 `level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f`, `TrackLocalStaticSample`, đọc RTCP PLI/FIR. Controller thêm transceiver `video recvonly`, `<video muted autoplay playsinline>`, đặt `jitterBufferTarget = 0`.
-- **B5 & B6 (`web/viewer.html`, `web/src/ui/viewer.tsx`):** Trang xem toàn màn hình giữ tỉ lệ, pinch-zoom & pan cục bộ trên điện thoại, overlay chỉ số (FPS, bitrate, độ phân giải, RTT, dropped, decode time, Trực tiếp/Trung gian), nút **Đo độ trễ** bằng mã khối 40-bit đen/trắng (không cần đồng bộ đồng hồ).
+## Chi tiết Phase 3.1 (2026-11-29)
+- **Đo từng khâu & `diag` phần cứng:** `host/internal/encode/sysdiag*` liệt kê CPU, GPU, và encoder H.264 phần cứng Media Foundation (`NVIDIA H.264 Encoder MFT`, `Intel® Quick Sync Video H.264 Encoder MFT`); Host gửi `hstats` mỗi giây lên Controller.
+- **Zero-queue + True timestamps + Auto-resolution:** `host/internal/peer/streamer.go` tách 2 goroutine capture/encode qua khe đơn latest-frame-wins, đếm số frame bỏ, dùng `capturedAt` thật cho `Duration`, tự hạ bậc `1080p → 900p → 720p` khi quá ngân sách 2 giây liên tiếp và tăng lại sau 5 giây dư tải.
+- **OpenH264 đa luồng & MF HW H.264:** `host/internal/encode/openh264_c.c` bật 4 slices + `iMultipleThreadIdc=4`; thêm `host/internal/encode/mf_h264*` theo interface `Encoder` + `NewBestEncoder` tự chọn encoder nhanh nhất.
+- **Controller (`web/src/ui/viewer.tsx`, `stats.ts`, `session.ts`):** Đọc marker độ trễ trong `requestVideoFrameCallback`, hiển thị `Jitter buffer`, trạng thái `jitterBufferTarget`, và dòng `Host: cap ... · conv ... · enc ... · fps chụp/mã hoá ... · bỏ ... · encoder ...`.
+- **UPnP 3 nhánh + kiểm chứng STUN:** `host/internal/netmap/netmap.go` + unit test `TestUPnPThreeWayClassificationAndSTUNVerify` (phân biệt rỗng/lỗi, private/double-NAT, public).
 
 **Kết quả kiểm tra tự động:**
 - `go test -v ./...`: **PASS** toàn bộ 6 package (`config`, `encode`, `netmap`, `peer`, `signal`, `turn`).
-- `BenchmarkColorConv1080p`: **~3.4 ms/frame** (< 8 ms).
-- `BenchmarkConvertAndEncode1080p`: **~17 ms/frame**.
-- `npm.cmd test` (Vitest): **PASS** (5/5 tests).
-- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist/{index,viewer,debug-rtc,debug-signal}.html`).
+- `npm.cmd test`: **PASS** (5/5 tests).
+- `tools/build.ps1`: **PASS**.
+- `.\bin\mrhost.exe diag --rtc`: **PASS** — UPnP `OK (116.108.185.34:51250)` + STUN + 4/4 TURN Allocate OK.

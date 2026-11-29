@@ -193,8 +193,11 @@ function ViewerApp() {
     if (!canvasRef.current) {
       canvasRef.current = document.createElement('canvas');
     }
+    let stopped = false;
     let rafId = 0;
-    const tick = () => {
+    let vfcId = 0;
+
+    const sampleFrame = () => {
       const vid = videoElRef.current;
       const cvs = canvasRef.current;
       if (vid && cvs) {
@@ -218,13 +221,34 @@ function ViewerApp() {
           }
         }
       }
-      rafId = requestAnimationFrame(tick);
     };
-    rafId = requestAnimationFrame(tick);
+
+    const vid = videoElRef.current as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    }) | null;
+
+    if (vid && typeof vid.requestVideoFrameCallback === 'function') {
+      const onVfc = () => {
+        if (stopped) return;
+        sampleFrame();
+        vfcId = vid.requestVideoFrameCallback!(onVfc);
+      };
+      vfcId = vid.requestVideoFrameCallback(onVfc);
+    } else {
+      const tick = () => {
+        if (stopped) return;
+        sampleFrame();
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+    }
 
     return () => {
+      stopped = true;
       clearInterval(sendTimer);
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (vfcId && vid?.cancelVideoFrameCallback) vid.cancelVideoFrameCallback(vfcId);
       clientRef.current?.sendLatencyMarker(0);
     };
   }, [latencyActive, viewing]);
@@ -673,6 +697,30 @@ function ViewerApp() {
             {' · '}Decode: <strong>{vStats?.avgDecodeMs ?? '-'} ms</strong>
             {' · '}Dropped: <strong>{vStats?.framesDropped ?? 0}</strong>
           </div>
+          <div>
+            Jitter buffer: <strong>{vStats?.jitterBufferMs ?? '-'} ms</strong>
+            {' '}
+            (jitterBufferTarget:{' '}
+            {rtcState?.jitterBufferTargetSupported === null
+              ? '...'
+              : rtcState?.jitterBufferTargetSupported
+                ? 'hỗ trợ'
+                : 'không hỗ trợ'}
+            )
+          </div>
+          {rtcState?.hostStats && (
+            <div style={{ color: '#a5f3fc' }}>
+              Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms
+              {' · '}conv <strong>{rtcState.hostStats.convMs}</strong> ms
+              {' · '}enc <strong>{rtcState.hostStats.encMs}</strong> ms
+              {' · '}fps chụp/mã hoá{' '}
+              <strong>
+                {rtcState.hostStats.capFps}/{rtcState.hostStats.encFps}
+              </strong>
+              {' · '}bỏ <strong>{rtcState.hostStats.dropped}</strong>
+              {' · '}encoder <strong>{rtcState.hostStats.encoder}</strong>
+            </div>
+          )}
           {latencyActive && (
             <div style={{ marginTop: 4, borderTop: '1px solid #334155', paddingTop: 4, color: '#38bdf8' }}>
               Độ trễ thật (khứ hồi):{' '}

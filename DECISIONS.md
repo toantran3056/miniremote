@@ -66,3 +66,27 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 3. **Chuyển màu BGRA → I420 + Scale bằng C (`-O2`) & Buffer Pool**: Benchmark 1080p đạt **~3.4 ms/frame** (mục tiêu < 8 ms/frame).
 4. **OpenH264 Encoder (`host/internal/encode/`)**: `SCREEN_CONTENT_REAL_TIME`, `RC_BITRATE_MODE`, 1 spatial/temporal layer, Constrained Baseline (`PRO_BASELINE`, CAVLC), không B-frame, single slice, `bEnableFrameSkip=true`, Annex-B kèm SPS/PPS ở mọi IDR. P2P mặc định 1080p30 ~2.5 Mbps; khi qua trung gian tự áp preset "Tiết kiệm" 720p20 ~600 kbps. Màn hình đứng yên không encode/gửi (bitrate gần 0).
 5. **Đo độ trễ thật không cần đồng bộ đồng hồ**: Controller gửi `{"t":"lmark","ts":uint32}` mỗi 500ms; Host vẽ mã khối đen/trắng 40-bit (ô 8×8 px, sync `1010` + 32-bit `ts` + 4-bit checksum) trực tiếp lên mặt phẳng Y của I420 tại góc `(8, 8)` (đảm bảo toạ độ cố định kể cả khi scale xuống 720p); Controller đọc bằng canvas và tính `now - ts`.
+
+---
+
+## 2026-11-29 — Phase 3.1: Tối ưu độ trễ, tốc độ mã hoá & Sửa UPnP
+
+1. **So sánh OpenH264 (trước vs sau tối ưu 1080p trên i7-11800H):**
+   - Trước (single slice + `SCREEN_CONTENT_REAL_TIME` + `bEnableSceneChangeDetect=true`): **~15.10 ms/frame** (synthetic) và tụt xuống ~7 FPS trên video YouTube 1080p thực tế.
+   - Sau (4 slices `SM_FIXEDSLCNUM_SLICE`, `iMultipleThreadIdc=4`, `LOW_COMPLEXITY`, tắt `bEnableSceneChangeDetect`/`bEnableBackgroundDetection`/`bEnableAdaptiveQuant`):
+     - `CAMERA_VIDEO_REAL_TIME` + Motion 1080p: **0.88 ms/frame**
+     - `SCREEN_CONTENT_REAL_TIME` + Motion 1080p: **1.23 ms/frame**
+     - `CAMERA_VIDEO_REAL_TIME` + Office text 1080p: **4.25 ms/frame**
+     - `SCREEN_CONTENT_REAL_TIME` + Office text 1080p: **9.31 ms/frame**
+   - **Quyết định:** Dùng mặc định `CAMERA_VIDEO_REAL_TIME` + 4 slices (`SM_FIXEDSLCNUM_SLICE`) vì nhanh gấp 1.4×–2.2× trên cả hai loại nội dung mà vẫn giữ sắc nét ở Constrained Baseline.
+2. **Media Foundation Hardware H.264 (`host/internal/encode/mf_h264*`):**
+   - Đã triển khai đầy đủ interface `Encoder` với `CODECAPI_AVLowLatencyMode`, `CBR`, `BPictureCount=0`, Constrained Baseline CAVLC, tự kiểm thử lúc khởi động.
+   - Đo thực tế trên máy này: `Intel® Quick Sync Video H.264 Encoder MFT (HW)` chạy qua CPU-memory NV12 copy mất **37.86 ms/frame** (do copy RAM→GPU + pacing của MFT), chậm hơn 4-slice OpenH264 (`0.88–4.25 ms/frame`). Do đó `NewBestEncoder` tự đo 3 frame lúc khởi động: chỉ chọn HW MFT khi `< 15 ms/frame`, ngược lại tự chuyển sang 4-slice OpenH264 (sau này nếu nâng cấp cấp phát D3D11 surface trực tiếp cho GPU encoder thì sẽ tự kích hoạt).
+3. **Pipeline không hàng chờ (Latest-Frame-Wins) + Mốc thời gian thật:**
+   - Tách Capture và Encode ra 2 goroutine qua 1 khe duy nhất (frame cũ chưa kịp mã hoá bị ghi đè, không xếp hàng); `Duration` của `media.Sample` = thời gian thật giữa 2 lần capture.
+   - Tự hạ độ phân giải theo bậc `1080p → 900p → 720p` nếu `encMs + convMs > ngân sách frame` trong 2 giây liên tiếp, và tăng lại sau 5 giây dư tải.
+4. **Sửa UPnP 3 nhánh + Kiểm chứng STUN từ đúng cổng map:**
+   - Router Deco trả `GetExternalIPAddress = ""` nhưng `AddPortMapping` vẫn mở được cổng UDP 51250 thật ra Internet (`116.108.185.34:51250`, đã xác minh khớp bằng STUN từ chính socket đó). Nhờ đó Host công bố candidate `srflx 116.108.185.34:51250` giúp iPhone 5G nối thẳng P2P mà không cần cấu hình modem/router.
+5. **Controller (`viewer.tsx`):**
+   - Đọc mã khối đo độ trễ trong `requestVideoFrameCallback` (Safari ≥ 15.4 / Chrome / Edge) để chính xác theo khung hình hiển thị.
+   - Overlay hiển thị thêm `jitterBufferDelay / jitterBufferEmittedCount`, trạng thái hỗ trợ `jitterBufferTarget` của trình duyệt, và dòng `Host:` chi tiết từng khâu (`cap`, `conv`, `enc`, `fps chụp/mã hoá`, `bỏ`, `encoder`).

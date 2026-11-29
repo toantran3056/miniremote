@@ -47,6 +47,9 @@ export interface VideoInboundStats {
   framesDecoded: number;
   framesDropped: number;
   avgDecodeMs: number | null;
+  jitterBufferMs: number | null;
+  jitterBufferDelayTotal: number;
+  jitterBufferEmittedTotal: number;
   bytesReceived: number;
   timestampMs: number;
 }
@@ -110,10 +113,20 @@ export async function collectIceDiagnostics(
       const ts = Number(stat.timestamp ?? Date.now());
       const framesDecoded = Number(stat.framesDecoded ?? 0);
       const totalDecodeTime = Number(stat.totalDecodeTime ?? 0);
+      const jbDelay = Number(stat.jitterBufferDelay ?? 0);
+      const jbEmitted = Number(stat.jitterBufferEmittedCount ?? 0);
       let bitrateKbps = 0;
       if (prevVideo && ts > prevVideo.timestampMs && bytes >= prevVideo.bytesReceived) {
         const dtSec = (ts - prevVideo.timestampMs) / 1000;
         bitrateKbps = Math.round(((bytes - prevVideo.bytesReceived) * 8) / (dtSec * 1000));
+      }
+      let jitterBufferMs: number | null = null;
+      if (prevVideo && jbEmitted > prevVideo.jitterBufferEmittedTotal) {
+        const dDelay = jbDelay - prevVideo.jitterBufferDelayTotal;
+        const dCount = jbEmitted - prevVideo.jitterBufferEmittedTotal;
+        jitterBufferMs = Number(((dDelay / dCount) * 1000).toFixed(1));
+      } else if (jbEmitted > 0) {
+        jitterBufferMs = Number(((jbDelay / jbEmitted) * 1000).toFixed(1));
       }
       video = {
         fps: Number(stat.framesPerSecond ?? 0),
@@ -123,6 +136,9 @@ export async function collectIceDiagnostics(
         framesDecoded,
         framesDropped: Number(stat.framesDropped ?? 0),
         avgDecodeMs: framesDecoded > 0 ? Number(((totalDecodeTime / framesDecoded) * 1000).toFixed(1)) : null,
+        jitterBufferMs,
+        jitterBufferDelayTotal: jbDelay,
+        jitterBufferEmittedTotal: jbEmitted,
         bytesReceived: bytes,
         timestampMs: ts,
       };

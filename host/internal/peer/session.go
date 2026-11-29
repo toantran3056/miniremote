@@ -658,3 +658,21 @@ func (s *Session) AttachVideoTrack(track *webrtc.TrackLocalStaticSample) error {
 	}()
 	return nil
 }
+
+// SendHostStats sends per-second Host capture/convert/encode telemetry over the ctl DataChannel.
+func (s *Session) SendHostStats(st HostPipelineStats) {
+	s.sendCtlJSON(map[string]any{
+		"t":        "hstats",
+		"capMs":    st.CapMs,
+		"convMs":   st.ConvMs,
+		"encMs":    st.EncMs,
+		"writeMs":  st.WriteMs,
+		"avgBytes": st.AvgBytes,
+		"capFps":   st.CapFPS,
+		"encFps":   st.EncFPS,
+		"dropped":  st.Dropped,
+		"encoder":  st.Encoder,
+		"width":    st.Width,
+		"height":   st.Height,
+	})
+}

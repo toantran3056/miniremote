@@ -17,7 +17,7 @@ import (
 	"miniremote/host/internal/encode"
 )
 
-// VideoPreset controls target resolution, FPS, and bitrate.
+// VideoPreset controls target resolution ceiling, FPS, and bitrate.
 type VideoPreset struct {
 	Name       string
 	MaxW       int
@@ -43,27 +43,71 @@ var (
 	}
 )
 
-// VideoStreamer captures the primary desktop, converts BGRA->I420, encodes H.264 via OpenH264,
-// and writes samples into a Pion TrackLocalStaticSample.
-type VideoStreamer struct {
-	Track  *webrtc.TrackLocalStaticSample
-	logger *slog.Logger
+var resLadder = [][2]int{
+	{1920, 1080},
+	{1600, 900},
+	{1280, 720},
+}
 
-	mu             sync.Mutex
-	preset         VideoPreset
-	presetChanged  bool
-	forceEmit      bool
-	markerActive   bool
-	markerTS       uint32
-	markerDirty    bool
+// HostPipelineStats is sent to Controller every second over the ctl DataChannel.
+type HostPipelineStats struct {
+	CapMs    float64 `json:"capMs"`
+	ConvMs   float64 `json:"convMs"`
+	EncMs    float64 `json:"encMs"`
+	WriteMs  float64 `json:"writeMs"`
+	AvgBytes int     `json:"avgBytes"`
+	CapFPS   int     `json:"capFps"`
+	EncFPS   int     `json:"encFps"`
+	Dropped  int     `json:"dropped"`
+	Encoder  string  `json:"encoder"`
+	Width    int     `json:"width"`
+	Height   int     `json:"height"`
+}
+
+// VideoStreamer runs capture and encode on 2 separate goroutines connected by a
+// single-slot latest-frame-wins handoff (zero queueing).
+type VideoStreamer struct {
+	Track   *webrtc.TrackLocalStaticSample
+	onStats func(HostPipelineStats)
+	logger  *slog.Logger
+
+	// Control state
+	ctrlMu        sync.Mutex
+	preset        VideoPreset
+	presetChanged bool
+	forceKey      bool
+	markerActive  bool
+	markerTS      uint32
+	capTargetFPS  atomic.Int32
+
+	// Single-slot latest-frame-wins handoff between capture and encode
+	slotMu         sync.Mutex
+	slotBuf        []byte
+	slotW          int
+	slotH          int
+	slotCapturedAt time.Time
+	slotForceKey   bool
+	slotReady      bool
+	wakeCh         chan struct{}
+
+	// Per-second telemetry accumulators (protected by statMu)
+	statMu     sync.Mutex
+	capCount   int
+	capSumUs   int64
+	encCount   int
+	convSumUs  int64
+	encSumUs   int64
+	writeSumUs int64
+	bytesSum   int64
+	dropCount  int
 
 	cancel context.CancelFunc
-	done   chan struct{}
+	wg     sync.WaitGroup
 	closed atomic.Bool
 }
 
-// NewVideoStreamer creates a VideoStreamer with a ready H.264 TrackLocalStaticSample.
-func NewVideoStreamer(initialRelay bool, logger *slog.Logger) (*VideoStreamer, error) {
+// NewVideoStreamer creates a VideoStreamer with an H.264 TrackLocalStaticSample.
+func NewVideoStreamer(initialRelay bool, onStats func(HostPipelineStats), logger *slog.Logger) (*VideoStreamer, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -75,36 +119,46 @@ func NewVideoStreamer(initialRelay bool, logger *slog.Logger) (*VideoStreamer, e
 	if initialRelay {
 		preset = PresetRelaySaver
 	}
-	return &VideoStreamer{
-		Track:     track,
-		logger:    logger,
-		preset:    preset,
-		forceEmit: true,
-		done:      make(chan struct{}),
-	}, nil
+	vs := &VideoStreamer{
+		Track:    track,
+		onStats:  onStats,
+		logger:   logger,
+		preset:   preset,
+		forceKey: true,
+		wakeCh:   make(chan struct{}, 1),
+	}
+	vs.capTargetFPS.Store(int32(preset.FPS))
+	return vs, nil
 }
 
-// Start launches the capture+encode loop on an OS-locked thread.
+// Start launches the capture goroutine and encode goroutine.
 func (vs *VideoStreamer) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	vs.cancel = cancel
-	go vs.loop(ctx)
+	vs.wg.Add(2)
+	go func() {
+		defer vs.wg.Done()
+		vs.captureLoop(ctx)
+	}()
+	go func() {
+		defer vs.wg.Done()
+		vs.encodeLoop(ctx)
+	}()
 }
 
-// Stop stops the capture+encode loop and waits for clean resource release.
+// Stop stops both goroutines and waits for clean resource release.
 func (vs *VideoStreamer) Stop() {
 	if !vs.closed.CompareAndSwap(false, true) {
 		return
 	}
 	if vs.cancel != nil {
 		vs.cancel()
-		<-vs.done
+		vs.wg.Wait()
 	}
 }
 
-// SetRelayMode switches between P2P (1080p30 2.5Mbps) and Relay Saver (720p20 600kbps).
 func (vs *VideoStreamer) SetRelayMode(isRelay bool) {
-	vs.mu.Lock()
+	vs.ctrlMu.Lock()
 	want := PresetDirectP2P
 	if isRelay {
 		want = PresetRelaySaver
@@ -112,31 +166,28 @@ func (vs *VideoStreamer) SetRelayMode(isRelay bool) {
 	if vs.preset.Name != want.Name {
 		vs.preset = want
 		vs.presetChanged = true
-		vs.forceEmit = true
+		vs.forceKey = true
+		vs.capTargetFPS.Store(int32(want.FPS))
 		vs.logger.Info("switching video preset", "preset", want.Name, "maxW", want.MaxW, "fps", want.FPS, "bitrate", want.BitrateBPS)
 	}
-	vs.mu.Unlock()
+	vs.ctrlMu.Unlock()
 }
 
-// ForceKeyframe requests an immediate IDR frame (even if desktop is currently idle).
 func (vs *VideoStreamer) ForceKeyframe() {
-	vs.mu.Lock()
-	vs.forceEmit = true
-	vs.mu.Unlock()
+	vs.ctrlMu.Lock()
+	vs.forceKey = true
+	vs.ctrlMu.Unlock()
 }
 
-// SetLatencyMarker updates the 32-bit timestamp drawn into the corner of the next frame (Phase 3 B6).
 func (vs *VideoStreamer) SetLatencyMarker(ts uint32) {
-	vs.mu.Lock()
+	vs.ctrlMu.Lock()
 	vs.markerActive = ts != 0
 	vs.markerTS = ts
-	vs.markerDirty = true
-	vs.forceEmit = true
-	vs.mu.Unlock()
+	vs.forceKey = true
+	vs.ctrlMu.Unlock()
 }
 
-func (vs *VideoStreamer) loop(ctx context.Context) {
-	defer close(vs.done)
+func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -148,13 +199,92 @@ func (vs *VideoStreamer) loop(ctx context.Context) {
 	defer capInst.Close()
 	vs.logger.Info("screen capture started", "backend", capInst.Backend())
 
+	lastGrab := time.Now()
+	for ctx.Err() == nil {
+		fps := int(vs.capTargetFPS.Load())
+		if fps < 5 {
+			fps = 5
+		}
+		minInterval := time.Second / time.Duration(fps)
+
+		vs.ctrlMu.Lock()
+		forceEmit := vs.forceKey
+		vs.forceKey = false
+		vs.ctrlMu.Unlock()
+
+		if !forceEmit {
+			if wait := minInterval - time.Since(lastGrab); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
+		}
+
+		t0 := time.Now()
+		bgra, w, h, changed, err := capInst.Grab(16, true, forceEmit)
+		capDur := time.Since(t0)
+		if err != nil {
+			vs.logger.Debug("capture grab error (retrying)", "err", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if !changed || bgra == nil || w <= 0 || h <= 0 {
+			// Screen idle: do not hand off to encoder (0 bitrate).
+			continue
+		}
+		capturedAt := time.Now()
+		lastGrab = capturedAt
+
+		vs.statMu.Lock()
+		vs.capCount++
+		vs.capSumUs += capDur.Microseconds()
+		vs.statMu.Unlock()
+
+		// Latest-frame-wins: overwrite unconsumed frame instead of queueing!
+		need := w * h * 4
+		vs.slotMu.Lock()
+		if vs.slotReady {
+			vs.statMu.Lock()
+			vs.dropCount++
+			vs.statMu.Unlock()
+		}
+		if cap(vs.slotBuf) < need {
+			vs.slotBuf = make([]byte, need)
+		}
+		vs.slotBuf = vs.slotBuf[:need]
+		copy(vs.slotBuf, bgra[:need])
+		vs.slotW = w
+		vs.slotH = h
+		vs.slotCapturedAt = capturedAt
+		if forceEmit {
+			vs.slotForceKey = true
+		}
+		vs.slotReady = true
+		vs.slotMu.Unlock()
+
+		select {
+		case vs.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 	var (
-		enc     encode.Encoder
-		encW    int
-		encH    int
-		pool    encode.I420Pool
-		lastTx  = time.Now()
-		ptsBase = time.Now()
+		enc         encode.Encoder
+		encName     = "none"
+		encW, encH  int
+		pool        encode.I420Pool
+		workBGRA    []byte
+		ptsBase     = time.Now()
+		prevCapTime time.Time
+
+		// Resolution adaptation state (0=1080p, 1=900p, 2=720p)
+		ladderIdx    = 0
+		overBudgetS  = 0
+		underBudgetS = 0
 	)
 	defer func() {
 		if enc != nil {
@@ -162,96 +292,216 @@ func (vs *VideoStreamer) loop(ctx context.Context) {
 		}
 	}()
 
-	for ctx.Err() == nil {
-		vs.mu.Lock()
-		preset := vs.preset
-		reconfig := vs.presetChanged
-		vs.presetChanged = false
-		forceEmit := vs.forceEmit
-		vs.forceEmit = false
-		markerOn := vs.markerActive
-		markerTS := vs.markerTS
-		vs.markerDirty = false
-		vs.mu.Unlock()
+	statsTicker := time.NewTicker(time.Second)
+	defer statsTicker.Stop()
 
-		minInterval := time.Second / time.Duration(preset.FPS)
-		bgra, srcW, srcH, changed, err := capInst.Grab(16, true, forceEmit)
-		if err != nil {
-			vs.logger.Debug("capture grab error (retrying)", "err", err)
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		if !changed || bgra == nil || srcW <= 0 || srcH <= 0 {
-			// Screen idle: do not encode or send (bitrate ~0).
-			continue
-		}
+	for {
+		select {
+		case <-ctx.Done():
+			return
 
-		// Rate limit to max target FPS (unless forced keyframe/marker)
-		if !forceEmit {
-			if wait := minInterval - time.Since(lastTx); wait > 0 {
-				time.Sleep(wait)
+		case <-statsTicker.C:
+			vs.statMu.Lock()
+			capC := vs.capCount
+			capUs := vs.capSumUs
+			encC := vs.encCount
+			convUs := vs.convSumUs
+			encUs := vs.encSumUs
+			wrUs := vs.writeSumUs
+			bSum := vs.bytesSum
+			drops := vs.dropCount
+			vs.capCount, vs.capSumUs = 0, 0
+			vs.encCount, vs.convSumUs, vs.encSumUs, vs.writeSumUs, vs.bytesSum = 0, 0, 0, 0, 0
+			vs.dropCount = 0
+			vs.statMu.Unlock()
+
+			avgCap := 0.0
+			if capC > 0 {
+				avgCap = float64(capUs) / float64(capC) / 1000.0
 			}
-		}
-
-		dstW, dstH := encode.TargetSize(srcW, srcH, preset.MaxW, preset.MaxH)
-		if enc == nil || encW != dstW || encH != dstH || reconfig {
-			if enc != nil {
-				_ = enc.Close()
-				enc = nil
+			avgConv, avgEnc, avgWrite := 0.0, 0.0, 0.0
+			avgBytes := 0
+			if encC > 0 {
+				avgConv = float64(convUs) / float64(encC) / 1000.0
+				avgEnc = float64(encUs) / float64(encC) / 1000.0
+				avgWrite = float64(wrUs) / float64(encC) / 1000.0
+				avgBytes = int(bSum / int64(encC))
 			}
-			newEnc, err := encode.NewOpenH264Encoder(encode.Config{
-				Width:      dstW,
-				Height:     dstH,
-				FPS:        preset.FPS,
-				BitrateBPS: preset.BitrateBPS,
-			})
-			if err != nil {
-				vs.logger.Error("openh264 init failed", "err", err)
-				time.Sleep(500 * time.Millisecond)
+
+			// Adaptive resolution & capture FPS throttling when encoder cannot keep up
+			vs.ctrlMu.Lock()
+			preset := vs.preset
+			vs.ctrlMu.Unlock()
+			budgetMs := 1000.0 / float64(preset.FPS)
+
+			if encC >= 3 {
+				if avgEnc+avgConv > budgetMs || drops >= 3 {
+					overBudgetS++
+					underBudgetS = 0
+					if overBudgetS >= 2 {
+						overBudgetS = 0
+						if ladderIdx < len(resLadder)-1 {
+							ladderIdx++
+							vs.logger.Info("auto-stepping down resolution due to encode load",
+								"encMs", avgEnc, "convMs", avgConv, "drops", drops, "target", resLadder[ladderIdx])
+						} else {
+							// Already at 720p: throttle capture FPS so latency never builds up
+							cur := int(vs.capTargetFPS.Load())
+							if cur > 15 {
+								vs.capTargetFPS.Store(int32(cur - 5))
+							}
+						}
+					}
+				} else if avgEnc+avgConv < budgetMs*0.55 && drops == 0 {
+					underBudgetS++
+					overBudgetS = 0
+					if underBudgetS >= 5 {
+						underBudgetS = 0
+						if int(vs.capTargetFPS.Load()) < preset.FPS {
+							vs.capTargetFPS.Store(int32(preset.FPS))
+						} else if ladderIdx > 0 {
+							ladderIdx--
+							vs.logger.Info("auto-stepping up resolution (encode headroom available)",
+								"encMs", avgEnc, "target", resLadder[ladderIdx])
+						}
+					}
+				} else {
+					overBudgetS = 0
+					underBudgetS = 0
+				}
+			}
+
+			if vs.onStats != nil {
+				vs.onStats(HostPipelineStats{
+					CapMs:    round1(avgCap),
+					ConvMs:   round1(avgConv),
+					EncMs:    round1(avgEnc),
+					WriteMs:  round1(avgWrite),
+					AvgBytes: avgBytes,
+					CapFPS:   capC,
+					EncFPS:   encC,
+					Dropped:  drops,
+					Encoder:  encName,
+					Width:    encW,
+					Height:   encH,
+				})
+			}
+
+		case <-vs.wakeCh:
+			// Swap latest frame out of single slot immediately
+			vs.slotMu.Lock()
+			if !vs.slotReady {
+				vs.slotMu.Unlock()
 				continue
 			}
-			enc = newEnc
-			encW, encH = dstW, dstH
-			vs.logger.Info("video encoder configured", "src", [2]int{srcW, srcH}, "dst", [2]int{dstW, dstH},
-				"fps", preset.FPS, "bitrate", preset.BitrateBPS, "preset", preset.Name)
-		}
+			srcW, srcH := vs.slotW, vs.slotH
+			capturedAt := vs.slotCapturedAt
+			forceKey := vs.slotForceKey
+			vs.slotForceKey = false
+			vs.slotReady = false
+			// Zero-copy pointer swap between slotBuf and workBGRA
+			workBGRA, vs.slotBuf = vs.slotBuf, workBGRA
+			vs.slotMu.Unlock()
 
-		if forceEmit {
-			enc.ForceKeyframe()
-		}
+			vs.ctrlMu.Lock()
+			preset := vs.preset
+			reconfig := vs.presetChanged
+			vs.presetChanged = false
+			markerOn := vs.markerActive
+			markerTS := vs.markerTS
+			vs.ctrlMu.Unlock()
 
-		i420 := pool.Get(dstW, dstH)
-		if err := encode.BGRAtoI420(bgra, srcW, srcH, i420, dstW, dstH); err != nil {
+			maxW := min(preset.MaxW, resLadder[ladderIdx][0])
+			maxH := min(preset.MaxH, resLadder[ladderIdx][1])
+			dstW, dstH := encode.TargetSize(srcW, srcH, maxW, maxH)
+
+			if enc == nil || encW != dstW || encH != dstH || reconfig {
+				if enc != nil {
+					_ = enc.Close()
+					enc = nil
+				}
+				newEnc, err := encode.NewBestEncoder(encode.Config{
+					Width:      dstW,
+					Height:     dstH,
+					FPS:        preset.FPS,
+					BitrateBPS: preset.BitrateBPS,
+				})
+				if err != nil {
+					vs.logger.Error("video encoder init failed", "err", err)
+					time.Sleep(300 * time.Millisecond)
+					continue
+				}
+				enc = newEnc
+				encName = enc.Name()
+				encW, encH = dstW, dstH
+				vs.logger.Info("video encoder ready", "encoder", encName, "src", [2]int{srcW, srcH},
+					"dst", [2]int{dstW, dstH}, "fps", preset.FPS, "bitrate", preset.BitrateBPS)
+			}
+
+			if forceKey {
+				enc.ForceKeyframe()
+			}
+
+			// 1. Convert BGRA -> I420 (+ optional scale)
+			tConv := time.Now()
+			i420 := pool.Get(dstW, dstH)
+			if err := encode.BGRAtoI420(workBGRA, srcW, srcH, i420, dstW, dstH); err != nil {
+				pool.Put(i420)
+				continue
+			}
+			if markerOn {
+				capture.DrawLatencyMarkerI420(i420, dstW, dstH, markerTS)
+			}
+			convDur := time.Since(tConv)
+
+			// 2. Encode H.264
+			tEnc := time.Now()
+			ptsMs := capturedAt.Sub(ptsBase).Milliseconds()
+			annexB, _, err := enc.Encode(i420, ptsMs)
+			encDur := time.Since(tEnc)
 			pool.Put(i420)
-			continue
-		}
-		if markerOn {
-			capture.DrawLatencyMarkerI420(i420, dstW, dstH, markerTS)
-		}
+			if err != nil {
+				vs.logger.Debug("encode error", "err", err)
+				continue
+			}
+			if len(annexB) == 0 {
+				continue
+			}
 
-		ptsMs := time.Since(ptsBase).Milliseconds()
-		annexB, _, err := enc.Encode(i420, ptsMs)
-		pool.Put(i420)
-		if err != nil {
-			vs.logger.Debug("encode frame error", "err", err)
-			continue
-		}
-		if len(annexB) == 0 {
-			continue
-		}
+			// 3. True capture-to-capture sample Duration for accurate RTP timestamps
+			var sampleDur time.Duration
+			if prevCapTime.IsZero() {
+				sampleDur = time.Second / time.Duration(preset.FPS)
+			} else {
+				sampleDur = capturedAt.Sub(prevCapTime)
+				if sampleDur <= 0 {
+					sampleDur = time.Millisecond
+				} else if sampleDur > 2*time.Second {
+					sampleDur = time.Second / time.Duration(preset.FPS)
+				}
+			}
+			prevCapTime = capturedAt
 
-		now := time.Now()
-		dur := now.Sub(lastTx)
-		if dur <= 0 || dur > 500*time.Millisecond {
-			dur = minInterval
-		}
-		lastTx = now
+			tWrite := time.Now()
+			if err := vs.Track.WriteSample(media.Sample{
+				Data:     annexB,
+				Duration: sampleDur,
+			}); err != nil {
+				vs.logger.Debug("write video sample failed", "err", err)
+			}
+			writeDur := time.Since(tWrite)
 
-		if err := vs.Track.WriteSample(media.Sample{
-			Data:     annexB,
-			Duration: dur,
-		}); err != nil {
-			vs.logger.Debug("write video sample failed", "err", err)
+			vs.statMu.Lock()
+			vs.encCount++
+			vs.convSumUs += convDur.Microseconds()
+			vs.encSumUs += encDur.Microseconds()
+			vs.writeSumUs += writeDur.Microseconds()
+			vs.bytesSum += int64(len(annexB))
+			vs.statMu.Unlock()
 		}
 	}
+}
+
+func round1(v float64) float64 {
+	return float64(int(v*10+0.5)) / 10.0
 }

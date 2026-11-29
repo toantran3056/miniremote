@@ -68,6 +68,20 @@ export interface RelayPromptState {
   usage: TurnUsageSnapshot | null;
 }
 
+export interface HostPipelineStats {
+  capMs: number;
+  convMs: number;
+  encMs: number;
+  writeMs: number;
+  avgBytes: number;
+  capFps: number;
+  encFps: number;
+  dropped: number;
+  encoder: string;
+  width: number;
+  height: number;
+}
+
 export interface RtcStateSnapshot {
   sessionId: string;
   signalingState: 'idle' | 'connecting' | 'connected' | 'error';
@@ -82,6 +96,8 @@ export interface RtcStateSnapshot {
   remoteCandidates: CandidateInfo[];
   candidatePairs: CandidatePairRow[];
   videoStats: VideoInboundStats | null;
+  hostStats: HostPipelineStats | null;
+  jitterBufferTargetSupported: boolean | null;
   dcRttMs: number | null;
   timings: SetupTimings;
   turnUsage: TurnUsageSnapshot | null;
@@ -171,6 +187,8 @@ export class RtcClient {
       remoteCandidates: [],
       candidatePairs: [],
       videoStats: null,
+      hostStats: null,
+      jitterBufferTargetSupported: null,
       dcRttMs: null,
       timings: { signalingMs: null, iceMs: null, dtlsMs: null, dcMs: null, totalMs: null },
       turnUsage: null,
@@ -489,17 +507,21 @@ export class RtcClient {
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.ontrack = (ev) => {
         // Minimize browser jitter buffer for lowest latency when supported
-        const receiver = ev.receiver as RTCRtpReceiver & { jitterBufferTarget?: number; playoutDelayHint?: number };
+        const receiver = ev.receiver as unknown as Record<string, unknown>;
+        let jbtSupported = false;
         try {
           if ('jitterBufferTarget' in receiver) {
             receiver.jitterBufferTarget = 0;
-          }
-          if ('playoutDelayHint' in receiver) {
+            jbtSupported = true;
+          } else if ('playoutDelayHint' in receiver) {
             receiver.playoutDelayHint = 0;
+            jbtSupported = true;
           }
         } catch {
-          // ignore if browser restricts property
+          jbtSupported = false;
         }
+        this.state.jitterBufferTargetSupported = jbtSupported;
+        this.emitState();
         const stream = ev.streams?.[0] ?? new MediaStream([ev.track]);
         this.log('Đã nhận video track từ Host.');
         this.opts.onVideoStream?.(stream);
@@ -749,6 +771,23 @@ export class RtcClient {
         if (msg.usage) {
           this.state.turnUsage = msg.usage as TurnUsageSnapshot;
         }
+        this.emitState();
+        break;
+      }
+      case 'hstats': {
+        this.state.hostStats = {
+          capMs: Number(msg.capMs ?? 0),
+          convMs: Number(msg.convMs ?? 0),
+          encMs: Number(msg.encMs ?? 0),
+          writeMs: Number(msg.writeMs ?? 0),
+          avgBytes: Number(msg.avgBytes ?? 0),
+          capFps: Number(msg.capFps ?? 0),
+          encFps: Number(msg.encFps ?? 0),
+          dropped: Number(msg.dropped ?? 0),
+          encoder: String(msg.encoder ?? '?'),
+          width: Number(msg.width ?? 0),
+          height: Number(msg.height ?? 0),
+        };
         this.emitState();
         break;
       }

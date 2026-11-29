@@ -81,6 +81,17 @@ func runDiag(args []string) {
 	_ = fs.Parse(args)
 
 	fmt.Printf("mrhost %s diagnostics\n", appVersion)
+	hw := encode.DetectHardware()
+	fmt.Printf("CPU      : %s (%d logical cores)\n", hw.CPUName, hw.CPUCores)
+	if len(hw.GPUs) > 0 {
+		fmt.Printf("GPU      : %s\n", strings.Join(hw.GPUs, " | "))
+	}
+	if len(hw.MFH264HWEncs) > 0 {
+		fmt.Printf("MF HW Enc: %s\n", strings.Join(hw.MFH264HWEncs, " | "))
+	} else {
+		fmt.Printf("MF HW Enc: (none detected)\n")
+	}
+
 	dll, err := encode.FindOpenH264DLL()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "openh264: FAIL (%v)\n", err)
@@ -175,15 +186,22 @@ func runRTCDiag(dataDir string) {
 		icePort = 45678
 	}
 	nmLogger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	mapping := netmap.MapUDP(ctx, icePort, nmLogger)
+	var diagUDP net.PacketConn
+	var stunVerify netmap.STUNProbeFunc
+	if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
+		diagUDP = c
+		defer diagUDP.Close()
+		stunVerify = netmap.MakeSTUNVerifier(diagUDP, cfg.Network.STUNServers)
+	}
+	mapping := netmap.MapUDP(ctx, icePort, stunVerify, nmLogger)
 	if mapping.Res.OK {
-		fmt.Printf("Status  : OK\n")
+		fmt.Printf("Status  : OK (%s)\n", mapping.Res.Note)
 		fmt.Printf("Method  : %s\n", mapping.Res.Method)
 		fmt.Printf("Mapped  : %s:%d -> local UDP %d\n", mapping.Res.ExternalIP, mapping.Res.ExternalPort, mapping.Res.InternalPort)
 		mapping.Close()
 	} else {
 		fmt.Printf("Status  : Không khả dụng (%s)\n", mapping.Res.Note)
-		fmt.Printf("Method  : %s (UDP port %d)\n", mapping.Res.Method, icePort)
+		fmt.Printf("Method  : %s (UDP port %d, router raw IP=%q)\n", mapping.Res.Method, icePort, mapping.Res.RawRouterIP)
 	}
 
 	fmt.Printf("\n=== TURN Providers (Live Allocate Check) ===\n")
@@ -374,12 +392,14 @@ func runConsole(args []string) {
 	if !*signalOnly && icePort > 0 {
 		if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
 			udpConn = c
-			udpMux = webrtc.NewICEUDPMux(nil, udpConn)
-			portMapping = netmap.MapUDP(ctx, icePort, logger)
+			// Run UPnP + STUN port verification BEFORE passing udpConn to Pion ICEUDPMux!
+			stunVerify := netmap.MakeSTUNVerifier(udpConn, cfg.Network.STUNServers)
+			portMapping = netmap.MapUDP(ctx, icePort, stunVerify, logger)
 			if portMapping.Res.OK {
 				mappedPublicIP = portMapping.Res.ExternalIP
 				portMapping.StartRenew(ctx)
 			}
+			udpMux = webrtc.NewICEUDPMux(nil, udpConn)
 		} else {
 			logger.Warn("failed to bind fixed ICE UDP port; falling back to ephemeral ports", "port", icePort, "err", err)
 		}
@@ -542,16 +562,21 @@ func runConsole(args []string) {
 				// Create optional VideoStreamer if Controller requested H.264 video (Phase 3)
 				wantVideo := len(msg.Caps.Video) > 0
 				var streamer *peer.VideoStreamer
+				var sess *peer.Session
 				if wantVideo {
 					var sErr error
-					streamer, sErr = peer.NewVideoStreamer(msg.Caps.ForceRelay, logger)
+					streamer, sErr = peer.NewVideoStreamer(msg.Caps.ForceRelay, func(st peer.HostPipelineStats) {
+						if sess != nil {
+							sess.SendHostStats(st)
+						}
+					}, logger)
 					if sErr != nil {
 						logger.Error("create video streamer failed", "err", sErr)
 					}
 				}
 
 				// Create Host Pion Session ready for incoming Offer
-				sess, err := peer.NewSession(
+				sess, err = peer.NewSession(
 					rtcAPI,
 					cfg,
 					usageTracker,

@@ -59,7 +59,11 @@ func NewOpenH264Encoder(cfg Config) (*OpenH264Encoder, error) {
 	defer C.free(unsafe.Pointer(cPath))
 
 	var errCode C.int
-	ctx := C.mr_h264_open(cPath, C.int(w), C.int(h), C.int(fps), C.int(bps), C.int(threads), &errCode)
+	screenFlag := C.int(0)
+	if cfg.ScreenMode {
+		screenFlag = 1
+	}
+	ctx := C.mr_h264_open(cPath, C.int(w), C.int(h), C.int(fps), C.int(bps), C.int(threads), screenFlag, &errCode)
 	if ctx == nil {
 		return nil, fmt.Errorf("openh264 open failed (err=%d) for %dx%d@%dfps", int(errCode), w, h, fps)
 	}
@@ -71,6 +75,8 @@ func NewOpenH264Encoder(cfg Config) (*OpenH264Encoder, error) {
 		pendingKey: true, // always emit IDR on first frame
 	}, nil
 }
+
+func (e *OpenH264Encoder) Name() string { return "OpenH264 (SW)" }
 
 // ForceKeyframe schedules an IDR frame, throttled to at most once every 2 seconds after the first keyframe.
 func (e *OpenH264Encoder) ForceKeyframe() {

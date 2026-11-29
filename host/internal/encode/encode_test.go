@@ -175,3 +175,138 @@ func BenchmarkConvertAndEncode1080p(b *testing.B) {
 		}
 	}
 }
+
+func TestDetectHardware(t *testing.T) {
+	hw := DetectHardware()
+	t.Logf("CPU: %s (%d logical cores)", hw.CPUName, hw.CPUCores)
+	t.Logf("GPUs (%d): %v", len(hw.GPUs), hw.GPUs)
+	t.Logf("MF H.264 HW Encoders (%d): %v", len(hw.MFH264HWEncs), hw.MFH264HWEncs)
+}
+
+func benchOpenH264Mode(b *testing.B, screenMode bool, highMotion bool) {
+	const w, h = 1920, 1080
+	enc, err := NewOpenH264Encoder(Config{
+		Width:      w,
+		Height:     h,
+		FPS:        30,
+		BitrateBPS: 2_500_000,
+		ScreenMode: screenMode,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer enc.Close()
+
+	i420 := make([]byte, I420Size(w, h))
+	// Pre-fill a realistic pattern (text-like stripes vs full-frame motion)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if highMotion {
+				i420[y*w+x] = byte((x*3 + y*5) & 0xFF)
+			} else {
+				// White page with dark text-like horizontal bars
+				if (y%24) < 12 && (x%12) < 8 {
+					i420[y*w+x] = 30
+				} else {
+					i420[y*w+x] = 235
+				}
+			}
+		}
+	}
+	for i := w * h; i < len(i420); i++ {
+		i420[i] = 128
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if highMotion {
+			// Shift pixels across the whole frame to simulate 1080p video playback
+			off := (i * 19) & 0xFF
+			for y := 0; y < h; y += 2 {
+				row := y * w
+				for x := 0; x < w; x += 4 {
+					i420[row+x] = byte((x + y + off) & 0xFF)
+				}
+			}
+		} else {
+			// Simulate typing/scrolling a small region
+			row := ((i * 24) % (h - 24)) * w
+			for x := 100; x < 400; x++ {
+				i420[row+x] = byte(30 + (i & 31))
+			}
+		}
+		_, _, err := enc.Encode(i420, int64(i*33))
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkOpenH264_CameraMode_Motion1080p(b *testing.B) { benchOpenH264Mode(b, false, true) }
+func BenchmarkOpenH264_ScreenMode_Motion1080p(b *testing.B) { benchOpenH264Mode(b, true, true) }
+func BenchmarkOpenH264_CameraMode_Office1080p(b *testing.B) { benchOpenH264Mode(b, false, false) }
+func BenchmarkOpenH264_ScreenMode_Office1080p(b *testing.B) { benchOpenH264Mode(b, true, false) }
+
+func TestMFHardwareEncoder(t *testing.T) {
+	enc, err := NewMFHardwareEncoder(Config{
+		Width:      1280,
+		Height:     720,
+		FPS:        30,
+		BitrateBPS: 2_000_000,
+	})
+	if err != nil {
+		t.Skipf("MF hardware H.264 encoder unavailable: %v", err)
+	}
+	defer enc.Close()
+	t.Logf("Activated hardware encoder: %s", enc.Name())
+
+	i420 := make([]byte, I420Size(1280, 720))
+	for i := 1280 * 720; i < len(i420); i++ {
+		i420[i] = 128
+	}
+	gotKey := false
+	for f := 0; f < 5; f++ {
+		for x := 0; x < 1280; x++ {
+			i420[f*1280+x] = byte((x + f*31) & 0xFF)
+		}
+		bs, isKey, err := enc.Encode(i420, int64(f*33))
+		if err != nil {
+			t.Fatalf("HW encode frame %d failed: %v", f, err)
+		}
+		nals := parseNALTypes(bs)
+		t.Logf("HW frame %d: %d bytes, isKey=%v, NALs=%v", f, len(bs), isKey, nals)
+		if isKey {
+			gotKey = true
+		}
+	}
+	if !gotKey {
+		t.Fatalf("expected at least one IDR keyframe from HW encoder")
+	}
+}
+
+func BenchmarkMFHardware1080p(b *testing.B) {
+	const w, h = 1920, 1080
+	enc, err := NewMFHardwareEncoder(Config{
+		Width:      w,
+		Height:     h,
+		FPS:        30,
+		BitrateBPS: 2_500_000,
+	})
+	if err != nil {
+		b.Skipf("MF hardware H.264 unavailable: %v", err)
+	}
+	defer enc.Close()
+
+	i420 := make([]byte, I420Size(w, h))
+	for i := w * h; i < len(i420); i++ {
+		i420[i] = 128
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		i420[(i*97)%(w*h)] = byte(i)
+		_, _, err := enc.Encode(i420, int64(i*33))
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

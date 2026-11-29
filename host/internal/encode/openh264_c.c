@@ -18,7 +18,7 @@ struct mr_h264_enc {
     int                     out_cap;
 };
 
-mr_h264_enc* mr_h264_open(const char* dll_path, int w, int h, int fps, int bitrate_bps, int threads, int* out_err) {
+mr_h264_enc* mr_h264_open(const char* dll_path, int w, int h, int fps, int bitrate_bps, int threads, int screen_mode, int* out_err) {
     if (out_err) *out_err = 0;
     HMODULE mod = LoadLibraryA(dll_path);
     if (!mod) {
@@ -48,34 +48,42 @@ mr_h264_enc* mr_h264_open(const char* dll_path, int w, int h, int fps, int bitra
     memset(&param, 0, sizeof(param));
     (*enc)->GetDefaultParams(enc, &param);
 
-    param.iUsageType              = SCREEN_CONTENT_REAL_TIME;
-    param.iPicWidth               = w;
-    param.iPicHeight              = h;
-    param.iTargetBitrate          = bitrate_bps;
-    param.iMaxBitrate             = (int)(bitrate_bps * 1.5);
-    param.iRCMode                 = RC_BITRATE_MODE;
-    param.fMaxFrameRate           = (float)fps;
-    param.iSpatialLayerNum        = 1;
-    param.iTemporalLayerNum       = 1;
-    param.iComplexityMode         = LOW_COMPLEXITY;
-    param.uiIntraPeriod           = 0; // IDR on start + PLI/FIR
-    param.eSpsPpsIdStrategy       = CONSTANT_ID;
-    param.iEntropyCodingModeFlag  = 0; // CAVLC (Constrained Baseline)
-    param.bEnableFrameSkip        = true;
-    param.bEnableDenoise          = false;
+    int num_slices = threads > 1 ? threads : 1;
+    if (num_slices > 4) num_slices = 4;
+
+    param.iUsageType                 = screen_mode ? SCREEN_CONTENT_REAL_TIME : CAMERA_VIDEO_REAL_TIME;
+    param.iPicWidth                  = w;
+    param.iPicHeight                 = h;
+    param.iTargetBitrate             = bitrate_bps;
+    param.iMaxBitrate                = (int)(bitrate_bps * 1.2);
+    param.iRCMode                    = RC_BITRATE_MODE;
+    param.fMaxFrameRate              = (float)fps;
+    param.iSpatialLayerNum           = 1;
+    param.iTemporalLayerNum          = 1;
+    param.iComplexityMode            = LOW_COMPLEXITY;
+    param.uiIntraPeriod              = 0; // IDR on start + PLI/FIR
+    param.eSpsPpsIdStrategy          = CONSTANT_ID;
+    param.iEntropyCodingModeFlag     = 0; // CAVLC (Constrained Baseline)
+    param.bEnableFrameSkip           = true;
+    param.bEnableDenoise             = false;
     param.bEnableBackgroundDetection = false;
-    param.bEnableSceneChangeDetect = true;
-    param.bEnableAdaptiveQuant    = false;
-    param.iMultipleThreadIdc      = (unsigned short)(threads > 0 ? threads : 0);
+    param.bEnableSceneChangeDetect   = false;
+    param.bEnableAdaptiveQuant       = false;
+    param.iMultipleThreadIdc         = (unsigned short)num_slices;
 
     param.sSpatialLayers[0].iVideoWidth        = w;
     param.sSpatialLayers[0].iVideoHeight       = h;
     param.sSpatialLayers[0].fFrameRate         = (float)fps;
     param.sSpatialLayers[0].iSpatialBitrate    = bitrate_bps;
-    param.sSpatialLayers[0].iMaxSpatialBitrate = (int)(bitrate_bps * 1.5);
+    param.sSpatialLayers[0].iMaxSpatialBitrate = (int)(bitrate_bps * 1.2);
     param.sSpatialLayers[0].uiProfileIdc       = PRO_BASELINE;
     param.sSpatialLayers[0].uiLevelIdc         = LEVEL_UNKNOWN;
-    param.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_SINGLE_SLICE;
+    if (num_slices > 1) {
+        param.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+        param.sSpatialLayers[0].sSliceArgument.uiSliceNum  = (unsigned int)num_slices;
+    } else {
+        param.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_SINGLE_SLICE;
+    }
 
     int rc = (*enc)->InitializeExt(enc, &param);
     if (rc != cmResultSuccess) {

@@ -174,6 +174,7 @@ Tổng 5 bytes, Big-Endian:
 | `bw_up_start` / `bw_up_ready` / `bw_up_done` | C↔H | `{"t":"bw_up_start","id":"...","bytes":20971520}` | Đo tốc độ Upload (binary chunks trên `ctl`) |
 | `bw_down_start` / `bw_down_done` | C↔H | `{"t":"bw_down_start","id":"...","bytes":20971520}` | Đo tốc độ Download (binary chunks trên `ctl`) |
 | `lmark` | C→H | `{"t":"lmark","ts":123456}` | Gửi timestamp 32-bit để Host vẽ mã khối đo độ trễ thật (`ts=0` để tắt) |
+| `hstats` | H→C | `{"t":"hstats","capMs":1.2,"convMs":3.0,"encMs":4.1,"writeMs":0.2,"capFps":30,"encFps":30,"dropped":0,"encoder":"OpenH264 (SW)"}` | Thống kê pipeline phía Host mỗi giây |
 
 ---
 
