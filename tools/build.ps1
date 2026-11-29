@@ -36,6 +36,7 @@ if (-not $WebOnly) {
         } else {
             go build -buildvcs=false -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
         }
+        if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 
         # Copy OpenH264 DLL next to mrhost.exe if present
         $dlls = Get-ChildItem (Join-Path $Root "host\third_party\openh264") -Filter "openh264-*.dll" -ErrorAction SilentlyContinue
@@ -53,6 +54,7 @@ if (-not $HostOnly) {
     Push-Location (Join-Path $Root "web")
     try {
         npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
         Write-Host "Web built: $Root\web\dist" -ForegroundColor Green
     } finally {
         Pop-Location
