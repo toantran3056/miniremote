@@ -91,6 +91,12 @@ type Callbacks struct {
 	OnFileReceived        func(savedName, fullPath string)
 	FileDownloadDir       string
 	OnClosed              func(sessionID string)
+
+	// Phase 8 service-mode hooks (nil in run-console mode)
+	OnRemoteInput func(kind string, payload []byte)
+	OnSAS         func() error
+	FileOpWrapper func(fn func() error) error
+	UserProfileFn func() (string, error)
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -250,7 +256,9 @@ func (s *Session) setupCtlChannel(dc *webrtc.DataChannel) {
 		s.checkSelectedPairAndNotify()
 	})
 	dc.OnClose(func() {
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("release_all", nil)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.ReleaseAll()
 		}
 	})
@@ -273,12 +281,22 @@ func (s *Session) setupMouseChannel(dc *webrtc.DataChannel) {
 		s.logger.Info("mouse DataChannel open", "session", s.ID)
 	})
 	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if s.inputCtrl == nil || len(msg.Data) < 5 || msg.Data[0] != 1 {
+		if len(msg.Data) < 5 || msg.Data[0] != 1 {
 			return
 		}
 		x := binary.BigEndian.Uint16(msg.Data[1:3])
 		y := binary.BigEndian.Uint16(msg.Data[3:5])
-		s.inputCtrl.MoveAbs(x, y)
+		if s.cb.OnRemoteInput != nil {
+			payload, _ := json.Marshal(struct {
+				X uint16 `json:"x"`
+				Y uint16 `json:"y"`
+			}{X: x, Y: y})
+			s.cb.OnRemoteInput("mouse", payload)
+			return
+		}
+		if s.inputCtrl != nil {
+			s.inputCtrl.MoveAbs(x, y)
+		}
 	})
 }
 
@@ -344,34 +362,55 @@ func (s *Session) handleCtlText(raw []byte) {
 			"hostTs": time.Now().UnixMilli(),
 		})
 	case "mb":
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("ctl", raw)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.MouseButton(msg.B, msg.D)
 		}
 	case "wh":
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("ctl", raw)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.MouseWheel(msg.Dx, msg.Dy)
 		}
 	case "key":
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("ctl", raw)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.Key(msg.Code, msg.D)
 		}
 	case "text":
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("ctl", raw)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.Text(msg.S)
 		}
 	case "combo":
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("ctl", raw)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.Combo(msg.Keys)
 		}
 	case "release":
-		if s.inputCtrl != nil {
+		if s.cb.OnRemoteInput != nil {
+			s.cb.OnRemoteInput("release_all", nil)
+		} else if s.inputCtrl != nil {
 			s.inputCtrl.ReleaseAll()
 		}
 	case "sas":
-		s.sendCtlJSON(map[string]any{
-			"t":   "notice",
-			"msg": "Ctrl+Alt+Del cần chế độ Windows Service (Phase 8).",
-		})
+		if s.cb.OnSAS != nil {
+			if err := s.cb.OnSAS(); err != nil {
+				s.sendCtlJSON(map[string]any{
+					"t":   "notice",
+					"msg": "Không gửi được Ctrl+Alt+Del: " + err.Error(),
+				})
+			}
+		} else {
+			s.sendCtlJSON(map[string]any{
+				"t":   "notice",
+				"msg": "Ctrl+Alt+Del cần chế độ Windows Service (chạy mrhost.exe install).",
+			})
+		}
 	case "quality":
 		if s.cb.OnQuality != nil {
 			s.cb.OnQuality(msg.Preset)
@@ -420,7 +459,16 @@ func (s *Session) handleCtlText(raw []byte) {
 			s.cb.OnClipboardFromRemote(msg.Text)
 		}
 	case "ls":
-		entries, err := files.ListDir(msg.Path, files.AllowedRoots())
+		var entries []files.Entry
+		err := s.withFileUser(func() error {
+			roots, rErr := s.allowedRoots()
+			if rErr != nil {
+				return rErr
+			}
+			var lErr error
+			entries, lErr = files.ListDir(msg.Path, roots)
+			return lErr
+		})
 		if err != nil {
 			s.sendCtlJSON(map[string]any{"t": "ls_res", "reqId": msg.ReqID, "path": msg.Path, "error": err.Error()})
 		} else {
@@ -712,7 +760,9 @@ func (s *Session) Close() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
-	if s.inputCtrl != nil {
+	if s.cb.OnRemoteInput != nil {
+		s.cb.OnRemoteInput("release_all", nil)
+	} else if s.inputCtrl != nil {
 		s.inputCtrl.ReleaseAll()
 	}
 	s.abortAllFileTransfers()
@@ -806,6 +856,17 @@ func (s *Session) SendHostStats(st HostPipelineStats) {
 		"encReason": st.EncReason,
 		"width":     st.Width,
 		"height":    st.Height,
+		"desktop":   st.Desktop,
+	})
+}
+
+// SendDesktopState notifies the Controller of the active Windows desktop name
+// and whether a desktop transition or agent restart is currently in progress.
+func (s *Session) SendDesktopState(name string, switching bool) {
+	s.sendCtlJSON(map[string]any{
+		"t":         "desktop",
+		"name":      name,
+		"switching": switching,
 	})
 }
 
@@ -825,15 +886,49 @@ func (s *Session) SetVideoCongested(congested bool) {
 	s.videoUnderTarget.Store(congested)
 }
 
-func (s *Session) downloadDir() string {
-	if s.cb.FileDownloadDir != "" {
-		return s.cb.FileDownloadDir
+func (s *Session) withFileUser(fn func() error) error {
+	if s.cb.FileOpWrapper != nil {
+		return s.cb.FileOpWrapper(fn)
 	}
-	return files.DefaultDownloadDir()
+	return fn()
+}
+
+func (s *Session) allowedRoots() ([]files.RootEntry, error) {
+	if s.cb.UserProfileFn != nil {
+		prof, err := s.cb.UserProfileFn()
+		if err != nil {
+			return nil, err
+		}
+		return files.AllowedRootsForProfile(prof), nil
+	}
+	return files.AllowedRoots(), nil
+}
+
+func (s *Session) downloadDir() (string, error) {
+	if s.cb.FileDownloadDir != "" {
+		return s.cb.FileDownloadDir, nil
+	}
+	if s.cb.UserProfileFn != nil {
+		prof, err := s.cb.UserProfileFn()
+		if err != nil {
+			return "", err
+		}
+		return files.DownloadDirForProfile(prof), nil
+	}
+	return files.DefaultDownloadDir(), nil
 }
 
 func (s *Session) handleFileUploadStart(idHex, name string, size int64) {
-	rec, err := files.NewReceiver(s.downloadDir(), idHex, name, size)
+	var rec *files.Receiver
+	err := s.withFileUser(func() error {
+		dir, dErr := s.downloadDir()
+		if dErr != nil {
+			return dErr
+		}
+		var rErr error
+		rec, rErr = files.NewReceiver(dir, idHex, name, size)
+		return rErr
+	})
 	if err != nil {
 		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
 		return
@@ -894,7 +989,10 @@ func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string) {
 		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": "transfer not found"})
 		return
 	}
-	if err := rec.Finish(expectedSHA256); err != nil {
+	err := s.withFileUser(func() error {
+		return rec.Finish(expectedSHA256)
+	})
+	if err != nil {
 		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
 		return
 	}
@@ -905,14 +1003,29 @@ func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string) {
 }
 
 func (s *Session) handleFileDownloadRequest(idHex, rawPath string) {
-	validPath, err := files.ValidatePath(rawPath, files.AllowedRoots())
+	var (
+		validPath string
+		info      os.FileInfo
+	)
+	err := s.withFileUser(func() error {
+		roots, rErr := s.allowedRoots()
+		if rErr != nil {
+			return rErr
+		}
+		vp, vErr := files.ValidatePath(rawPath, roots)
+		if vErr != nil {
+			return vErr
+		}
+		fi, sErr := os.Stat(vp)
+		if sErr != nil || fi.IsDir() {
+			return errors.New("không đọc được tệp")
+		}
+		validPath = vp
+		info = fi
+		return nil
+	})
 	if err != nil {
 		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
-		return
-	}
-	info, err := os.Stat(validPath)
-	if err != nil || info.IsDir() {
-		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": "không đọc được tệp"})
 		return
 	}
 
@@ -980,7 +1093,12 @@ func (s *Session) streamFileDownload(idHex, filePath string, dc *webrtc.DataChan
 		return 0
 	}
 
-	shaHex, err := files.SendFileOverDataChannel(ctx, dc, filePath, idHex, chunkSize, paceFn)
+	var shaHex string
+	err := s.withFileUser(func() error {
+		var sErr error
+		shaHex, sErr = files.SendFileOverDataChannel(ctx, dc, filePath, idHex, chunkSize, paceFn)
+		return sErr
+	})
 	if err != nil {
 		if ctx.Err() == nil {
 			s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})

@@ -42,16 +42,26 @@ func DefaultDownloadDir() string {
 	if err != nil || home == "" {
 		home = os.Getenv("USERPROFILE")
 	}
-	return filepath.Join(home, "Downloads", "MiniRemote")
+	return DownloadDirForProfile(home)
+}
+
+// DownloadDirForProfile returns <profileDir>\Downloads\MiniRemote.
+func DownloadDirForProfile(profileDir string) string {
+	return filepath.Join(profileDir, "Downloads", "MiniRemote")
 }
 
 // AllowedRoots returns the user's Desktop/Documents/Downloads/Pictures/Videos + fixed local drives.
 func AllowedRoots() []RootEntry {
-	var roots []RootEntry
 	home, _ := os.UserHomeDir()
-	if home != "" {
+	return AllowedRootsForProfile(home)
+}
+
+// AllowedRootsForProfile returns Desktop/Documents/Downloads/Pictures/Videos under profileDir + fixed local drives.
+func AllowedRootsForProfile(profileDir string) []RootEntry {
+	var roots []RootEntry
+	if profileDir != "" {
 		for _, sub := range []string{"Desktop", "Documents", "Downloads", "Pictures", "Videos"} {
-			p := filepath.Join(home, sub)
+			p := filepath.Join(profileDir, sub)
 			if st, err := os.Stat(p); err == nil && st.IsDir() {
 				roots = append(roots, RootEntry{Label: sub, Path: p})
 			}

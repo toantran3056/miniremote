@@ -138,3 +138,22 @@
   - `go test -v ./...`: **PASS** cả 10 package (gồm `clipboard`, `files` với `TestTwoPeer200MBBidirectionalTransfer` truyền 200 MB hai chiều & xác minh SHA-256).
   - `npm.cmd test` (Vitest): **PASS** (24/24 tests: trackpad đồng đều 2 chiều, streaming SHA-256, chunking + backpressure, save strategy).
   - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` PWA).
+
+## Phase 8 — Windows Service, 3 tiến trình, Màn hình đăng nhập / Khoá / UAC / Ctrl+Alt+Del (Hoàn thành code, chờ test thủ công gộp Phase 7 + Phase 8)
+- **Kiến trúc 3 tiến trình (`host/internal/ipc/`, `host/internal/agent/`, `host/internal/tray/`, `host/internal/service/`, `host/internal/winutil/`, `host/internal/logrot/`):**
+  - `mrhost.exe service` (LocalSystem, Session 0): chạy Signaling (Nostr+MQTT), Pion WebRTC, UPnP/NAT-PMP, Local Management UI, quản lý `AgentSupervisor` theo sự kiện WTS (`ConsoleConnect`/`Disconnect`, `Logon`/`Logoff`, `Lock`/`Unlock`) và `PowerResume`, giữ máy không ngủ khi đang có phiên (`SetThreadExecutionState`), và gửi `Ctrl+Alt+Del` thật qua `sas.dll` (`SendSAS(FALSE)`).
+  - `mrhost.exe agent --session <id>` (SYSTEM trong active console session): bám desktop đang nhận nhập liệu (`OpenInputDesktop` + `SetThreadDesktop` cho `Default` / `Winlogon` / `Screen-saver`), tự mở lại DXGI/GDI capturer khi chuyển desktop, mã hoá H.264, bơm phím/chuột `SendInput`, và đồng bộ clipboard qua named pipe `\\.\pipe\MiniRemote-agent-<sessionId>`.
+  - `mrhost.exe tray` (user đang đăng nhập): kết nối `\\.\pipe\MiniRemote-tray`, hiển thị biểu tượng khay hệ thống, thông báo kết nối / nhận tệp, mở Local UI; bấm **Thoát** chỉ tắt tray, không tắt Service.
+- **Bảo mật & Cách ly quyền:**
+  - Pipe agent dùng SDDL chỉ cho phép `NT AUTHORITY\SYSTEM` (`D:P(A;;GA;;;SY)`) + kiểm tra đường dẫn `mrhost.exe` của tiến trình client (`GetNamedPipeClientProcessId` + `QueryFullProcessImageNameW`).
+  - Pipe tray dùng SDDL `SYSTEM + Administrators + Interactive Users` + kiểm tra đường dẫn `mrhost.exe`.
+  - Mọi thao tác đọc/ghi tệp trong chế độ Service đều mạo danh token người dùng đang đăng nhập (`WTSQueryUserToken` + `ImpersonateLoggedOnUser` + `RevertToSelf`) và duyệt đúng `%USERPROFILE%` của họ; khi ở màn hình đăng nhập chưa có user thì trả rõ `"Cần đăng nhập Windows để dùng tính năng này"`.
+  - Mutex `Global\MiniRemoteHost` ngăn `service` và `run-console` chạy song song.
+- **Bộ lệnh CLI cài đặt dev & Log xoay vòng:**
+  - `mrhost.exe install [--dry-run]`, `uninstall [--purge] [--dry-run]`, `update`, `status`, `logs [--lines N]`.
+  - Log xoay vòng `5 tệp × 5 MB` tại `%ProgramData%\MiniRemote\logs\service.log` và `agent-<sid>.log`.
+- **Controller UI (`web/src/rtc/session.ts`, `web/src/ui/viewer-screen.tsx`):**
+  - Hiển thị tên desktop (`Default` / `Winlogon` / `Screen-saver`) trên dòng `Host:` của overlay, huy hiệu `"Bảo mật"` / `"Màn hình chờ"` trên thanh lệnh và banner `"Đang chuyển màn hình..."` khi chuyển desktop hoặc khởi động lại agent mà không ngắt WebRTC.
+- **Kiểm chứng tự động:**
+  - `go test -count=1 ./...`: **PASS** toàn bộ 12 package có test (gồm `ipc` framing/LatestVideoSlot/named-pipe/VerifyClientExecutable/mutex và `service` state machine/backoff/cap/dry-run).
+  - `npm.cmd test`: **PASS** 24/24 test; `npm.cmd run build`: **PASS**.

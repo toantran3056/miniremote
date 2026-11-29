@@ -1138,6 +1138,25 @@ export function ViewerScreen({
                 {!isOpen ? '...' : 'P2P'}
               </span>
 
+              {isOpen &&
+                rtcState?.desktopName &&
+                rtcState.desktopName.toLowerCase() !== 'default' && (
+                  <span
+                    style={{
+                      ...styles.badge,
+                      background: '#7c2d12',
+                      color: '#fed7aa',
+                    }}
+                    title={`Desktop: ${rtcState.desktopName}`}
+                  >
+                    {rtcState.desktopName.toLowerCase() === 'winlogon'
+                      ? 'Bảo mật'
+                      : rtcState.desktopName.toLowerCase() === 'screen-saver'
+                        ? 'Màn hình chờ'
+                        : rtcState.desktopName}
+                  </span>
+                )}
+
               <button type="button" style={styles.tbBtn} onClick={cycleTouchMode}>
                 {touchMode === 'trackpad' ? 'Pad' : touchMode === 'direct' ? 'Chạm' : 'Zoom'}
               </button>
@@ -1219,6 +1238,10 @@ export function ViewerScreen({
           </div>
         ),
         document.body,
+      )}
+
+      {isOpen && rtcState?.desktopSwitching && (
+        <div style={styles.connectingBanner}>Đang chuyển màn hình...</div>
       )}
 
       {/* Touch Debug Point Overlay (Cài đặt > Nâng cao > Hiện điểm chạm) */}
@@ -1337,7 +1360,8 @@ export function ViewerScreen({
           {rtcState?.hostStats && (
             <div style={{ color: '#a5f3fc' }}>
               Host: cap <strong>{rtcState.hostStats.capMs}</strong> ms (
-              <strong>{rtcState.hostStats.backend || 'gdi'}</strong>) · conv{' '}
+              <strong>{rtcState.hostStats.backend || 'gdi'}</strong>
+              {rtcState.hostStats.desktop ? ` · ${rtcState.hostStats.desktop}` : ''}) · conv{' '}
               <strong>{rtcState.hostStats.convMs}</strong> ms · enc{' '}
               <strong>{rtcState.hostStats.encMs}</strong> ms · fps chụp/mã hoá{' '}
               <strong>

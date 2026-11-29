@@ -14,8 +14,37 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 Để ưu tiên kết nối trực tiếp khi điều khiển từ 4G/5G, nên nối máy Windows (Host) trực tiếp vào modem nhà mạng bằng Wi-Fi hoặc dây LAN (không bắt buộc).
 
 ## Quản lý Host (Khay hệ thống)
-Khi `mrhost.exe run-console` đang chạy, biểu tượng **MiniRemote** xuất hiện ở khay hệ thống (System Tray) góc dưới phải Windows:
+Khi MiniRemote đang chạy (chế độ Service hoặc `run-console`), biểu tượng **MiniRemote** xuất hiện ở khay hệ thống (System Tray) góc dưới phải Windows:
 - Bấm chuột phải/trái để mở **Trang quản lý local** (`127.0.0.1`, bảo vệ bằng token): tạo mã QR ghép nối mới, đổi tên máy, xem/thu hồi thiết bị tin cậy (ngắt ngay nếu đang kết nối), mở thư mục tải về (`Downloads\MiniRemote\`) và xem nhật ký phiên.
+- Ở chế độ Service, bấm **Thoát** trên khay hệ thống chỉ đóng biểu tượng khay, không tắt Windows Service đang chạy nền.
+
+## Cài đặt & Quản lý Windows Service (Dev CLI)
+Mở **PowerShell với quyền Administrator** (chuột phải PowerShell → *Run as Administrator*) tại thư mục dự án sau khi đã chạy `tools\build.ps1`:
+
+```powershell
+# Xem trước các bước (không cần Admin)
+.\bin\mrhost.exe install --dry-run
+
+# Cài đặt và khởi động Windows Service "MiniRemote" (cần Admin)
+.\bin\mrhost.exe install
+
+# Cập nhật bản build mới mà giữ nguyên cấu hình & thiết bị đã ghép nối (cần Admin)
+.\bin\mrhost.exe update
+
+# Gỡ cài đặt Service — giữ lại dữ liệu & thiết bị đã ghép nối (cần Admin)
+.\bin\mrhost.exe uninstall
+
+# Gỡ sạch cả dữ liệu & khoá tại %ProgramData%\MiniRemote (cần Admin)
+.\bin\mrhost.exe uninstall --purge
+```
+
+Kiểm tra trạng thái & xem log (PowerShell thường hoặc Admin đều được):
+```powershell
+.\bin\mrhost.exe status
+.\bin\mrhost.exe logs
+```
+
+**Quay về chế độ `run-console` dự phòng:** Service và `run-console` không chạy song song (bảo vệ bằng mutex `Global\MiniRemoteHost`). Nếu muốn chạy `run-console` tạm thời, mở PowerShell Admin chạy `Stop-Service MiniRemote` (hoặc `.\bin\mrhost.exe uninstall`), rồi chạy `.\bin\mrhost.exe run-console` như cũ.
 
 ## Cài app điều khiển (PWA)
 Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:

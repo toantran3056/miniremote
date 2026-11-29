@@ -181,3 +181,18 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - **Giới hạn dung lượng trên iOS Safari / PWA:** OPFS (`navigator.storage.getDirectory()`) cho phép ghi stream từng chunk mà không giữ nguyên tệp trong RAM, nhưng khi kết thúc để mở Share Sheet (`navigator.share({ files: [File] })`) iOS vẫn phải truyền handle tệp cho extension chia sẻ và WebKit giới hạn quota/bộ nhớ thực tế khoảng ~200–300 MB. Do đó Controller cảnh báo người dùng trước khi tải tệp `> 200 MB` trên iOS/iPadOS; trên Windows Chromium dùng `showSaveFilePicker` ghi stream trực tiếp ra đĩa (hỗ trợ 2 GB+).
 3. **Ưu tiên video khi truyền tệp:**
    - Khi FPS mã hoá video tụt > 30% so với FPS chụp, Host tự chèn pacing nhỏ (`8 ms`/chunk) cho luồng gửi tệp để hình ảnh vẫn mượt; người dùng có thể bật công tắc **"Ưu tiên truyền file"** (`{t:"fprio", enabled:true}`) để tắt giới hạn này.
+
+---
+
+## 2026-11-29 — Quyết định Phase 8 (Windows Service 3 tiến trình, ACL Named Pipe & Impersonation)
+
+1. **ACL cho 2 Named Pipe nội bộ (`host/internal/ipc/pipe_windows.go`):**
+   - **Agent pipe (`\\.\pipe\MiniRemote-agent-<sessionId>`):** SDDL `D:P(A;;GA;;;SY)` (chỉ `NT AUTHORITY\SYSTEM`, chặn remote client `PIPE_REJECT_REMOTE_CLIENTS`) + kiểm chứng đường dẫn tệp thực thi client (`GetNamedPipeClientProcessId` + `QueryFullProcessImageNameW` phải khớp đúng `mrhost.exe`). Mọi người dùng thường và tiến trình khác trên máy hoàn toàn không thể kết nối vào kênh video/input.
+   - **Tray pipe (`\\.\pipe\MiniRemote-tray`):** SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)` (chỉ `SYSTEM`, `Administrators` và `Interactive Users` đang đăng nhập tại chỗ, chặn remote client) + kiểm chứng đường dẫn client phải là đúng `mrhost.exe`. Chỉ phục vụ 3 lệnh không leo thang đặc quyền (`get_status`, `get_localui_url`, `disconnect`) và nhận sự kiện hiển thị thông báo khay hệ thống.
+2. **Bảo vệ thư mục dữ liệu & Mạo danh quyền người dùng khi đọc/ghi tệp:**
+   - Khi chạy `mrhost.exe install`, `%ProgramData%\MiniRemote` được siết ACL còn `SYSTEM + Administrators` (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`).
+   - Khi Service (LocalSystem) xử lý `ls`, `fstart`, `fend`, `fget`, nó dùng `WTSQueryUserToken` + `ImpersonateLoggedOnUser` (trên thread đã `LockOSThread` và luôn `RevertToSelf`) + `GetUserProfileDirectoryW` để thao tác đúng quyền NTFS và đúng thư mục `Desktop/Documents/Downloads` của người dùng đang đăng nhập. Nếu đang ở màn hình đăng nhập (chưa có user), trả rõ `"Cần đăng nhập Windows để dùng tính năng này"`.
+3. **Bật `SoftwareSASGeneration = 3` có hoàn tác sạch:**
+   - `mrhost.exe install` lưu lại trạng thái trước đó vào `%ProgramData%\MiniRemote\.sas_by_miniremote` nếu MiniRemote là bên thay đổi giá trị Registry `SoftwareSASGeneration`, để `mrhost.exe uninstall` khôi phục lại y nguyên.
+4. **Dùng chung `VideoStreamer` & `ComputeSampleDuration` qua `LatestVideoSlot`:**
+   - `mrhost.exe agent` tái sử dụng trực tiếp `peer.VideoStreamer` (bật `FollowInputDesktop` và `SetFrameSink`), gửi frame kèm timestamp chụp thực qua pipe; `service` đẩy qua `LatestVideoSlot` (1 slot latest-frame-wins, ưu tiên giữ keyframe) rồi ghi vào `TrackLocalStaticSample` bằng `ComputeSampleDuration` theo wall-clock thực để giữ nguyên độ trễ thấp và jitter buffer `< 40 ms` của Phase 6.1.

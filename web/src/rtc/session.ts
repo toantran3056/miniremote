@@ -40,6 +40,7 @@ export interface HostPipelineStats {
   encReason?: string;
   width: number;
   height: number;
+  desktop?: string;
 }
 
 export interface RemoteTrustedPeer {
@@ -78,6 +79,8 @@ export interface RtcStateSnapshot {
   candidatePairs: CandidatePairRow[];
   videoStats: VideoInboundStats | null;
   hostStats: HostPipelineStats | null;
+  desktopName: string | null;
+  desktopSwitching: boolean;
   jitterBufferTargetSupported: boolean | null;
   jbRecoveries: number;
   dcRttMs: number | null;
@@ -185,6 +188,8 @@ export class RtcClient {
       candidatePairs: [],
       videoStats: null,
       hostStats: null,
+      desktopName: null,
+      desktopSwitching: false,
       jitterBufferTargetSupported: null,
       jbRecoveries: 0,
       dcRttMs: null,
@@ -831,7 +836,19 @@ export class RtcClient {
           encReason: msg.encReason ? String(msg.encReason) : undefined,
           width: Number(msg.width ?? 0),
           height: Number(msg.height ?? 0),
+          desktop: msg.desktop ? String(msg.desktop) : undefined,
         };
+        if (msg.desktop) {
+          this.state.desktopName = String(msg.desktop);
+        }
+        this.emitState();
+        break;
+      }
+      case 'desktop': {
+        if (typeof msg.name === 'string' && msg.name) {
+          this.state.desktopName = msg.name;
+        }
+        this.state.desktopSwitching = Boolean(msg.switching);
         this.emitState();
         break;
       }

@@ -1,0 +1,1180 @@
+//go:build windows
+
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+
+	"miniremote/host/internal/config"
+	"miniremote/host/internal/identity"
+	"miniremote/host/internal/ipc"
+	"miniremote/host/internal/localui"
+	"miniremote/host/internal/logrot"
+	"miniremote/host/internal/netmap"
+	"miniremote/host/internal/peer"
+	mrsig "miniremote/host/internal/signal"
+	"miniremote/host/internal/winutil"
+)
+
+const (
+	wtsConsoleConnect    = 1
+	wtsConsoleDisconnect = 2
+	wtsSessionLogon      = 5
+	wtsSessionLogoff     = 6
+	wtsSessionLock       = 7
+	wtsSessionUnlock     = 8
+
+	pbtAPMResumeSuspend   = 7
+	pbtAPMResumeAutomatic = 18
+
+	errNeedWindowsLogin = "Cần đăng nhập Windows để dùng tính năng này"
+)
+
+type wtsSessionNotification struct {
+	Size      uint32
+	SessionID uint32
+}
+
+// RunEntrypoint runs MiniRemote as a Windows Service under SCM (or foreground if invoked interactively).
+func RunEntrypoint(dataDir string) error {
+	if dataDir == "" {
+		dataDir = config.DefaultDataDir()
+	}
+	isSvc, err := svc.IsWindowsService()
+	if err == nil && isSvc {
+		return svc.Run(ServiceName, &windowsServiceHandler{dataDir: dataDir})
+	}
+	// Interactive fallback for debugging `mrhost.exe service` directly.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt, err := newRuntime(dataDir)
+	if err != nil {
+		return err
+	}
+	return rt.Run(ctx)
+}
+
+type windowsServiceHandler struct {
+	dataDir string
+}
+
+func (h *windowsServiceHandler) Execute(args []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange | svc.AcceptPowerEvent
+	status <- svc.Status{State: svc.StartPending}
+
+	rt, err := newRuntime(h.dataDir)
+	if err != nil {
+		status <- svc.Status{State: svc.Stopped}
+		return false, 1
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- rt.Run(ctx)
+	}()
+
+	status <- svc.Status{State: svc.Running, Accepts: accepted}
+
+	for {
+		select {
+		case err := <-doneCh:
+			cancel()
+			status <- svc.Status{State: svc.Stopped}
+			if err != nil {
+				return false, 1
+			}
+			return false, 0
+
+		case c := <-req:
+			switch c.Cmd {
+			case svc.Interrogate:
+				status <- c.CurrentStatus
+			case svc.Stop, svc.Shutdown:
+				status <- svc.Status{State: svc.StopPending}
+				cancel()
+				<-doneCh
+				status <- svc.Status{State: svc.Stopped}
+				return false, 0
+			case svc.SessionChange:
+				sid := winutil.ActiveConsoleSessionID()
+				if c.EventData != 0 {
+					n := (*wtsSessionNotification)(unsafe.Pointer(c.EventData))
+					sid = n.SessionID
+				}
+				rt.HandleWTSSessionEvent(c.EventType, sid)
+			case svc.PowerEvent:
+				if c.EventType == pbtAPMResumeAutomatic || c.EventType == pbtAPMResumeSuspend {
+					rt.HandlePowerResume()
+				}
+			}
+		}
+	}
+}
+
+type serviceRuntime struct {
+	dataDir string
+	selfExe string
+	logger  *slog.Logger
+	rotLog  *logrot.Writer
+
+	cfgMu        sync.RWMutex
+	cfg          *config.Config
+	id           *identity.Identity
+	trustedStore *config.TrustedStore
+	uiSrv        *localui.Server
+
+	sessMu     sync.Mutex
+	sessions   map[string]*peer.Session
+	tracks     map[string]*webrtc.TrackLocalStaticSample
+	activeMeta map[string]sessionMeta
+	lastPreset string
+
+	sup        *AgentSupervisor
+	videoSlot  *ipc.LatestVideoSlot
+	agentMu    sync.Mutex
+	agentConn  *ipc.FrameConn
+	agentProc  windows.Handle
+	agentPipe  *ipc.PipeListener
+	agentSID   uint32
+	trayProc   windows.Handle
+
+	trayMu      sync.Mutex
+	trayClients map[*ipc.FrameConn]struct{}
+
+	netMu       sync.Mutex
+	portMapping *netmap.Mapping
+	udpConn     net.PacketConn
+	mux         *mrsig.Multiplexer
+
+	eventCh chan func()
+}
+
+type sessionMeta struct {
+	peerPub   string
+	device    string
+	connType  string
+	startedAt time.Time
+}
+
+func newRuntime(dataDir string) (*serviceRuntime, error) {
+	if err := os.MkdirAll(filepath.Join(dataDir, "logs"), 0700); err != nil {
+		return nil, err
+	}
+	rot, err := logrot.Open(filepath.Join(dataDir, "logs", "service.log"), 5*1024*1024, 5)
+	var logger *slog.Logger
+	if err == nil {
+		logger = slog.New(slog.NewTextHandler(rot, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	} else {
+		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	}
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+
+	return &serviceRuntime{
+		dataDir:     dataDir,
+		selfExe:     selfExe,
+		logger:      logger,
+		rotLog:      rot,
+		sessions:    make(map[string]*peer.Session),
+		tracks:      make(map[string]*webrtc.TrackLocalStaticSample),
+		activeMeta:  make(map[string]sessionMeta),
+		lastPreset:  "fast",
+		videoSlot:   ipc.NewLatestVideoSlot(),
+		trayClients: make(map[*ipc.FrameConn]struct{}),
+		eventCh:     make(chan func(), 32),
+	}, nil
+}
+
+func (r *serviceRuntime) Run(ctx context.Context) error {
+	if r.rotLog != nil {
+		defer r.rotLog.Close()
+	}
+
+	// Acquire Global\MiniRemoteHost mutex so service and run-console never run concurrently.
+	mutexH, err := winutil.AcquireHostMutex()
+	if err != nil {
+		r.logger.Error("another MiniRemote host instance is already running", "err", err)
+		return err
+	}
+	defer winutil.ReleaseMutex(mutexH)
+
+	r.logger.Info("MiniRemote Windows Service starting", "dataDir", r.dataDir, "exe", r.selfExe)
+
+	cfg, err := config.LoadConfig(r.dataDir)
+	if err != nil {
+		r.logger.Error("load config failed", "err", err)
+		return err
+	}
+	id, _, err := config.LoadOrCreateIdentity(r.dataDir)
+	if err != nil {
+		r.logger.Error("load identity failed", "err", err)
+		return err
+	}
+	trustedStore, err := config.LoadTrustedStore(r.dataDir)
+	if err != nil {
+		r.logger.Error("load trusted store failed", "err", err)
+		return err
+	}
+	r.cfg = cfg
+	r.id = id
+	r.trustedStore = trustedStore
+
+	// Start Local Management UI (127.0.0.1 random port + bearer token)
+	uiSrv, err := localui.Start(localui.Backend{
+		HostName:     r.getHostName,
+		HostID:       func() string { return r.id.HostID() },
+		ActiveDevice: r.activeDeviceName,
+		ListPeers:    func() []config.TrustedPeer { return r.trustedStore.List() },
+		RecentLogs:   func() []string { return config.ReadRecentSessionLogs(r.dataDir, 40) },
+		CreatePair:   func() (string, int64, error) { return r.mintPairCode("") },
+		RevokePeer:   r.revokeAndDisconnect,
+		RenamePeer: func(signPub, newName string) error {
+			r.trustedStore.Rename(signPub, newName)
+			return nil
+		},
+		RenameHost: func(newName string) error {
+			if err := config.SaveHostName(r.dataDir, newName); err != nil {
+				return err
+			}
+			r.cfgMu.Lock()
+			r.cfg.HostName = newName
+			r.cfgMu.Unlock()
+			return nil
+		},
+		DisconnectNow: r.disconnectAll,
+	})
+	if err != nil {
+		r.logger.Warn("local management UI failed to start", "err", err)
+	} else {
+		r.uiSrv = uiSrv
+		defer uiSrv.Close()
+		r.logger.Info("local management UI listening")
+	}
+
+	// Fixed UDP port + UPnP/NAT-PMP mapping
+	icePort, _ := config.EnsureICEPort(r.dataDir, cfg)
+	var udpMux ice.UDPMux
+	var mappedPublicIP string
+	if icePort > 0 {
+		if c, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
+			r.udpConn = c
+			defer c.Close()
+			stunVerify := netmap.MakeSTUNVerifier(c, cfg.Network.STUNServers)
+			pm := netmap.MapUDP(ctx, icePort, stunVerify, r.logger)
+			r.portMapping = pm
+			if pm != nil {
+				defer pm.Close()
+				if pm.Res.OK {
+					mappedPublicIP = pm.Res.ExternalIP
+					pm.StartRenew(ctx)
+					r.logger.Info("UPnP/NAT-PMP mapped", "public", fmt.Sprintf("%s:%d", mappedPublicIP, icePort))
+				}
+			}
+			udpMux = webrtc.NewICEUDPMux(nil, c)
+		}
+	}
+
+	rtcAPI := peer.NewAPIWithOptions(cfg, udpMux, mappedPublicIP, true)
+	hostTopic := id.Topic()
+	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
+	invalidLimiter := mrsig.NewInvalidRateLimiter(30)
+
+	var pairMu sync.Mutex
+	var mux *mrsig.Multiplexer
+
+	sendEncrypted := func(peerSignPub string, peerBox [32]byte, payload any) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		env, err := mrsig.SealEnvelope(id, peerSignPub, peerBox, raw, nil)
+		if err != nil {
+			return
+		}
+		ctrlTopic := identity.TopicFromPubB64(peerSignPub)
+		mqttReply := mrsig.MQTTTopicControllerIn(hostTopic, ctrlTopic)
+		if mux != nil {
+			_, _ = mux.Publish(ctx, ctrlTopic, mqttReply, env)
+		}
+	}
+
+	buildSTUNList := func() []map[string]any {
+		out := make([]map[string]any, 0, len(cfg.Network.STUNServers))
+		for _, u := range cfg.Network.STUNServers {
+			out = append(out, map[string]any{"urls": []string{u}})
+		}
+		return out
+	}
+
+	nostrRelays := mrsig.DefaultNostrRelays
+	if len(cfg.Signal.NostrRelays) > 0 {
+		nostrRelays = cfg.Signal.NostrRelays
+	}
+	mqttBrokers := mrsig.DefaultMQTTBrokers
+	if len(cfg.Signal.MQTTBrokers) > 0 {
+		mqttBrokers = cfg.Signal.MQTTBrokers
+	}
+
+	mux = mrsig.NewMultiplexer(mrsig.MuxConfig{
+		NostrRelays:   nostrRelays,
+		MQTTBrokers:   mqttBrokers,
+		NostrSec:      id.NostrSec,
+		NostrSubTopic: hostTopic,
+		MQTTSubTopics: []string{mrsig.MQTTTopicHostIn(hostTopic)},
+		Logger:        r.logger,
+		OnMessage: func(d mrsig.Delivery) {
+			plain, isTrusted, err := verifier.Open(d.Envelope)
+			if err != nil {
+				if invalidLimiter.Allow(time.Now()) {
+					r.logger.Debug("dropped invalid envelope", "via", d.SourceKind, "err", err)
+				}
+				return
+			}
+			var msg struct {
+				Type       string `json:"type"`
+				PairToken  string `json:"pairToken"`
+				DeviceName string `json:"deviceName"`
+				CtrlBoxPub string `json:"ctrlBoxPub"`
+				SentAt     int64  `json:"sentAt"`
+				Seq        int    `json:"seq"`
+				SessionID  string `json:"sessionId"`
+				Caps       struct {
+					Video []string `json:"video"`
+				} `json:"caps"`
+				SDP       string                  `json:"sdp"`
+				Candidate webrtc.ICECandidateInit `json:"candidate"`
+			}
+			if err := json.Unmarshal(plain, &msg); err != nil {
+				return
+			}
+
+			switch msg.Type {
+			case "pair":
+				pairMu.Lock()
+				_, already := trustedStore.Lookup(d.Envelope.From)
+				validTok, invitedBy := config.ConsumePairTokenWithActor(r.dataDir, msg.PairToken, time.Now().Unix())
+				var peerBox [32]byte
+				okPair := false
+				if already || validTok {
+					if pk, decErr := identity.DecodePubKey32(msg.CtrlBoxPub); decErr == nil {
+						if err := trustedStore.Add(config.TrustedPeer{
+							SignPub:    d.Envelope.From,
+							BoxPub:     msg.CtrlBoxPub,
+							DeviceName: msg.DeviceName,
+							InvitedBy:  invitedBy,
+						}); err == nil {
+							peerBox = pk
+							okPair = true
+							if invitedBy != "" {
+								config.LogInviteEvent(r.dataDir, invitedBy, msg.DeviceName)
+							}
+							r.logger.Info("controller paired", "device", msg.DeviceName)
+						}
+					}
+				}
+				pairMu.Unlock()
+				if okPair {
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":     "paired",
+						"ok":       true,
+						"hostName": r.getHostName(),
+					})
+				}
+
+			case "ping":
+				if !isTrusted {
+					return
+				}
+				if peerBox, ok := trustedStore.Lookup(d.Envelope.From); ok {
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":   "pong",
+						"sentAt": msg.SentAt,
+						"seq":    msg.Seq,
+						"hostTs": time.Now().UnixMilli(),
+						"rxKind": d.SourceKind,
+						"rxUrl":  d.SourceURL,
+					})
+				}
+
+			case "hello":
+				if !isTrusted || msg.SessionID == "" {
+					return
+				}
+				peerBox, ok := trustedStore.Lookup(d.Envelope.From)
+				if !ok {
+					return
+				}
+				iceServers := buildSTUNList()
+
+				r.sessMu.Lock()
+				if existing, exists := r.sessions[msg.SessionID]; exists && existing.PeerPub == d.Envelope.From {
+					r.sessMu.Unlock()
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":       "welcome",
+						"sessionId":  msg.SessionID,
+						"iceServers": iceServers,
+						"screen":     map[string]int{"w": 0, "h": 0},
+					})
+					return
+				}
+				r.sessMu.Unlock()
+
+				wantVideo := len(msg.Caps.Video) > 0
+				var videoTrack *webrtc.TrackLocalStaticSample
+				if wantVideo {
+					videoTrack, _ = webrtc.NewTrackLocalStaticSample(peer.H264CodecCapability, "video", "miniremote")
+				}
+
+				sess, err := peer.NewSession(
+					rtcAPI,
+					cfg,
+					msg.SessionID,
+					d.Envelope.From,
+					cfg.Network.STUNServers,
+					peer.Callbacks{
+						SendAnswer: func(sid, sdp string) error {
+							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+								"type":      "answer",
+								"sessionId": sid,
+								"sdp":       sdp,
+							})
+							return nil
+						},
+						SendCandidate: func(sid string, cand webrtc.ICECandidateInit) error {
+							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+								"type":      "ice",
+								"sessionId": sid,
+								"candidate": cand,
+							})
+							return nil
+						},
+						OnConnected: func(sid, pPub, connType string) {
+							trustedStore.TouchConnected(pPub)
+							devName := trustedStore.GetName(pPub)
+							r.sessMu.Lock()
+							r.activeMeta[sid] = sessionMeta{
+								peerPub:   pPub,
+								device:    devName,
+								connType:  connType,
+								startedAt: time.Now(),
+							}
+							r.sessMu.Unlock()
+							r.logger.Info("session connected", "session", sid, "device", devName, "connType", connType)
+							config.LogSessionEvent(r.dataDir, "connected", devName, connType, 0)
+							r.broadcastTrayEvent(ipc.TrayEvent{Event: "connected", PeerName: devName})
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "set_active", Active: true})
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "request_keyframe"})
+						},
+						OnPLI: func() {
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "request_keyframe"})
+						},
+						OnLatencyMarker: func(ts uint32) {
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "latency_marker", MarkerTS: ts})
+						},
+						OnQuality: func(preset string) {
+							r.sessMu.Lock()
+							r.lastPreset = preset
+							r.sessMu.Unlock()
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "set_preset", Preset: preset})
+						},
+						OnInvite: func(actorPub string) (string, int64, string, error) {
+							actorName := trustedStore.GetName(actorPub)
+							code, exp, err := r.mintPairCode(actorName)
+							if err != nil {
+								return "", 0, "", err
+							}
+							qrSvg, _ := localui.RenderQRSVG(code)
+							return code, exp, qrSvg, nil
+						},
+						OnPeersList: func() []config.TrustedPeer { return trustedStore.List() },
+						OnPeerRevoke: func(actorPub, targetPub string) error {
+							if actorPub == targetPub {
+								return errors.New("không thể tự thu hồi thiết bị đang dùng")
+							}
+							return r.revokeAndDisconnect(targetPub)
+						},
+						OnPeerRename: func(targetPub, newName string) error {
+							trustedStore.Rename(targetPub, newName)
+							return nil
+						},
+						OnClipboardFromRemote: func(text string) {
+							sid := winutil.ActiveConsoleSessionID()
+							if !winutil.HasLoggedInUser(sid) {
+								return
+							}
+							r.sendAgentClipboard(text)
+						},
+						OnFileReceived: func(savedName, fullPath string) {
+							r.logger.Info("file received", "file", savedName)
+							r.broadcastTrayEvent(ipc.TrayEvent{Event: "file_received", FileName: savedName})
+						},
+						OnRemoteInput: func(kind string, payload []byte) {
+							r.sendAgentInput(kind, payload)
+						},
+						OnSAS: func() error {
+							r.logger.Info("sending SAS (Ctrl+Alt+Del)")
+							return winutil.SendSAS(false)
+						},
+						FileOpWrapper: func(fn func() error) error {
+							sid := winutil.ActiveConsoleSessionID()
+							if !winutil.HasLoggedInUser(sid) {
+								return errors.New(errNeedWindowsLogin)
+							}
+							return winutil.WithSessionUserImpersonation(sid, fn)
+						},
+						UserProfileFn: func() (string, error) {
+							sid := winutil.ActiveConsoleSessionID()
+							if !winutil.HasLoggedInUser(sid) {
+								return "", errors.New(errNeedWindowsLogin)
+							}
+							return winutil.ActiveUserProfileDir(sid)
+						},
+						OnClosed: func(sid string) {
+							r.sessMu.Lock()
+							delete(r.sessions, sid)
+							delete(r.tracks, sid)
+							meta, hadMeta := r.activeMeta[sid]
+							delete(r.activeMeta, sid)
+							remaining := len(r.sessions)
+							r.sessMu.Unlock()
+
+							if hadMeta {
+								dur := time.Since(meta.startedAt)
+								config.LogSessionEvent(r.dataDir, "disconnected", meta.device, meta.connType, dur)
+								r.broadcastTrayEvent(ipc.TrayEvent{Event: "disconnected", PeerName: meta.device})
+							}
+							if remaining == 0 {
+								r.sendAgentControl(ipc.ControlPayload{Cmd: "set_active", Active: false})
+								winutil.SetAwake(false)
+							}
+							r.logger.Info("session closed", "session", sid, "remaining", remaining)
+						},
+					},
+					r.logger,
+				)
+				if err != nil {
+					r.logger.Error("create session failed", "err", err)
+					return
+				}
+				if videoTrack != nil {
+					_ = sess.AttachVideoTrack(videoTrack)
+				}
+
+				r.sessMu.Lock()
+				r.sessions[msg.SessionID] = sess
+				if videoTrack != nil {
+					r.tracks[msg.SessionID] = videoTrack
+				}
+				r.sessMu.Unlock()
+
+				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+					"type":       "welcome",
+					"sessionId":  msg.SessionID,
+					"iceServers": iceServers,
+					"screen":     map[string]int{"w": 0, "h": 0},
+				})
+
+			case "offer":
+				if !isTrusted || msg.SessionID == "" || msg.SDP == "" {
+					return
+				}
+				r.sessMu.Lock()
+				sess := r.sessions[msg.SessionID]
+				r.sessMu.Unlock()
+				if sess != nil && sess.PeerPub == d.Envelope.From {
+					go func() {
+						if err := sess.HandleOffer(msg.SDP); err != nil {
+							r.logger.Error("handle offer failed", "session", msg.SessionID, "err", err)
+						}
+					}()
+				}
+
+			case "ice":
+				if !isTrusted || msg.SessionID == "" {
+					return
+				}
+				r.sessMu.Lock()
+				sess := r.sessions[msg.SessionID]
+				r.sessMu.Unlock()
+				if sess != nil && sess.PeerPub == d.Envelope.From {
+					_ = sess.AddICECandidate(msg.Candidate)
+				}
+			}
+		},
+	})
+	r.netMu.Lock()
+	r.mux = mux
+	r.netMu.Unlock()
+
+	mux.Start(ctx)
+	defer mux.Stop()
+
+	// Presence heartbeat every 30s (matches run-console)
+	publishPresence := func() {
+		presEnv, err := mrsig.SealEnvelope(id, "", id.BoxPub, []byte(`{"type":"presence"}`), nil)
+		if err != nil {
+			return
+		}
+		_, _ = mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		publishPresence()
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				publishPresence()
+			}
+		}
+	}()
+
+	// Keep machine awake while any remote session is connected
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				winutil.SetAwake(false)
+				return
+			case <-t.C:
+				if r.hasActiveSessions() {
+					winutil.SetAwake(true)
+				} else {
+					winutil.SetAwake(false)
+				}
+			}
+		}
+	}()
+
+	// Start video slot -> WebRTC Track writer goroutine
+	go r.videoWriterLoop(ctx)
+
+	// Start tray named pipe server
+	go r.runTrayPipeServer(ctx)
+
+	// Initialize AgentSupervisor for the current active console session
+	initSID := winutil.ActiveConsoleSessionID()
+	r.sup = NewAgentSupervisor(initSID, winutil.HasLoggedInUser(initSID))
+	r.applySupervisorAction(ctx, r.sup.InitialActions())
+
+	// Process WTS session & power events serialized on eventCh
+	for {
+		select {
+		case <-ctx.Done():
+			r.logger.Info("MiniRemote Windows Service stopping")
+			r.disconnectAll()
+			r.stopAgent()
+			r.stopTray()
+			r.videoSlot.Close()
+			return nil
+		case fn := <-r.eventCh:
+			fn()
+		}
+	}
+}
+
+func (r *serviceRuntime) HandleWTSSessionEvent(eventType uint32, sessionID uint32) {
+	var ev SessionEvent
+	switch eventType {
+	case wtsConsoleConnect:
+		ev = EvConsoleConnect
+	case wtsConsoleDisconnect:
+		ev = EvConsoleDisconnect
+	case wtsSessionLogon:
+		ev = EvSessionLogon
+	case wtsSessionLogoff:
+		ev = EvSessionLogoff
+	case wtsSessionLock:
+		ev = EvSessionLock
+	case wtsSessionUnlock:
+		ev = EvSessionUnlock
+	default:
+		return
+	}
+	select {
+	case r.eventCh <- func() {
+		if r.sup == nil {
+			return
+		}
+		r.logger.Info("WTS session event", "event", eventType, "session", sessionID)
+		act := r.sup.HandleSessionEvent(ev, sessionID)
+		r.applySupervisorAction(context.Background(), act)
+	}:
+	default:
+	}
+}
+
+func (r *serviceRuntime) HandlePowerResume() {
+	select {
+	case r.eventCh <- func() {
+		if r.sup == nil {
+			return
+		}
+		r.logger.Info("system power resume detected")
+		act := r.sup.HandleSessionEvent(EvPowerResume, winutil.ActiveConsoleSessionID())
+		r.applySupervisorAction(context.Background(), act)
+	}:
+	default:
+	}
+}
+
+func (r *serviceRuntime) applySupervisorAction(ctx context.Context, act SupervisorAction) {
+	if act.NotifySwitching {
+		r.broadcastDesktopState("", true)
+	}
+	if act.DesktopHint != "" {
+		r.broadcastDesktopState(act.DesktopHint, false)
+	}
+	if act.StopAgent {
+		r.stopAgent()
+	}
+	if act.StartAgentSID != NoSession {
+		r.startAgent(ctx, act.StartAgentSID)
+	}
+	if act.StopTray {
+		r.stopTray()
+	}
+	if act.StartTraySID != NoSession {
+		r.startTray(act.StartTraySID)
+	}
+	if act.RenewNetwork {
+		r.logger.Info("power resume: requesting keyframe & network refresh")
+		r.sendAgentControl(ipc.ControlPayload{Cmd: "request_keyframe"})
+	}
+}
+
+func (r *serviceRuntime) startAgent(ctx context.Context, sessionID uint32) {
+	r.stopAgent()
+
+	pipeName := ipc.AgentPipeName(sessionID)
+	ln, err := ipc.ListenPipe(pipeName, ipc.SDDLSystemOnly)
+	if err != nil {
+		r.logger.Error("ListenPipe(agent) failed", "pipe", pipeName, "err", err)
+		return
+	}
+
+	args := fmt.Sprintf(`agent --session %d --data-dir "%s"`, sessionID, r.dataDir)
+	pid, procH, err := winutil.SpawnAsSystemInSession(sessionID, r.selfExe, args)
+	if err != nil {
+		r.logger.Error("SpawnAsSystemInSession(agent) failed", "session", sessionID, "err", err)
+		_ = ln.Close()
+		return
+	}
+	startedAt := time.Now()
+	r.logger.Info("spawned session agent", "session", sessionID, "pid", pid, "pipe", pipeName)
+
+	r.agentMu.Lock()
+	r.agentPipe = ln
+	r.agentProc = procH
+	r.agentSID = sessionID
+	r.agentMu.Unlock()
+
+	// Accept agent pipe connection
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if err := conn.VerifyClientExecutable(r.selfExe); err != nil {
+			r.logger.Warn("rejected unauthorized agent pipe client", "err", err)
+			_ = conn.Close()
+			return
+		}
+		fc := ipc.NewFrameConn(conn)
+		r.agentMu.Lock()
+		r.agentConn = fc
+		r.agentMu.Unlock()
+
+		r.logger.Info("agent connected on pipe", "session", sessionID)
+
+		// If a WebRTC session is already connected, immediately activate capture + preset + keyframe
+		if r.hasActiveSessions() {
+			r.sessMu.Lock()
+			preset := r.lastPreset
+			r.sessMu.Unlock()
+			_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{Cmd: "set_preset", Preset: preset})
+			_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{Cmd: "set_active", Active: true})
+			_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{Cmd: "request_keyframe"})
+		}
+
+		r.readAgentLoop(fc)
+	}()
+
+	// Watch agent process exit and trigger backoff restart if unexpected
+	go func() {
+		_, _ = windows.WaitForSingleObject(procH, windows.INFINITE)
+		ranFor := time.Since(startedAt)
+		r.logger.Warn("session agent exited", "session", sessionID, "pid", pid, "ranFor", ranFor.Round(time.Millisecond))
+
+		select {
+		case r.eventCh <- func() {
+			if r.sup == nil {
+				return
+			}
+			restart, delay := r.sup.HandleAgentExit(sessionID, ranFor, time.Now())
+			if !restart {
+				r.logger.Warn("agent not restarted (session changed or rate cap reached)", "session", sessionID)
+				return
+			}
+			r.broadcastDesktopState("", true)
+			r.logger.Info("scheduling agent restart", "session", sessionID, "delay", delay)
+			time.AfterFunc(delay, func() {
+				select {
+				case r.eventCh <- func() {
+					r.startAgent(ctx, sessionID)
+				}:
+				default:
+				}
+			})
+		}:
+		default:
+		}
+	}()
+}
+
+func (r *serviceRuntime) stopAgent() {
+	r.agentMu.Lock()
+	fc := r.agentConn
+	r.agentConn = nil
+	ln := r.agentPipe
+	r.agentPipe = nil
+	proc := r.agentProc
+	r.agentProc = 0
+	r.agentSID = NoSession
+	r.agentMu.Unlock()
+
+	if fc != nil {
+		_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{Cmd: "shutdown"})
+		_ = fc.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if proc != 0 {
+		// Give agent 1.5s to exit gracefully, then terminate
+		st, _ := windows.WaitForSingleObject(proc, 1500)
+		if st != windows.WAIT_OBJECT_0 {
+			_ = windows.TerminateProcess(proc, 1)
+		}
+		_ = windows.CloseHandle(proc)
+	}
+}
+
+func (r *serviceRuntime) startTray(sessionID uint32) {
+	r.stopTray()
+	args := fmt.Sprintf(`tray --data-dir "%s"`, r.dataDir)
+	pid, procH, err := winutil.SpawnAsUserInSession(sessionID, r.selfExe, args)
+	if err != nil {
+		r.logger.Debug("SpawnAsUserInSession(tray) skipped/failed", "session", sessionID, "err", err)
+		return
+	}
+	r.agentMu.Lock()
+	r.trayProc = procH
+	r.agentMu.Unlock()
+	r.logger.Info("spawned tray client in user session", "session", sessionID, "pid", pid)
+}
+
+func (r *serviceRuntime) stopTray() {
+	r.agentMu.Lock()
+	proc := r.trayProc
+	r.trayProc = 0
+	r.agentMu.Unlock()
+	if proc != 0 {
+		_ = windows.TerminateProcess(proc, 0)
+		_ = windows.CloseHandle(proc)
+	}
+}
+
+func (r *serviceRuntime) readAgentLoop(fc *ipc.FrameConn) {
+	defer fc.Close()
+	for {
+		mt, payload, err := fc.Recv()
+		if err != nil {
+			return
+		}
+		switch mt {
+		case ipc.MsgVideoFrame:
+			ts, isKey, annexB, err := ipc.DecodeVideoPayload(payload)
+			if err == nil && len(annexB) > 0 {
+				r.videoSlot.Push(ipc.VideoFrame{
+					CaptureUnixNano: ts,
+					IsKey:           isKey,
+					Data:            annexB,
+				})
+			}
+
+		case ipc.MsgHostStats:
+			var st peer.HostPipelineStats
+			if json.Unmarshal(payload, &st) == nil {
+				r.sessMu.Lock()
+				for _, s := range r.sessions {
+					s.SendHostStats(st)
+					s.SetVideoCongested(st.CapFPS >= 15 && st.EncFPS < int(float64(st.CapFPS)*0.7))
+				}
+				r.sessMu.Unlock()
+			}
+
+		case ipc.MsgDesktop:
+			var ds ipc.DesktopStatePayload
+			if json.Unmarshal(payload, &ds) == nil {
+				r.broadcastDesktopState(ds.Name, ds.Switching)
+			}
+
+		case ipc.MsgClipboard:
+			var cp ipc.ClipboardPayload
+			if json.Unmarshal(payload, &cp) == nil && cp.Text != "" {
+				r.sessMu.Lock()
+				for _, s := range r.sessions {
+					s.SendClipboard(cp.Text)
+				}
+				r.sessMu.Unlock()
+			}
+		}
+	}
+}
+
+func (r *serviceRuntime) videoWriterLoop(ctx context.Context) {
+	var prevCap time.Time
+	for {
+		f, ok := r.videoSlot.Pop(ctx)
+		if !ok {
+			return
+		}
+		capTime := time.Unix(0, f.CaptureUnixNano)
+		dur := peer.ComputeSampleDuration(prevCap, capTime, 30)
+		prevCap = capTime
+
+		r.sessMu.Lock()
+		tracks := make([]*webrtc.TrackLocalStaticSample, 0, len(r.tracks))
+		for _, tr := range r.tracks {
+			tracks = append(tracks, tr)
+		}
+		r.sessMu.Unlock()
+
+		for _, tr := range tracks {
+			_ = tr.WriteSample(media.Sample{
+				Data:     f.Data,
+				Duration: dur,
+			})
+		}
+	}
+}
+
+func (r *serviceRuntime) runTrayPipeServer(ctx context.Context) {
+	ln, err := ipc.ListenPipe(ipc.TrayPipeName, ipc.SDDLTrayPipe)
+	if err != nil {
+		r.logger.Warn("ListenPipe(tray) failed", "err", err)
+		return
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for ctx.Err() == nil {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if err := conn.VerifyClientExecutable(r.selfExe); err != nil {
+			r.logger.Warn("rejected unauthorized tray pipe client", "err", err)
+			_ = conn.Close()
+			continue
+		}
+		go r.handleTrayClient(conn)
+	}
+}
+
+func (r *serviceRuntime) handleTrayClient(conn *ipc.PipeConn) {
+	fc := ipc.NewFrameConn(conn)
+	r.trayMu.Lock()
+	r.trayClients[fc] = struct{}{}
+	r.trayMu.Unlock()
+	defer func() {
+		r.trayMu.Lock()
+		delete(r.trayClients, fc)
+		r.trayMu.Unlock()
+		_ = fc.Close()
+	}()
+
+	for {
+		mt, payload, err := fc.Recv()
+		if err != nil {
+			return
+		}
+		if mt != ipc.MsgTrayReq {
+			continue
+		}
+		var req ipc.TrayRequest
+		if json.Unmarshal(payload, &req) != nil {
+			continue
+		}
+		resp := ipc.TrayResponse{ID: req.ID, OK: true}
+		switch req.Cmd {
+		case "get_status":
+			dev := r.activeDeviceName()
+			resp.Connected = dev != ""
+			resp.PeerName = dev
+			resp.HostName = r.getHostName()
+		case "get_localui_url":
+			if r.uiSrv != nil {
+				resp.URL = r.uiSrv.URL()
+			} else {
+				resp.OK = false
+				resp.Error = "Local UI unavailable"
+			}
+		case "disconnect":
+			r.disconnectAll()
+		default:
+			resp.OK = false
+			resp.Error = "unknown cmd"
+		}
+		_ = fc.SendJSON(ipc.MsgTrayResp, resp)
+	}
+}
+
+func (r *serviceRuntime) broadcastTrayEvent(ev ipc.TrayEvent) {
+	r.trayMu.Lock()
+	clients := make([]*ipc.FrameConn, 0, len(r.trayClients))
+	for c := range r.trayClients {
+		clients = append(clients, c)
+	}
+	r.trayMu.Unlock()
+	for _, c := range clients {
+		_ = c.SendJSON(ipc.MsgTrayEvent, ev)
+	}
+}
+
+func (r *serviceRuntime) broadcastDesktopState(name string, switching bool) {
+	r.sessMu.Lock()
+	for _, s := range r.sessions {
+		s.SendDesktopState(name, switching)
+	}
+	r.sessMu.Unlock()
+}
+
+func (r *serviceRuntime) sendAgentControl(ctrl ipc.ControlPayload) {
+	r.agentMu.Lock()
+	fc := r.agentConn
+	r.agentMu.Unlock()
+	if fc != nil {
+		_ = fc.SendJSON(ipc.MsgControl, ctrl)
+	}
+}
+
+func (r *serviceRuntime) sendAgentInput(kind string, payload []byte) {
+	r.agentMu.Lock()
+	fc := r.agentConn
+	r.agentMu.Unlock()
+	if fc != nil {
+		_ = fc.SendJSON(ipc.MsgInput, ipc.InputPayload{Kind: kind, Payload: payload})
+	}
+}
+
+func (r *serviceRuntime) sendAgentClipboard(text string) {
+	r.agentMu.Lock()
+	fc := r.agentConn
+	r.agentMu.Unlock()
+	if fc != nil {
+		_ = fc.SendJSON(ipc.MsgClipboard, ipc.ClipboardPayload{Text: text})
+	}
+}
+
+func (r *serviceRuntime) hasActiveSessions() bool {
+	r.sessMu.Lock()
+	defer r.sessMu.Unlock()
+	return len(r.sessions) > 0
+}
+
+func (r *serviceRuntime) getHostName() string {
+	r.cfgMu.RLock()
+	defer r.cfgMu.RUnlock()
+	return r.cfg.HostName
+}
+
+func (r *serviceRuntime) activeDeviceName() string {
+	r.sessMu.Lock()
+	defer r.sessMu.Unlock()
+	for _, m := range r.activeMeta {
+		if m.device != "" {
+			return m.device
+		}
+	}
+	return ""
+}
+
+func (r *serviceRuntime) mintPairCode(invitedBy string) (string, int64, error) {
+	tok, err := identity.RandomToken16()
+	if err != nil {
+		return "", 0, err
+	}
+	exp := time.Now().Add(10 * time.Minute).Unix()
+	if err := config.WritePairTokenWithActor(r.dataDir, tok, exp, invitedBy); err != nil {
+		return "", 0, err
+	}
+	code, err := identity.EncodePairingCode(identity.PairingCode{
+		V:           1,
+		Name:        r.getHostName(),
+		HostSignPub: r.id.SignPubB64(),
+		HostBoxPub:  r.id.BoxPubB64(),
+		PairToken:   tok,
+		Exp:         exp,
+	})
+	return code, exp, err
+}
+
+func (r *serviceRuntime) disconnectAll() {
+	r.sessMu.Lock()
+	list := make([]*peer.Session, 0, len(r.sessions))
+	for _, s := range r.sessions {
+		list = append(list, s)
+	}
+	r.sessMu.Unlock()
+	for _, s := range list {
+		s.Close()
+	}
+}
+
+func (r *serviceRuntime) revokeAndDisconnect(targetPub string) error {
+	r.trustedStore.Revoke(targetPub)
+	r.sessMu.Lock()
+	var toClose []*peer.Session
+	for _, s := range r.sessions {
+		if s.PeerPub == targetPub {
+			toClose = append(toClose, s)
+		}
+	}
+	r.sessMu.Unlock()
+	for _, s := range toClose {
+		s.Close()
+	}
+	return nil
+}

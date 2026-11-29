@@ -19,6 +19,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 
+	"miniremote/host/internal/agent"
 	"miniremote/host/internal/capture"
 	"miniremote/host/internal/clipboard"
 	"miniremote/host/internal/config"
@@ -28,11 +29,13 @@ import (
 	"miniremote/host/internal/localui"
 	"miniremote/host/internal/netmap"
 	"miniremote/host/internal/peer"
+	"miniremote/host/internal/service"
 	mrsig "miniremote/host/internal/signal"
 	"miniremote/host/internal/tray"
+	"miniremote/host/internal/winutil"
 )
 
-const appVersion = "0.7.0-dev"
+const appVersion = "0.8.0-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -50,8 +53,22 @@ func main() {
 		runConsole(os.Args[2:])
 	case "pair":
 		runPair(os.Args[2:])
-	case "service", "agent", "tray", "install", "uninstall":
-		fmt.Printf("subcommand %q is scheduled for a later phase\n", os.Args[1])
+	case "service":
+		runServiceCmd(os.Args[2:])
+	case "agent":
+		runAgentCmd(os.Args[2:])
+	case "tray":
+		runTrayCmd(os.Args[2:])
+	case "install":
+		runInstallCmd(os.Args[2:])
+	case "uninstall":
+		runUninstallCmd(os.Args[2:])
+	case "update":
+		runUpdateCmd(os.Args[2:])
+	case "status":
+		runStatusCmd(os.Args[2:])
+	case "logs":
+		runLogsCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
 		printUsage()
@@ -60,7 +77,96 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("Usage: mrhost <service|agent|tray|install|uninstall|pair|run-console|diag|version> [flags]")
+	fmt.Println("Usage: mrhost <install|uninstall|update|status|logs|service|agent|tray|pair|run-console|diag|version> [flags]")
+}
+
+func runServiceCmd(args []string) {
+	fs := flag.NewFlagSet("service", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	_ = fs.Parse(args)
+	if err := service.RunEntrypoint(*dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "service error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runAgentCmd(args []string) {
+	fs := flag.NewFlagSet("agent", flag.ExitOnError)
+	sessionID := fs.Uint("session", uint(winutil.ActiveConsoleSessionID()), "Windows WTS session ID")
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	_ = fs.Parse(args)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := agent.Run(ctx, uint32(*sessionID), *dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "agent error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runTrayCmd(args []string) {
+	fs := flag.NewFlagSet("tray", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	_ = fs.Parse(args)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := tray.RunTrayClient(ctx, *dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "tray error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runInstallCmd(args []string) {
+	fs := flag.NewFlagSet("install", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	dryRun := fs.Bool("dry-run", false, "print install steps without modifying the system")
+	_ = fs.Parse(args)
+	if err := service.Install(service.InstallOptions{DataDir: *dataDir, DryRun: *dryRun}); err != nil {
+		fmt.Fprintf(os.Stderr, "Lỗi cài đặt: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runUninstallCmd(args []string) {
+	fs := flag.NewFlagSet("uninstall", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	purge := fs.Bool("purge", false, "also delete all config, keys, and trusted devices in %ProgramData%\\MiniRemote")
+	dryRun := fs.Bool("dry-run", false, "print uninstall steps without modifying the system")
+	_ = fs.Parse(args)
+	if err := service.Uninstall(service.UninstallOptions{DataDir: *dataDir, Purge: *purge, DryRun: *dryRun}); err != nil {
+		fmt.Fprintf(os.Stderr, "Lỗi gỡ cài đặt: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runUpdateCmd(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	_ = fs.Parse(args)
+	if err := service.Update(*dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Lỗi cập nhật: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runStatusCmd(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	_ = fs.Parse(args)
+	if err := service.PrintStatus(*dataDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Lỗi status: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runLogsCmd(args []string) {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	lines := fs.Int("lines", 100, "number of trailing log lines to show")
+	_ = fs.Parse(args)
+	if err := service.PrintLogs(*dataDir, *lines); err != nil {
+		fmt.Fprintf(os.Stderr, "Lỗi đọc log: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func runVersion() {
@@ -269,6 +375,15 @@ func runConsole(args []string) {
 		level = slog.LevelDebug
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+
+	// Ensure run-console and Windows Service never run concurrently.
+	mutexH, mErr := winutil.AcquireHostMutex()
+	if mErr != nil {
+		fmt.Fprintln(os.Stderr, "Lỗi: MiniRemote Host (Windows Service hoặc một cửa sổ run-console khác) đang chạy.")
+		fmt.Fprintln(os.Stderr, "Hãy dừng service trước (PowerShell Admin: Stop-Service MiniRemote) hoặc dùng `mrhost.exe status` để kiểm tra.")
+		os.Exit(1)
+	}
+	defer winutil.ReleaseMutex(mutexH)
 
 	if err := config.EnsureDataDir(*dataDir); err != nil {
 		logger.Error("cannot access data directory", "dir", *dataDir, "err", err)

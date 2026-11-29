@@ -15,6 +15,7 @@ import (
 
 	"miniremote/host/internal/capture"
 	"miniremote/host/internal/encode"
+	"miniremote/host/internal/winutil"
 )
 
 // VideoPreset controls target resolution ceiling, FPS, and bitrate.
@@ -96,6 +97,7 @@ type HostPipelineStats struct {
 	EncReason string  `json:"encReason,omitempty"`
 	Width     int     `json:"width"`
 	Height    int     `json:"height"`
+	Desktop   string  `json:"desktop,omitempty"`
 }
 
 // VideoStreamer runs capture and encode on 2 separate goroutines connected by a
@@ -104,6 +106,9 @@ type VideoStreamer struct {
 	Track           *webrtc.TrackLocalStaticSample
 	onStats         func(HostPipelineStats)
 	onEncoderChoice func(encode.EncoderChoice)
+	onFrame         func(captureTime time.Time, isKey bool, annexB []byte)
+	followDesktop   bool
+	onDesktopChange func(name string, switching bool)
 	encChoice       encode.EncoderChoice
 	logger          *slog.Logger
 
@@ -128,9 +133,10 @@ type VideoStreamer struct {
 	wakeCh         chan struct{}
 
 	// Per-second telemetry accumulators (protected by statMu)
-	statMu     sync.Mutex
-	capBackend string
-	capCount   int
+	statMu      sync.Mutex
+	capBackend  string
+	desktopName string
+	capCount    int
 	capSumUs   int64
 	encCount   int
 	convSumUs  int64
@@ -172,6 +178,19 @@ func NewVideoStreamer(
 	}
 	vs.capTargetFPS.Store(int32(preset.FPS))
 	return vs, nil
+}
+
+// SetFrameSink redirects encoded H.264 frames to fn instead of writing directly to Track.
+// Used by `mrhost.exe agent` to stream frames over the named pipe to `mrhost.exe service`.
+func (vs *VideoStreamer) SetFrameSink(fn func(captureTime time.Time, isKey bool, annexB []byte)) {
+	vs.onFrame = fn
+}
+
+// EnableDesktopFollowing makes the capture thread follow the active Windows input desktop
+// (Default, Winlogon, Screen-saver) and recreate the capturer on desktop transitions.
+func (vs *VideoStreamer) EnableDesktopFollowing(onChange func(name string, switching bool)) {
+	vs.followDesktop = true
+	vs.onDesktopChange = onChange
 }
 
 // Start launches the capture goroutine and encode goroutine.
@@ -254,24 +273,101 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	capInst, err := capture.NewCapturer()
-	if err != nil {
-		vs.logger.Error("capture init failed", "err", err)
-		return
-	}
-	defer capInst.Close()
-	vs.statMu.Lock()
-	vs.capBackend = capInst.Backend()
-	vs.statMu.Unlock()
-	if capInst.Backend() == "dxgi" {
-		vs.logger.Info("screen capture started", "backend", "dxgi", "adapter", capInst.AdapterName())
-	} else {
-		vs.logger.Warn("screen capture fell back to GDI", "backend", "gdi", "dxgiErr", capInst.LastDXGIError())
+	curDesktop := "Default"
+	if vs.followDesktop {
+		if name, err := winutil.SwitchThreadToInputDesktop(); err == nil && name != "" {
+			curDesktop = name
+		}
+		vs.statMu.Lock()
+		vs.desktopName = curDesktop
+		vs.statMu.Unlock()
+		if vs.onDesktopChange != nil {
+			vs.onDesktopChange(curDesktop, false)
+		}
 	}
 
+	openCapturer := func() *capture.Capturer {
+		c, err := capture.NewCapturer()
+		if err != nil {
+			vs.logger.Warn("capture init failed (will retry)", "desktop", curDesktop, "err", err)
+			return nil
+		}
+		vs.statMu.Lock()
+		vs.capBackend = c.Backend()
+		vs.desktopName = curDesktop
+		vs.statMu.Unlock()
+		if c.Backend() == "dxgi" {
+			vs.logger.Info("screen capture started", "backend", "dxgi", "desktop", curDesktop, "adapter", c.AdapterName())
+		} else {
+			vs.logger.Info("screen capture started (GDI)", "backend", "gdi", "desktop", curDesktop, "dxgiErr", c.LastDXGIError())
+		}
+		return c
+	}
+
+	capInst := openCapturer()
+	defer func() {
+		if capInst != nil {
+			capInst.Close()
+		}
+	}()
+
 	lastGrab := time.Now()
+	lastDesktopCheck := time.Now()
 	hasCapturedOnce := false
+	consecErrors := 0
+
+	rebindDesktop := func(forceReopen bool) {
+		if !vs.followDesktop {
+			return
+		}
+		newName, err := winutil.SwitchThreadToInputDesktop()
+		if err != nil {
+			vs.logger.Debug("SwitchThreadToInputDesktop failed", "err", err)
+			if !forceReopen {
+				return
+			}
+		}
+		if newName == "" {
+			newName = curDesktop
+		}
+		if newName != curDesktop || forceReopen || capInst == nil {
+			if newName != curDesktop {
+				vs.logger.Info("input desktop changed", "from", curDesktop, "to", newName)
+			}
+			curDesktop = newName
+			vs.statMu.Lock()
+			vs.desktopName = curDesktop
+			vs.statMu.Unlock()
+			if vs.onDesktopChange != nil {
+				vs.onDesktopChange(curDesktop, true)
+			}
+			if capInst != nil {
+				capInst.Close()
+				capInst = nil
+			}
+			capInst = openCapturer()
+			vs.ForceKeyframe()
+			if vs.onDesktopChange != nil {
+				vs.onDesktopChange(curDesktop, false)
+			}
+		}
+	}
+
 	for ctx.Err() == nil {
+		if vs.followDesktop && time.Since(lastDesktopCheck) >= 500*time.Millisecond {
+			lastDesktopCheck = time.Now()
+			rebindDesktop(false)
+		}
+		if capInst == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			rebindDesktop(true)
+			continue
+		}
+
 		fps := int(vs.capTargetFPS.Load())
 		if fps < 5 {
 			fps = 5
@@ -306,10 +402,16 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		bgra, w, h, changed, err := capInst.Grab(grabTimeout, true, forceGrab)
 		capDur := time.Since(t0)
 		if err != nil {
-			vs.logger.Debug("capture grab error (retrying)", "err", err)
+			consecErrors++
+			vs.logger.Debug("capture grab error (retrying)", "err", err, "consec", consecErrors)
+			if vs.followDesktop && consecErrors >= 2 {
+				consecErrors = 0
+				rebindDesktop(true)
+			}
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
+		consecErrors = 0
 		if !changed || bgra == nil || w <= 0 || h <= 0 {
 			continue
 		}
@@ -384,6 +486,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 		case <-statsTicker.C:
 			vs.statMu.Lock()
 			capBackend := vs.capBackend
+			deskName := vs.desktopName
 			capC := vs.capCount
 			capUs := vs.capSumUs
 			encC := vs.encCount
@@ -468,6 +571,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 					EncReason: vs.encChoice.Reason,
 					Width:     encW,
 					Height:    encH,
+					Desktop:   deskName,
 				})
 			}
 
@@ -549,7 +653,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 			// 2. Encode H.264
 			tEnc := time.Now()
 			ptsMs := capturedAt.Sub(ptsBase).Milliseconds()
-			annexB, _, err := enc.Encode(i420, ptsMs)
+			annexB, isKey, err := enc.Encode(i420, ptsMs)
 			encDur := time.Since(tEnc)
 			pool.Put(i420)
 			if err != nil {
@@ -566,11 +670,15 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 			prevCapTime = capturedAt
 
 			tWrite := time.Now()
-			if err := vs.Track.WriteSample(media.Sample{
-				Data:     annexB,
-				Duration: sampleDur,
-			}); err != nil {
-				vs.logger.Debug("write video sample failed", "err", err)
+			if vs.onFrame != nil {
+				vs.onFrame(capturedAt, isKey, annexB)
+			} else if vs.Track != nil {
+				if err := vs.Track.WriteSample(media.Sample{
+					Data:     annexB,
+					Duration: sampleDur,
+				}); err != nil {
+					vs.logger.Debug("write video sample failed", "err", err)
+				}
 			}
 			writeDur := time.Since(tWrite)
 
