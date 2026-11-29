@@ -1,0 +1,62 @@
+# MiniRemote build script (Host + Web)
+param(
+    [switch]$HostOnly,
+    [switch]$WebOnly,
+    [switch]$Release
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+
+# Ensure Go and MinGW-w64 are in PATH if installed in standard locations
+$extraPaths = @(
+    "C:\Program Files\Go\bin"
+)
+$winlibs = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT*" -ErrorAction SilentlyContinue |
+    ForEach-Object { Join-Path $_.FullName "mingw64\bin" } |
+    Where-Object { Test-Path $_ }
+$extraPaths += $winlibs
+
+foreach ($p in $extraPaths) {
+    if ((Test-Path $p) -and ($env:PATH -notlike "*$p*")) {
+        $env:PATH = "$p;$env:PATH"
+    }
+}
+
+if (-not $WebOnly) {
+    Write-Host "==> Building Host (mrhost.exe)..." -ForegroundColor Cyan
+    Push-Location (Join-Path $Root "host")
+    try {
+        $env:CGO_ENABLED = "1"
+        $outDir = Join-Path $Root "bin"
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+        if ($Release) {
+            go build -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui" -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
+        } else {
+            go build -buildvcs=false -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
+        }
+
+        # Copy OpenH264 DLL next to mrhost.exe if present
+        $dlls = Get-ChildItem (Join-Path $Root "host\third_party\openh264") -Filter "openh264-*.dll" -ErrorAction SilentlyContinue
+        foreach ($dll in $dlls) {
+            Copy-Item $dll.FullName -Destination (Join-Path $outDir $dll.Name) -Force
+        }
+        Write-Host "Host built: $outDir\mrhost.exe" -ForegroundColor Green
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not $HostOnly) {
+    Write-Host "==> Building Web Controller (PWA)..." -ForegroundColor Cyan
+    Push-Location (Join-Path $Root "web")
+    try {
+        npm.cmd run build
+        Write-Host "Web built: $Root\web\dist" -ForegroundColor Green
+    } finally {
+        Pop-Location
+    }
+}
+
+Write-Host "==> Build completed successfully." -ForegroundColor Green

@@ -1,0 +1,30 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.out
+*.test
+
+# OpenH264 large downloaded archives (keep extracted dll & headers tracked or reproducible)
+*.bz2
+*.zip
+
+# Node / Web
+web/node_modules/
+web/dist/
+web/.vite/
+web/*.local
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Runtime secrets / local config (never commit TURN keys or host keys)
+config.json
+*.key
+*.pem
+.env
+.env.*

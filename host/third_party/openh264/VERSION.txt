@@ -1,0 +1,8 @@
+OpenH264 Version: v2.7.0
+Source Release: https://github.com/cisco/openh264/releases/tag/v2.7.0
+Binary URL: https://ciscobinary.openh264.org/openh264-2.7.0-win64.dll.bz2
+SHA256 URL: https://ciscobinary.openh264.org/openh264-2.7.0-win64.dll.signed.sha256.txt
+File: openh264-2.7.0-win64.dll
+Size: 975352 bytes
+SHA256: 0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288
+License: http://www.openh264.org/BINARY_LICENSE.txt
