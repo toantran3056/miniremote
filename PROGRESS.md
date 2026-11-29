@@ -1,8 +1,8 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** **Phase 6.1 — Sửa Jitter Buffer > 1s, Cache Encoder, Preset 60fps, Fix xoay iOS & Tinh gọn UI** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
-- **Phase tiếp theo:** Phase 7 — Clipboard & truyền file (chưa bắt đầu)
+- **Phase hiện tại:** **Việc 0 (Độ nhạy Trackpad đều 2 chiều) + Phase 7 — Clipboard & Truyền file** — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase tiếp theo:** Phase 8 — Windows Service & Secure Desktop (chưa bắt đầu)
 
 ---
 
@@ -122,3 +122,19 @@
 - `go test -v ./...`: **PASS** cả 8 package (thêm `TestSparseFrameRTPTimestampDuration`).
 - `npm.cmd test` (Vitest): **PASS** (19/19 tests, thêm test preset 60fps, `suggestDeviceName`, `formatUnixTimestamp`).
 - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` PWA).
+
+---
+
+## Việc 0 & Phase 7 — Trackpad đều 2 chiều, Clipboard & Truyền file (2026-11-29)
+- **Việc 0 (Độ nhạy Trackpad đồng đều 2 trục):** Dùng 1 hệ số chung theo pixel Host cho cả X và Y trong `web/src/input/touch.ts` (giống nhau cả ở dọc và ngang), thêm thanh **Độ nhạy chuột (`0.5×–3.0×`)** trong Cài đặt và menu nhanh trên màn điều khiển.
+- **Clipboard 2 chiều (`host/internal/clipboard/`, `web/src/ui/clipboard-panel.tsx`):**
+  - Host theo dõi `AddClipboardFormatListener` (`CF_UNICODETEXT`, tối đa 1 MB, chống vòng lặp 2.5s), gửi `{t:"clip", text}` qua `ctl` (không log nội dung).
+  - Controller trên Windows Chromium tự ghi/đọc khi focus; trên iPhone/Android hiện thông báo 1 chạm **"Máy tính vừa copy văn bản" + "Sao chép"** và nút **📋** gửi clipboard (có ô dán thủ công dự phòng); lưu 5 mục gần nhất mỗi chiều chỉ trong RAM.
+- **Truyền file streaming (`host/internal/files/`, `web/src/features/files.ts`, `web/src/features/transfer-controller.ts`, `web/src/ui/files-panel.tsx`):**
+  - DataChannel riêng cho từng file (`file-<id>`, `fget-<id>`), tối đa 2 file song song, chunk 64 KB (hoặc 16 KB theo SCTP `maxMessageSize`), backpressure 4 MB / 1 MB, SHA-256 streaming (`Sha256Stream`) không nạp cả file vào RAM.
+  - Upload lưu vào `%USERPROFILE%\Downloads\MiniRemote\` qua file `.part` → kiểm SHA-256 → đổi tên (chống trùng `" (1)"`, `" (2)"`) + thông báo tray + menu **Mở thư mục tải về**; sai hash / huỷ / mất mạng tự xoá `.part`.
+  - Download: duyệt thư mục Host trong vùng gốc cho phép (Desktop, Documents, Downloads, Pictures, Videos + ổ đĩa cố định), chặn path traversal & symlink ra ngoài; Windows dùng `showSaveFilePicker`, iOS dùng OPFS + Share Sheet (cảnh báo > 200 MB), có pacing ưu tiên video + công tắc **Ưu tiên truyền file**.
+- **Kiểm tra tự động:**
+  - `go test -v ./...`: **PASS** cả 10 package (gồm `clipboard`, `files` với `TestTwoPeer200MBBidirectionalTransfer` truyền 200 MB hai chiều & xác minh SHA-256).
+  - `npm.cmd test` (Vitest): **PASS** (24/24 tests: trackpad đồng đều 2 chiều, streaming SHA-256, chunking + backpressure, save strategy).
+  - `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist` PWA).

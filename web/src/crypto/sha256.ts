@@ -99,3 +99,119 @@ export function sha256(msg: Uint8Array): Uint8Array {
   outView.setUint32(28, h7, false);
   return out;
 }
+
+/**
+ * Incremental streaming SHA-256 hasher (zero full-file RAM buffering for multi-GB transfers).
+ */
+export class Sha256Stream {
+  private h0 = 0x6a09e667;
+  private h1 = 0xbb67ae85;
+  private h2 = 0x3c6ef372;
+  private h3 = 0xa54ff53a;
+  private h4 = 0x510e527f;
+  private h5 = 0x9b05688c;
+  private h6 = 0x1f83d9ab;
+  private h7 = 0x5be0cd19;
+  private readonly buf = new Uint8Array(64);
+  private readonly view = new DataView(this.buf.buffer);
+  private readonly w = new Uint32Array(64);
+  private bufLen = 0;
+  private totalBytes = 0;
+
+  update(chunk: Uint8Array): void {
+    this.totalBytes += chunk.length;
+    let off = 0;
+    if (this.bufLen > 0) {
+      const take = Math.min(64 - this.bufLen, chunk.length);
+      this.buf.set(chunk.subarray(0, take), this.bufLen);
+      this.bufLen += take;
+      off += take;
+      if (this.bufLen === 64) {
+        this.compress(this.view, 0);
+        this.bufLen = 0;
+      }
+    }
+    if (chunk.length - off >= 64) {
+      const cv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      while (chunk.length - off >= 64) {
+        this.compress(cv, off);
+        off += 64;
+      }
+    }
+    if (off < chunk.length) {
+      this.buf.set(chunk.subarray(off), 0);
+      this.bufLen = chunk.length - off;
+    }
+  }
+
+  digestHex(): string {
+    const bitLen = this.totalBytes * 8;
+    this.buf[this.bufLen++] = 0x80;
+    if (this.bufLen > 56) {
+      this.buf.fill(0, this.bufLen, 64);
+      this.compress(this.view, 0);
+      this.bufLen = 0;
+    }
+    this.buf.fill(0, this.bufLen, 56);
+    this.view.setUint32(56, Math.floor(bitLen / 0x100000000), false);
+    this.view.setUint32(60, bitLen >>> 0, false);
+    this.compress(this.view, 0);
+
+    const words = [this.h0, this.h1, this.h2, this.h3, this.h4, this.h5, this.h6, this.h7];
+    return words.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
+  }
+
+  private compress(v: DataView, offset: number): void {
+    const w = this.w;
+    for (let i = 0; i < 16; i++) {
+      w[i] = v.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = this.h0;
+    let b = this.h1;
+    let c = this.h2;
+    let d = this.h3;
+    let e = this.h4;
+    let f = this.h5;
+    let g = this.h6;
+    let h = this.h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    this.h0 = (this.h0 + a) >>> 0;
+    this.h1 = (this.h1 + b) >>> 0;
+    this.h2 = (this.h2 + c) >>> 0;
+    this.h3 = (this.h3 + d) >>> 0;
+    this.h4 = (this.h4 + e) >>> 0;
+    this.h5 = (this.h5 + f) >>> 0;
+    this.h6 = (this.h6 + g) >>> 0;
+    this.h7 = (this.h7 + h) >>> 0;
+  }
+}

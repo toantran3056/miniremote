@@ -25,6 +25,7 @@ export interface TouchCallbacks {
  */
 export class TouchGestureController {
   mode: TouchMode = 'trackpad';
+  sensitivity = 1.2;
   cursorX = 32768;
   cursorY = 32768;
   zoom = 1;
@@ -57,6 +58,10 @@ export class TouchGestureController {
     this.cb = cb;
     this.nowFn = cb.now ?? (() => Date.now());
     this.mode = initialMode;
+  }
+
+  setSensitivity(val: number): void {
+    this.sensitivity = Math.max(0.5, Math.min(3.0, Number.isFinite(val) ? val : 1.2));
   }
 
   setMode(mode: TouchMode): void {
@@ -195,12 +200,16 @@ export class TouchGestureController {
 
       if (this.mode === 'trackpad') {
         const speed = Math.hypot(dx, dy);
-        const accel = 1.0 + Math.min(speed * 0.04, 1.8);
-        const scaleX = 65535 / Math.max(320, stageRect.width);
-        const scaleY = 65535 / Math.max(240, stageRect.height);
-        this.cursorX = Math.max(0, Math.min(65535, Math.round(this.cursorX + dx * accel * scaleX)));
-        this.cursorY = Math.max(0, Math.min(65535, Math.round(this.cursorY + dy * accel * scaleY)));
-        this.cb.onMove(this.cursorX, this.cursorY);
+        const accel = 1.0 + Math.min(speed * 0.035, 1.6);
+        // Isotropic Host-pixel scaling: identical sensitivity on X and Y, independent of portrait vs landscape
+        const hostW = Math.max(320, videoW || 1920);
+        const hostH = Math.max(240, videoH || 1080);
+        const hostPxPerTouchPx = 3.0 * this.sensitivity * accel;
+        const dNormX = ((dx * hostPxPerTouchPx) / hostW) * 65535;
+        const dNormY = ((dy * hostPxPerTouchPx) / hostH) * 65535;
+        this.cursorX = Math.max(0, Math.min(65535, this.cursorX + dNormX));
+        this.cursorY = Math.max(0, Math.min(65535, this.cursorY + dNormY));
+        this.cb.onMove(Math.round(this.cursorX), Math.round(this.cursorY));
       } else if (this.mode === 'direct' && !this.longPressTriggered) {
         if (!this.isDraggingLeft && this.movedDist > 10) {
           this.isDraggingLeft = true;

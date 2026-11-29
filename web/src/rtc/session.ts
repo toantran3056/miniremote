@@ -103,6 +103,9 @@ export interface RtcClientOptions {
   onNotice?: (msg: string) => void;
   onInvited?: (res: InviteResult) => void;
   onPeersList?: (data: { selfPub: string; peers: RemoteTrustedPeer[] }) => void;
+  onClipboard?: (text: string) => void;
+  onLsResult?: (res: { reqId: string; path: string; entries?: unknown[]; error?: string }) => void;
+  onFileControl?: (msg: Record<string, unknown>) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -325,6 +328,30 @@ export class RtcClient {
 
   renamePeer(pub: string, name: string): void {
     this.sendCtl({ t: 'peer_rename', pub, name });
+  }
+
+  sendClipboard(text: string): void {
+    if (!text || text.length > 1024 * 1024) return;
+    this.sendCtl({ t: 'clip', text });
+  }
+
+  listDir(path: string, reqId: string): void {
+    this.sendCtl({ t: 'ls', path, reqId });
+  }
+
+  setFilePriority(enabled: boolean): void {
+    this.sendCtl({ t: 'fprio', enabled });
+  }
+
+  createDataChannel(label: string): RTCDataChannel | null {
+    if (!this.pc) return null;
+    const dc = this.pc.createDataChannel(label, { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    return dc;
+  }
+
+  getMaxMessageSize(): number {
+    return this.pc?.sctp?.maxMessageSize ?? 65536;
   }
 
   formatDiagLog(extraLogs: string[] = []): string {
@@ -825,6 +852,26 @@ export class RtcClient {
           selfPub: String(msg.selfPub ?? ''),
           peers: Array.isArray(msg.peers) ? (msg.peers as RemoteTrustedPeer[]) : [],
         });
+        break;
+      case 'clip':
+        if (typeof msg.text === 'string') {
+          this.opts.onClipboard?.(msg.text);
+        }
+        break;
+      case 'ls_res':
+        this.opts.onLsResult?.({
+          reqId: String(msg.reqId ?? ''),
+          path: String(msg.path ?? ''),
+          entries: Array.isArray(msg.entries) ? msg.entries : undefined,
+          error: msg.error ? String(msg.error) : undefined,
+        });
+        break;
+      case 'fready':
+      case 'fack':
+      case 'fstart':
+      case 'fend':
+      case 'ferror':
+        this.opts.onFileControl?.(msg);
         break;
       case 'bw_up_ready':
         this.bwUpReadyResolve?.();

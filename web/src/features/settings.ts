@@ -2,7 +2,7 @@ import { DEFAULT_MQTT_BROKERS, DEFAULT_NOSTR_RELAYS } from '../signal/defaults';
 import type { Lang } from './i18n';
 import { isQualityPreset, type QualityPreset } from './quality';
 
-export const APP_VERSION = '0.6.1';
+export const APP_VERSION = '0.7.0';
 
 export type DefaultTouchPref = 'auto' | 'trackpad' | 'direct';
 
@@ -10,6 +10,7 @@ export interface AppSettings {
   nostrRelays: string[];
   mqttBrokers: string[];
   defaultTouchMode: DefaultTouchPref;
+  trackpadSensitivity: number;
   lang: Lang;
   qualityPreset: QualityPreset;
   showTouchDebug: boolean;
@@ -22,6 +23,7 @@ export function defaultSettings(): AppSettings {
     nostrRelays: [...DEFAULT_NOSTR_RELAYS],
     mqttBrokers: [...DEFAULT_MQTT_BROKERS],
     defaultTouchMode: 'auto',
+    trackpadSensitivity: 1.2,
     lang: 'vi',
     qualityPreset: 'auto',
     showTouchDebug: false,
@@ -49,6 +51,13 @@ export function loadSettings(): AppSettings {
         parsed.defaultTouchMode === 'direct'
           ? parsed.defaultTouchMode
           : base.defaultTouchMode,
+      trackpadSensitivity:
+        typeof parsed.trackpadSensitivity === 'number' &&
+        Number.isFinite(parsed.trackpadSensitivity) &&
+        parsed.trackpadSensitivity >= 0.5 &&
+        parsed.trackpadSensitivity <= 3.0
+          ? parsed.trackpadSensitivity
+          : base.trackpadSensitivity,
       lang: parsed.lang === 'en' ? 'en' : 'vi',
       qualityPreset: isQualityPreset(parsed.qualityPreset) ? parsed.qualityPreset : base.qualityPreset,
       showTouchDebug: Boolean(parsed.showTouchDebug),

@@ -2,15 +2,19 @@ import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DeviceIdentity } from '../crypto/identity';
 import { type SavedHost, saveHost } from '../crypto/store';
+import type { HostDirEntry, TransferItem } from '../features/files';
 import { t } from '../features/i18n';
 import { clampFabPosition, getSafeAreaInsets, getViewportSize } from '../features/layout';
-import { WakeLockManager } from '../features/pwa';
+import { isIOSDevice, WakeLockManager } from '../features/pwa';
 import { QUALITY_OPTIONS, type QualityPreset, resolveEffectiveQuality } from '../features/quality';
 import type { AppSettings } from '../features/settings';
+import { FileTransferController } from '../features/transfer-controller';
 import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
 import { attachMobileIme } from '../input/ime';
 import { type SimpleTouch, TouchGestureController, type TouchMode } from '../input/touch';
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
+import { ClipboardPanel } from './clipboard-panel';
+import { FilesPanel } from './files-panel';
 
 interface LatencyStats {
   current: number | null;
@@ -108,6 +112,7 @@ export interface ViewerScreenProps {
   host: SavedHost;
   settings: AppSettings;
   onChangeQuality: (preset: QualityPreset) => void;
+  onChangeSensitivity?: (val: number) => void;
   onBack: () => void;
 }
 
@@ -116,13 +121,38 @@ export function ViewerScreen({
   host,
   settings,
   onChangeQuality,
+  onChangeSensitivity,
   onBack,
 }: ViewerScreenProps) {
   const [rtcState, setRtcState] = useState<RtcStateSnapshot | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
   const [quality, setQuality] = useState<QualityPreset>(host.qualityPreset ?? settings.qualityPreset);
+  const [sensitivity, setSensitivity] = useState<number>(settings.trackpadSensitivity);
   const [toastMsg, setToastMsg] = useState('');
+
+  // Phase 7A: Clipboard state (in-memory only, max 5 items each direction)
+  const [clipPanelOpen, setClipPanelOpen] = useState(false);
+  const [clipFromHost, setClipFromHost] = useState<string[]>([]);
+  const [clipToHost, setClipToHost] = useState<string[]>([]);
+  const [clipToastText, setClipToastText] = useState<string | null>(null);
+  const lastLocalClipRef = useRef('');
+
+  // Phase 7B: File Transfer state
+  const [filesPanelOpen, setFilesPanelOpen] = useState(false);
+  const [transfers, setTransfers] = useState<TransferItem[]>([]);
+  const [prioritizeFile, setPrioritizeFile] = useState(false);
+  const [dirPath, setDirPath] = useState('');
+  const [dirEntries, setDirEntries] = useState<HostDirEntry[]>([]);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirError, setDirError] = useState('');
+  const fileCtrlRef = useRef<FileTransferController | null>(null);
+  if (!fileCtrlRef.current) {
+    fileCtrlRef.current = new FileTransferController(
+      () => rtcRef.current,
+      (items) => setTransfers(items),
+    );
+  }
   const [touchDebug, setTouchDebug] = useState<{
     x: number;
     y: number;
@@ -220,8 +250,37 @@ export function ViewerScreen({
         }
       },
       onNotice: (msg) => showToast(msg),
+      onClipboard: (text) => {
+        setClipFromHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+        lastLocalClipRef.current = text;
+        const mobile = isIOSDevice() || /Android/i.test(navigator.userAgent);
+        if (!mobile && document.hasFocus() && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).then(
+            () => showToast('Đã đồng bộ clipboard từ máy Windows'),
+            () => setClipToastText(text),
+          );
+        } else {
+          setClipToastText(text);
+        }
+      },
+      onLsResult: (res) => {
+        setDirLoading(false);
+        if (res.error) {
+          setDirError(res.error);
+        } else {
+          setDirError('');
+          setDirPath(res.path);
+          setDirEntries((res.entries as HostDirEntry[] | undefined) ?? []);
+        }
+      },
+      onFileControl: (msg) => {
+        fileCtrlRef.current?.handleControlMessage(msg);
+      },
       onStateChange: (st) => {
         setRtcState(st);
+        if (st.ctlState === 'closed' && rtcStateRef.current?.ctlState === 'open') {
+          fileCtrlRef.current?.abortAllOnDisconnect();
+        }
         if (st.ctlState === 'open') {
           setReconnecting(false);
           const eff = resolveEffectiveQuality(qualityRef.current);
@@ -384,6 +443,31 @@ export function ViewerScreen({
       setVirtualCursor((v) => ({ ...v, visible: false }));
     }
   }, [touchMode]);
+
+  useEffect(() => {
+    touchCtrlRef.current?.setSensitivity(sensitivity);
+  }, [sensitivity]);
+
+  // Phase 7A: Desktop auto-send clipboard on window focus if changed
+  useEffect(() => {
+    const mobile = isIOSDevice() || /Android/i.test(navigator.userAgent);
+    if (mobile) return;
+    const onFocus = async () => {
+      if (rtcStateRef.current?.ctlState !== 'open' || !navigator.clipboard?.readText) return;
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text && text !== lastLocalClipRef.current) {
+          lastLocalClipRef.current = text;
+          rtcRef.current?.sendClipboard(text);
+          setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+        }
+      } catch {
+        // Permission not granted; user can use Clipboard button
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
 
   // Desktop keyboard capture & focus release
   useEffect(() => {
@@ -744,11 +828,20 @@ export function ViewerScreen({
         />
       )}
 
-      {/* Video Stage */}
+      {/* Video Stage (supports desktop drag-and-drop file upload) */}
       <div
         ref={stageRef}
         style={styles.stage}
         onContextMenu={(e) => e.preventDefault()}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          const fl = e.dataTransfer?.files;
+          if (fl && fl.length > 0) {
+            fileCtrlRef.current?.enqueueUploads(fl);
+            setFilesPanelOpen(true);
+          }
+        }}
         onPointerMove={onPointerMove}
         onPointerDown={onPointerDown}
         onPointerUp={onPointerUp}
@@ -839,6 +932,101 @@ export function ViewerScreen({
       {/* Toast */}
       {toastMsg && <div style={styles.toast}>{toastMsg}</div>}
 
+      {/* Mobile 1-tap clipboard copy toast (Phase 7A) */}
+      {clipToastText !== null && (
+        <div style={styles.clipToast}>
+          <span style={{ fontSize: '0.82rem' }}>Máy tính vừa copy văn bản</span>
+          <button
+            type="button"
+            style={styles.clipToastBtn}
+            onClick={async () => {
+              const txt = clipToastText;
+              setClipToastText(null);
+              try {
+                await navigator.clipboard.writeText(txt);
+                showToast('Đã sao chép vào thiết bị');
+              } catch {
+                setClipPanelOpen(true);
+              }
+            }}
+          >
+            Sao chép
+          </button>
+          <button
+            type="button"
+            style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+            onClick={() => setClipToastText(null)}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Clipboard Panel (Phase 7A) */}
+      {clipPanelOpen && (
+        <ClipboardPanel
+          fromHost={clipFromHost}
+          toHost={clipToHost}
+          onSendText={(text) => {
+            lastLocalClipRef.current = text;
+            rtcRef.current?.sendClipboard(text);
+            setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+          }}
+          onCopyLocal={async (text) => {
+            try {
+              await navigator.clipboard.writeText(text);
+              showToast('Đã sao chép vào thiết bị');
+            } catch {
+              showToast('Không tự sao chép được');
+            }
+          }}
+          onClose={() => setClipPanelOpen(false)}
+        />
+      )}
+
+      {/* Files Panel (Phase 7B) */}
+      {filesPanelOpen && (
+        <FilesPanel
+          transfers={transfers}
+          prioritizeFile={prioritizeFile}
+          dirPath={dirPath}
+          dirEntries={dirEntries}
+          dirLoading={dirLoading}
+          dirError={dirError}
+          onTogglePriority={(en) => {
+            setPrioritizeFile(en);
+            rtcRef.current?.setFilePriority(en);
+          }}
+          onBrowse={(p) => {
+            setDirLoading(true);
+            setDirError('');
+            rtcRef.current?.listDir(p, `ls-${Date.now()}`);
+          }}
+          onUploadFiles={(fl) => fileCtrlRef.current?.enqueueUploads(fl)}
+          onDownloadFiles={(entries) => void fileCtrlRef.current?.enqueueDownloads(entries)}
+          onCancelTransfer={(id) => fileCtrlRef.current?.cancel(id)}
+          onShareOrSave={async (item) => {
+            if (!item.readyFile) return;
+            const nav = navigator as Navigator & { canShare?: (data: { files: File[] }) => boolean };
+            if (nav.share && (!nav.canShare || nav.canShare({ files: [item.readyFile] }))) {
+              try {
+                await nav.share({ files: [item.readyFile], title: item.name });
+                return;
+              } catch {
+                // fallback to anchor download
+              }
+            }
+            const url = URL.createObjectURL(item.readyFile);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = item.name;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+          }}
+          onClose={() => setFilesPanelOpen(false)}
+        />
+      )}
+
       {/* Quality Selector Popover */}
       {qualityMenuOpen && (
         <div style={styles.qualityBackdrop} onClick={() => setQualityMenuOpen(false)}>
@@ -868,6 +1056,25 @@ export function ViewerScreen({
                 </button>
               );
             })}
+            <div style={{ borderTop: '1px solid #334155', marginTop: 6, paddingTop: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', marginBottom: 4 }}>
+                <span>Độ nhạy chuột (Pad)</span>
+                <strong>{sensitivity.toFixed(1)}×</strong>
+              </div>
+              <input
+                type="range"
+                min="0.5"
+                max="3.0"
+                step="0.1"
+                value={sensitivity}
+                onInput={(e) => {
+                  const v = Number((e.target as HTMLInputElement).value);
+                  setSensitivity(v);
+                  onChangeSensitivity?.(v);
+                }}
+                style={{ width: '100%' }}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -950,6 +1157,24 @@ export function ViewerScreen({
                 title="Bàn phím"
               >
                 ⌨
+              </button>
+
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: clipPanelOpen ? '#0284c7' : '#334155' }}
+                onClick={() => setClipPanelOpen((v) => !v)}
+                title="Clipboard"
+              >
+                📋
+              </button>
+
+              <button
+                type="button"
+                style={{ ...styles.tbBtn, background: filesPanelOpen ? '#0284c7' : '#334155' }}
+                onClick={() => setFilesPanelOpen((v) => !v)}
+                title="Truyền tệp"
+              >
+                📁
               </button>
 
               <button
@@ -1362,6 +1587,32 @@ const styles: Record<string, Record<string, string | number>> = {
     zIndex: 50,
     whiteSpace: 'nowrap',
     pointerEvents: 'none',
+  },
+  clipToast: {
+    position: 'fixed',
+    bottom: 'calc(env(safe-area-inset-bottom, 0px) + 18px)',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    background: 'rgba(15, 23, 42, 0.96)',
+    border: '1px solid #38bdf8',
+    color: '#f8fafc',
+    padding: '8px 12px',
+    borderRadius: 999,
+    zIndex: 1150,
+    whiteSpace: 'nowrap',
+  },
+  clipToastBtn: {
+    padding: '5px 10px',
+    borderRadius: 999,
+    border: 'none',
+    background: '#2563eb',
+    color: '#fff',
+    fontWeight: 700,
+    fontSize: '0.8rem',
+    cursor: 'pointer',
   },
   qualityBackdrop: {
     position: 'fixed',

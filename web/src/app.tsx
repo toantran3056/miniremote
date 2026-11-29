@@ -145,6 +145,7 @@ export function App() {
         host={activeHost}
         settings={settings}
         onChangeQuality={(preset: QualityPreset) => updateSettings({ ...settings, qualityPreset: preset })}
+        onChangeSensitivity={(val: number) => updateSettings({ ...settings, trackpadSensitivity: val })}
         onBack={() => {
           setActiveHost(null);
           void refreshHosts();

@@ -145,4 +145,46 @@ describe('TouchGestureController state machine', () => {
     ]);
     vi.useRealTimers();
   });
+
+  it('trackpad: isotropic sensitivity produces identical Host pixel travel on X and Y in portrait and landscape', () => {
+    const portrait = { left: 0, top: 0, width: 390, height: 844 };
+    const landscape = { left: 0, top: 0, width: 844, height: 390 };
+    const hostW = 1920;
+    const hostH = 1080;
+
+    const measureHostPx = (stageRect: typeof portrait, dx: number, dy: number, sens = 1.5) => {
+      let lastX = 32768;
+      let lastY = 32768;
+      const ctrl = new TouchGestureController(
+        {
+          onMove: (x, y) => {
+            lastX = x;
+            lastY = y;
+          },
+          onButton: () => {},
+          onWheel: () => {},
+          onZoomPan: () => {},
+        },
+        'trackpad',
+      );
+      ctrl.setSensitivity(sens);
+      ctrl.onStart([{ id: 1, clientX: 100, clientY: 100 }], stageRect, hostW, hostH);
+      ctrl.onMove([{ id: 1, clientX: 100 + dx, clientY: 100 + dy }], stageRect, hostW, hostH);
+      ctrl.onEnd([]);
+      return {
+        pxX: ((lastX - 32768) / 65535) * hostW,
+        pxY: ((lastY - 32768) / 65535) * hostH,
+      };
+    };
+
+    const pX = measureHostPx(portrait, 40, 0).pxX;
+    const pY = measureHostPx(portrait, 0, 40).pxY;
+    const lX = measureHostPx(landscape, 40, 0).pxX;
+    const lY = measureHostPx(landscape, 0, 40).pxY;
+
+    expect(Math.abs(pX - pY)).toBeLessThan(2);
+    expect(Math.abs(lX - lY)).toBeLessThan(2);
+    expect(Math.abs(pX - lX)).toBeLessThan(2);
+    expect(Math.abs(pY - lY)).toBeLessThan(2);
+  });
 });

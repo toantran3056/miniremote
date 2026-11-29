@@ -168,3 +168,16 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Đổi thành 5 mức: `Siêu nhanh (540p60)`, `Nhanh (720p60)` (mặc định điện thoại), `Cân bằng (900p45)`, `Nét (1080p30)`, `Tự động` (chọn theo kích thước màn hình), lưu riêng cho từng máy trong IndexedDB. Giảm DXGI grab timeout xuống `8ms` khi target ≥ 45 fps.
 4. **Chống lệch điểm chạm sau xoay trên iPhone PWA:**
    - Khoá `body.mr-viewing` (`position: fixed; inset: 0; height: 100dvh; overflow: hidden`), gọi `window.scrollTo(0, 0)` sau xoay, portal thanh lệnh & nút `☰` trực tiếp ra `document.body` (không nằm trong phần tử có `transform`/`filter`), và bổ sung chế độ debug **"Hiện điểm chạm"** trong `Cài đặt › Nâng cao`.
+
+---
+
+## 2026-11-29 — Quyết định Việc 0 & Phase 7 (Trackpad đồng đều, Clipboard & Truyền tệp)
+
+1. **Độ nhạy Trackpad đồng đều 2 trục theo pixel Host (`web/src/input/touch.ts`):**
+   - Trước đây chia `dx/stageRect.width` và `dy/stageRect.height` khiến khi cầm điện thoại dọc, rê dọc chậm gần 4× rê ngang.
+   - Đã chuyển sang dùng 1 hệ số chung theo pixel màn hình Host (`hostPxPerTouchPx = 3.0 * sensitivity * accel`), quy đổi độc lập sang `0..65535` theo `videoW`/`videoH`. Kết quả giống hệt nhau trên cả trục X/Y và ở cả dọc lẫn ngang; thêm thanh độ nhạy `0.5×–3.0×` lưu theo thiết bị.
+2. **Truyền tệp qua DataChannel riêng cho từng file (`file-<id>`, `fget-<id>`) + giới hạn iOS:**
+   - Controller mở DataChannel ordered/reliable riêng cho mỗi lần truyền (không cần renegotiate SDP, không chặn `ctl`/`mouse`), tối đa 2 tệp đồng thời, phần còn lại xếp hàng.
+   - **Giới hạn dung lượng trên iOS Safari / PWA:** OPFS (`navigator.storage.getDirectory()`) cho phép ghi stream từng chunk mà không giữ nguyên tệp trong RAM, nhưng khi kết thúc để mở Share Sheet (`navigator.share({ files: [File] })`) iOS vẫn phải truyền handle tệp cho extension chia sẻ và WebKit giới hạn quota/bộ nhớ thực tế khoảng ~200–300 MB. Do đó Controller cảnh báo người dùng trước khi tải tệp `> 200 MB` trên iOS/iPadOS; trên Windows Chromium dùng `showSaveFilePicker` ghi stream trực tiếp ra đĩa (hỗ trợ 2 GB+).
+3. **Ưu tiên video khi truyền tệp:**
+   - Khi FPS mã hoá video tụt > 30% so với FPS chụp, Host tự chèn pacing nhỏ (`8 ms`/chunk) cho luồng gửi tệp để hình ảnh vẫn mượt; người dùng có thể bật công tắc **"Ưu tiên truyền file"** (`{t:"fprio", enabled:true}`) để tắt giới hạn này.

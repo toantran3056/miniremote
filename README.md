@@ -15,7 +15,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 
 ## Quản lý Host (Khay hệ thống)
 Khi `mrhost.exe run-console` đang chạy, biểu tượng **MiniRemote** xuất hiện ở khay hệ thống (System Tray) góc dưới phải Windows:
-- Bấm chuột phải/trái để mở **Trang quản lý local** (`127.0.0.1`, bảo vệ bằng token): tạo mã QR ghép nối mới, đổi tên máy, xem/thu hồi thiết bị tin cậy (ngắt ngay nếu đang kết nối) và xem nhật ký phiên.
+- Bấm chuột phải/trái để mở **Trang quản lý local** (`127.0.0.1`, bảo vệ bằng token): tạo mã QR ghép nối mới, đổi tên máy, xem/thu hồi thiết bị tin cậy (ngắt ngay nếu đang kết nối), mở thư mục tải về (`Downloads\MiniRemote\`) và xem nhật ký phiên.
 
 ## Cài app điều khiển (PWA)
 Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:

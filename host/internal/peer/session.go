@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"miniremote/host/internal/config"
+	"miniremote/host/internal/files"
 	"miniremote/host/internal/input"
 )
 
@@ -83,9 +85,12 @@ type Callbacks struct {
 	OnQuality       func(preset string)
 	OnInvite        func(peerPub string) (code string, exp int64, qrSvg string, err error)
 	OnPeersList     func() []config.TrustedPeer
-	OnPeerRevoke    func(actorPub, targetPub string) error
-	OnPeerRename    func(targetPub, newName string) error
-	OnClosed        func(sessionID string)
+	OnPeerRevoke          func(actorPub, targetPub string) error
+	OnPeerRename          func(targetPub, newName string) error
+	OnClipboardFromRemote func(text string)
+	OnFileReceived        func(savedName, fullPath string)
+	FileDownloadDir       string
+	OnClosed              func(sessionID string)
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -119,6 +124,15 @@ type Session struct {
 
 	// Backpressure wake channel for Host -> Controller download test
 	bufLowCh chan struct{}
+
+	// Phase 7 file transfer state
+	fileMu           sync.Mutex
+	fileReceivers    map[string]*files.Receiver
+	fileCancels      map[string]context.CancelFunc
+	fileDownChans    map[string]*webrtc.DataChannel
+	fileDownPending  map[string]string // id -> validated file path waiting for fget-<id> DC
+	filePriority     atomic.Bool
+	videoUnderTarget atomic.Bool
 
 	stopStats chan struct{}
 }
@@ -154,9 +168,13 @@ func NewSession(
 		inputCtrl:   input.NewController(nil),
 		cb:          cb,
 		logger:      logger,
-		expectedFPs: make(map[string]bool),
-		bufLowCh:    make(chan struct{}, 1),
-		stopStats:   make(chan struct{}),
+		expectedFPs:     make(map[string]bool),
+		bufLowCh:        make(chan struct{}, 1),
+		fileReceivers:   make(map[string]*files.Receiver),
+		fileCancels:     make(map[string]context.CancelFunc),
+		fileDownChans:   make(map[string]*webrtc.DataChannel),
+		fileDownPending: make(map[string]string),
+		stopStats:       make(chan struct{}),
 	}
 
 	s.wireHandlers()
@@ -200,11 +218,15 @@ func (s *Session) wireHandlers() {
 	s.pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		label := dc.Label()
 		s.logger.Info("DataChannel received", "session", s.ID, "label", label)
-		switch label {
-		case "ctl":
+		switch {
+		case label == "ctl":
 			s.setupCtlChannel(dc)
-		case "mouse":
+		case label == "mouse":
 			s.setupMouseChannel(dc)
+		case strings.HasPrefix(label, "file-"):
+			s.setupFileUploadChannel(strings.TrimPrefix(label, "file-"), dc)
+		case strings.HasPrefix(label, "fget-"):
+			s.setupFileDownloadChannel(strings.TrimPrefix(label, "fget-"), dc)
 		}
 	})
 }
@@ -299,9 +321,15 @@ func (s *Session) handleCtlText(raw []byte) {
 		Code   string   `json:"code"`
 		S      string   `json:"s"`
 		Keys   []string `json:"keys"`
-		Preset string   `json:"preset"`
-		Pub    string   `json:"pub"`
-		Name   string   `json:"name"`
+		Preset  string   `json:"preset"`
+		Pub     string   `json:"pub"`
+		Name    string   `json:"name"`
+		Text    string   `json:"text"`
+		Path    string   `json:"path"`
+		ReqID   string   `json:"reqId"`
+		Size    int64    `json:"size"`
+		SHA256  string   `json:"sha256"`
+		Enabled bool     `json:"enabled"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -387,6 +415,31 @@ func (s *Session) handleCtlText(raw []byte) {
 				})
 			}
 		}
+	case "clip":
+		if s.cb.OnClipboardFromRemote != nil && len(msg.Text) <= 1024*1024 {
+			s.cb.OnClipboardFromRemote(msg.Text)
+		}
+	case "ls":
+		entries, err := files.ListDir(msg.Path, files.AllowedRoots())
+		if err != nil {
+			s.sendCtlJSON(map[string]any{"t": "ls_res", "reqId": msg.ReqID, "path": msg.Path, "error": err.Error()})
+		} else {
+			s.sendCtlJSON(map[string]any{"t": "ls_res", "reqId": msg.ReqID, "path": msg.Path, "entries": entries})
+		}
+	case "fstart":
+		idStr, _ := msg.ID.(string)
+		s.handleFileUploadStart(idStr, msg.Name, msg.Size)
+	case "fend":
+		idStr, _ := msg.ID.(string)
+		s.handleFileUploadEnd(idStr, msg.SHA256)
+	case "fget":
+		idStr, _ := msg.ID.(string)
+		s.handleFileDownloadRequest(idStr, msg.Path)
+	case "fcancel":
+		idStr, _ := msg.ID.(string)
+		s.handleFileCancel(idStr)
+	case "fprio":
+		s.filePriority.Store(msg.Enabled)
 	case "bw_up_start":
 		s.mu.Lock()
 		s.bwUpID = fmt.Sprint(msg.ID)
@@ -662,6 +715,7 @@ func (s *Session) Close() {
 	if s.inputCtrl != nil {
 		s.inputCtrl.ReleaseAll()
 	}
+	s.abortAllFileTransfers()
 	close(s.stopStats)
 	_ = s.pc.Close()
 	if s.cb.OnClosed != nil {
@@ -753,4 +807,215 @@ func (s *Session) SendHostStats(st HostPipelineStats) {
 		"width":     st.Width,
 		"height":    st.Height,
 	})
+}
+
+// SendClipboard forwards a Host clipboard text update to the connected Controller.
+func (s *Session) SendClipboard(text string) {
+	if len(text) == 0 || len(text) > 1024*1024 {
+		return
+	}
+	s.sendCtlJSON(map[string]any{
+		"t":    "clip",
+		"text": text,
+	})
+}
+
+// SetVideoCongested informs the file sender when video FPS has dropped >30% below target.
+func (s *Session) SetVideoCongested(congested bool) {
+	s.videoUnderTarget.Store(congested)
+}
+
+func (s *Session) downloadDir() string {
+	if s.cb.FileDownloadDir != "" {
+		return s.cb.FileDownloadDir
+	}
+	return files.DefaultDownloadDir()
+}
+
+func (s *Session) handleFileUploadStart(idHex, name string, size int64) {
+	rec, err := files.NewReceiver(s.downloadDir(), idHex, name, size)
+	if err != nil {
+		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		return
+	}
+	s.fileMu.Lock()
+	if old, ok := s.fileReceivers[idHex]; ok {
+		old.Abort()
+	}
+	s.fileReceivers[idHex] = rec
+	s.fileMu.Unlock()
+	s.sendCtlJSON(map[string]any{"t": "fready", "id": idHex, "ok": true})
+}
+
+func (s *Session) setupFileUploadChannel(idHex string, dc *webrtc.DataChannel) {
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString {
+			return
+		}
+		_, seq, payload, err := files.DecodeChunkFrame(msg.Data)
+		if err != nil {
+			s.handleFileCancel(idHex)
+			s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+			return
+		}
+		s.fileMu.Lock()
+		rec := s.fileReceivers[idHex]
+		s.fileMu.Unlock()
+		if rec == nil {
+			return
+		}
+		if err := rec.WriteChunk(seq, payload); err != nil {
+			s.handleFileCancel(idHex)
+			s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		}
+	})
+	dc.OnClose(func() {
+		// If channel closes before fend finished, delete incomplete .part file
+		s.fileMu.Lock()
+		rec, exists := s.fileReceivers[idHex]
+		if exists {
+			delete(s.fileReceivers, idHex)
+		}
+		s.fileMu.Unlock()
+		if exists && rec != nil {
+			rec.Abort()
+		}
+	})
+}
+
+func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string) {
+	s.fileMu.Lock()
+	rec, ok := s.fileReceivers[idHex]
+	if ok {
+		delete(s.fileReceivers, idHex)
+	}
+	s.fileMu.Unlock()
+	if !ok || rec == nil {
+		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": "transfer not found"})
+		return
+	}
+	if err := rec.Finish(expectedSHA256); err != nil {
+		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		return
+	}
+	s.sendCtlJSON(map[string]any{"t": "fack", "id": idHex, "ok": true, "savedName": rec.FinalName})
+	if s.cb.OnFileReceived != nil {
+		s.cb.OnFileReceived(rec.FinalName, rec.FinalPath)
+	}
+}
+
+func (s *Session) handleFileDownloadRequest(idHex, rawPath string) {
+	validPath, err := files.ValidatePath(rawPath, files.AllowedRoots())
+	if err != nil {
+		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		return
+	}
+	info, err := os.Stat(validPath)
+	if err != nil || info.IsDir() {
+		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": "không đọc được tệp"})
+		return
+	}
+
+	s.sendCtlJSON(map[string]any{
+		"t":    "fstart",
+		"id":   idHex,
+		"name": info.Name(),
+		"size": info.Size(),
+		"dir":  "down",
+	})
+
+	s.fileMu.Lock()
+	dc, hasDC := s.fileDownChans[idHex]
+	if !hasDC {
+		s.fileDownPending[idHex] = validPath
+		s.fileMu.Unlock()
+		return
+	}
+	delete(s.fileDownChans, idHex)
+	s.fileMu.Unlock()
+
+	go s.streamFileDownload(idHex, validPath, dc)
+}
+
+func (s *Session) setupFileDownloadChannel(idHex string, dc *webrtc.DataChannel) {
+	dc.OnOpen(func() {
+		s.fileMu.Lock()
+		pendingPath, hasPath := s.fileDownPending[idHex]
+		if hasPath {
+			delete(s.fileDownPending, idHex)
+			s.fileMu.Unlock()
+			go s.streamFileDownload(idHex, pendingPath, dc)
+			return
+		}
+		s.fileDownChans[idHex] = dc
+		s.fileMu.Unlock()
+	})
+	dc.OnClose(func() {
+		s.handleFileCancel(idHex)
+	})
+}
+
+func (s *Session) streamFileDownload(idHex, filePath string, dc *webrtc.DataChannel) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.fileMu.Lock()
+	s.fileCancels[idHex] = cancel
+	s.fileMu.Unlock()
+	defer func() {
+		cancel()
+		s.fileMu.Lock()
+		delete(s.fileCancels, idHex)
+		s.fileMu.Unlock()
+	}()
+
+	var maxMsg uint32
+	if sctp := s.pc.SCTP(); sctp != nil {
+		maxMsg = sctp.GetCapabilities().MaxMessageSize
+	}
+	chunkSize := files.ChooseChunkSize(maxMsg)
+
+	paceFn := func() time.Duration {
+		if s.videoUnderTarget.Load() && !s.filePriority.Load() {
+			return 8 * time.Millisecond
+		}
+		return 0
+	}
+
+	shaHex, err := files.SendFileOverDataChannel(ctx, dc, filePath, idHex, chunkSize, paceFn)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		}
+		return
+	}
+	s.sendCtlJSON(map[string]any{"t": "fend", "id": idHex, "sha256": shaHex})
+}
+
+func (s *Session) handleFileCancel(idHex string) {
+	s.fileMu.Lock()
+	if rec, ok := s.fileReceivers[idHex]; ok {
+		delete(s.fileReceivers, idHex)
+		rec.Abort()
+	}
+	if cancel, ok := s.fileCancels[idHex]; ok {
+		delete(s.fileCancels, idHex)
+		cancel()
+	}
+	delete(s.fileDownPending, idHex)
+	delete(s.fileDownChans, idHex)
+	s.fileMu.Unlock()
+}
+
+func (s *Session) abortAllFileTransfers() {
+	s.fileMu.Lock()
+	for id, rec := range s.fileReceivers {
+		rec.Abort()
+		delete(s.fileReceivers, id)
+	}
+	for id, cancel := range s.fileCancels {
+		cancel()
+		delete(s.fileCancels, id)
+	}
+	s.fileDownPending = make(map[string]string)
+	s.fileDownChans = make(map[string]*webrtc.DataChannel)
+	s.fileMu.Unlock()
 }

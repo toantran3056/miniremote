@@ -88,6 +88,20 @@ export function SettingsScreen({
           <option value="trackpad">{t(settings.lang, 'touchPad')}</option>
           <option value="direct">{t(settings.lang, 'touchDirect')}</option>
         </select>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 12, fontSize: '0.86rem' }}>
+          <span>{settings.lang === 'en' ? 'Trackpad sensitivity' : 'Độ nhạy chuột (Pad)'}</span>
+          <strong>{settings.trackpadSensitivity.toFixed(1)}×</strong>
+        </div>
+        <input
+          type="range"
+          min="0.5"
+          max="3.0"
+          step="0.1"
+          value={settings.trackpadSensitivity}
+          onInput={(e) => patch({ trackpadSensitivity: Number((e.target as HTMLInputElement).value) })}
+          style={{ width: '100%', marginTop: 6 }}
+        />
       </div>
 
       {/* Default Quality */}

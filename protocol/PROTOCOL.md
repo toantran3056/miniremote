@@ -186,23 +186,27 @@ Tổng 5 bytes, Big-Endian:
 
 ---
 
-## 8. Truyền File (Kênh `file` + điều khiển trên `ctl`)
+## 8. Truyền File (Kênh riêng `file-<id>` / `fget-<id>` + điều khiển trên `ctl`)
 
 ### 8.1 Khung điều khiển (JSON trên kênh `ctl`)
-- Bắt đầu gửi: `{"t":"fstart","id":"<16B base64url>","name":"report.pdf","size":1048576,"sha256":"<optional hex>"}`
-- Kết thúc gửi: `{"t":"fend","id":"...","sha256":"<64 hex chars>"}`
-- Huỷ truyền: `{"t":"fcancel","id":"...","reason":"user"}`
+- Upload (Controller → Host):
+  - Bắt đầu: `{"t":"fstart","id":"<32 hex chars = 16B>","name":"report.pdf","size":1048576}` → Host trả `{"t":"fready","id":"...","ok":true}`
+  - Dữ liệu: Controller mở DataChannel riêng `file-<id>` (ordered, reliable) và gửi các khung binary.
+  - Kết thúc: `{"t":"fend","id":"...","sha256":"<64 hex chars>"}` → Host kiểm SHA-256, đổi tên `.part` sang tên cuối và trả `{"t":"fack","id":"...","ok":true,"savedName":"..."}` (hoặc `{"t":"ferror","id":"...","msg":"..."}` và xoá `.part`).
+- Download (Host → Controller):
+  - Controller mở DataChannel riêng `fget-<id>` và gửi `{"t":"fget","id":"...","path":"..."}` → Host trả `{"t":"fstart","id":"...","name":"...","size":...,"dir":"down"}`, stream khung binary qua `fget-<id>`, xong gửi `{"t":"fend","id":"...","sha256":"..."}`.
+- Huỷ truyền: `{"t":"fcancel","id":"..."}` (xoá file `.part` dở dang).
+- Ưu tiên truyền file: `{"t":"fprio","enabled":true|false}` (mặc định `false`: tự giảm tốc file nếu FPS video tụt > 30%).
 - Duyệt thư mục Host:
-  - Yêu cầu: `{"t":"ls","reqId":"...","path":""}` (rỗng = thư mục mặc định trong `%USERPROFILE%`)
-  - Phản hồi: `{"t":"lsres","reqId":"...","path":"...","entries":[{"name":"...","isDir":false,"size":123,"mtime":1732860000}]}`
-- Yêu cầu Host gửi file về Controller: `{"t":"fget","path":"..."}`
+  - Yêu cầu: `{"t":"ls","reqId":"...","path":""}` (rỗng = danh sách thư mục gốc cho phép: Desktop, Documents, Downloads, Pictures, Videos + ổ đĩa cố định).
+  - Phản hồi: `{"t":"ls_res","reqId":"...","path":"...","entries":[{"name":"...","path":"...","isDir":false,"size":123,"modTime":1732860000}]}`
 
-### 8.2 Khung dữ liệu (Binary trên kênh `file`)
-Mỗi chunk tối đa 64 KB payload, Big-Endian:
+### 8.2 Khung dữ liệu (Binary trên `file-<id>` / `fget-<id>`)
+Mỗi chunk 64 KB nếu SCTP `maxMessageSize` cho phép (ngược lại 16 KB), Big-Endian:
 ```
 [0..15]  16 bytes  transfer id (raw 16 bytes)
 [16..19] u32       seq (0, 1, 2, ...)
 [20..]   bytes     chunk data (<= 65536 bytes)
 ```
 - **Backpressure**: dừng gửi khi `bufferedAmount > 4 MB`, tiếp tục khi `bufferedamountlow` (ngưỡng `1 MB`).
-- **Bảo mật đường dẫn**: Host giới hạn `ls` và `fget` trong `%USERPROFILE%`, chặn path traversal (`..`). File nhận được lưu vào `%USERPROFILE%\Downloads\MiniRemote\` dưới quyền user đang đăng nhập.
+- **Bảo mật đường dẫn**: Host chuẩn hoá đường dẫn, chặn `..` và chặn symlink/junction trỏ ra ngoài vùng gốc cho phép, không bao giờ thực thi tệp. File nhận lưu vào `%USERPROFILE%\Downloads\MiniRemote\`.

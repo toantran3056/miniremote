@@ -20,8 +20,10 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"miniremote/host/internal/capture"
+	"miniremote/host/internal/clipboard"
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/encode"
+	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
 	"miniremote/host/internal/localui"
 	"miniremote/host/internal/netmap"
@@ -30,7 +32,7 @@ import (
 	"miniremote/host/internal/tray"
 )
 
-const appVersion = "0.6.0-dev"
+const appVersion = "0.7.0-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -470,6 +472,11 @@ func runConsole(args []string) {
 				}
 				return ""
 			},
+			DownloadsDir: func() string {
+				d := files.DefaultDownloadDir()
+				_ = os.MkdirAll(d, 0o755)
+				return d
+			},
 			LogsDir:      func() string { return config.LogsDir(*dataDir) },
 			ActiveDevice: activeDeviceName,
 			OnDisconnect: disconnectAll,
@@ -477,6 +484,20 @@ func runConsole(args []string) {
 		})
 		defer trayIcon.Close()
 	}
+
+	// Phase 7A: Start Windows clipboard listener (loop-guarded, never logs contents)
+	clipWatcher := clipboard.StartWatcher(func(text string) {
+		sessMu.Lock()
+		list := make([]*peer.Session, 0, len(sessions))
+		for _, s := range sessions {
+			list = append(list, s)
+		}
+		sessMu.Unlock()
+		for _, s := range list {
+			s.SendClipboard(text)
+		}
+	})
+	defer clipWatcher.Close()
 
 	fmt.Println("============================================================")
 	fmt.Printf("MiniRemote Host — %s\n", modeLabel)
@@ -716,6 +737,7 @@ func runConsole(args []string) {
 						func(st peer.HostPipelineStats) {
 							if sess != nil {
 								sess.SendHostStats(st)
+								sess.SetVideoCongested(st.CapFPS >= 15 && st.EncFPS < int(float64(st.CapFPS)*0.7))
 							}
 						},
 						logger,
@@ -799,6 +821,16 @@ func runConsole(args []string) {
 							trustedStore.Rename(targetPub, newName)
 							return nil
 						},
+						OnClipboardFromRemote: func(text string) {
+							_ = clipWatcher.WriteFromRemote(text)
+						},
+						OnFileReceived: func(savedName, _ string) {
+							logger.Info("file received from controller", "file", savedName)
+							if trayIcon != nil {
+								trayIcon.NotifyFileReceived(savedName)
+							}
+						},
+						FileDownloadDir: files.DefaultDownloadDir(),
 						OnClosed: func(sid string) {
 							if streamer != nil {
 								streamer.Stop()
