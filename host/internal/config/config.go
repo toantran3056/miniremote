@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +38,7 @@ type SignalConfig struct {
 type NetworkConfig struct {
 	STUNServers      []string `json:"stunServers,omitempty"`
 	IgnoreInterfaces []string `json:"ignoreInterfaces,omitempty"`
+	ICEPort          int      `json:"icePort,omitempty"`
 }
 
 type TURNProviderConfig struct {
@@ -120,6 +123,9 @@ func LoadConfig(dir string) (*Config, error) {
 	if loaded.Network.IgnoreInterfaces != nil {
 		cfg.Network.IgnoreInterfaces = loaded.Network.IgnoreInterfaces
 	}
+	if loaded.Network.ICEPort >= 40000 && loaded.Network.ICEPort <= 60000 {
+		cfg.Network.ICEPort = loaded.Network.ICEPort
+	}
 	if loaded.TURN.MonthlyBudgetMB > 0 {
 		cfg.TURN.MonthlyBudgetMB = loaded.TURN.MonthlyBudgetMB
 	}
@@ -154,4 +160,38 @@ func EnsureDataDir(dir string) error {
 	}
 	_ = os.Remove(testFile)
 	return nil
+}
+
+// EnsureICEPort returns cfg.Network.ICEPort if already in 40000..60000;
+// otherwise picks a random port in [40000, 60000], persists it into config.json
+// without clobbering existing fields, and returns it.
+func EnsureICEPort(dir string, cfg *Config) (int, error) {
+	if cfg.Network.ICEPort >= 40000 && cfg.Network.ICEPort <= 60000 {
+		return cfg.Network.ICEPort, nil
+	}
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	port := 40000 + int(binary.BigEndian.Uint16(b[:])%20001)
+	cfg.Network.ICEPort = port
+
+	// Merge into existing config.json (or create a minimal one) without losing user TURN settings.
+	p := ConfigPath(dir)
+	doc := make(map[string]any)
+	if raw, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	netObj, _ := doc["network"].(map[string]any)
+	if netObj == nil {
+		netObj = make(map[string]any)
+	}
+	netObj["icePort"] = port
+	doc["network"] = netObj
+
+	if out, err := json.MarshalIndent(doc, "", "  "); err == nil {
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(p, out, 0o600)
+	}
+	return port, nil
 }

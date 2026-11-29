@@ -11,6 +11,8 @@ import (
 
 	"github.com/pion/stun/v3"
 	pionturn "github.com/pion/turn/v4"
+
+	"miniremote/host/internal/netmap"
 )
 
 // STUNProbeResult reports the mapped public address from one STUN server.
@@ -40,7 +42,11 @@ func ProbeSTUN(ctx context.Context, stunURLs []string) NATSummary {
 	}
 
 	summary.IPv4Results = probeSTUNFamily(ctx, "udp4", "0.0.0.0:0", stunURLs)
-	summary.IPv6Results = probeSTUNFamily(ctx, "udp6", "[::]:0", stunURLs)
+	if netmap.HasGlobalIPv6() {
+		summary.IPv6Results = probeSTUNFamily(ctx, "udp6", "[::]:0", stunURLs)
+	} else {
+		summary.IPv6Status = "Host không có IPv6 global, bỏ qua"
+	}
 
 	// Estimate IPv4 NAT type from successful results
 	var okV4 []STUNProbeResult

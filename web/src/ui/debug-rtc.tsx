@@ -17,8 +17,11 @@ import {
   saveHost,
 } from '../crypto/store';
 import {
+  getSavedRelayPolicy,
+  type RelayPolicy,
   RtcClient,
   type RtcStateSnapshot,
+  setSavedRelayPolicy,
   type SpeedTestResult,
 } from '../rtc/session';
 import {
@@ -29,12 +32,14 @@ import {
 } from '../signal/defaults';
 import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
+import { RelayConsentModal } from './relay-modal';
 
 function DebugRtcApp() {
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
   const [hosts, setHosts] = useState<SavedHost[]>([]);
   const [selectedHostPub, setSelectedHostPub] = useState<string>('');
   const [forceRelay, setForceRelay] = useState(false);
+  const [relayPolicy, setRelayPolicy] = useState<RelayPolicy>(() => getSavedRelayPolicy());
 
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -65,10 +70,8 @@ function DebugRtcApp() {
         setIdentity(id);
         const list = await listSavedHosts();
         setHosts(list);
-        if (list.length > 0) {
-          setSelectedHostPub(list[0].hostSignPub);
-        }
-        addLog(`Đã tải Identity lưu trong IndexedDB (${list.length} Host đã ghép nối).`);
+        if (list.length > 0) setSelectedHostPub(list[0].hostSignPub);
+        addLog(`Đã tải Identity từ IndexedDB (${list.length} Host đã ghép nối).`);
       } catch (e) {
         setErrorMsg(`Lỗi IndexedDB: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -80,7 +83,6 @@ function DebugRtcApp() {
       }
     };
     document.addEventListener('visibilitychange', onVis);
-
     return () => {
       document.removeEventListener('visibilitychange', onVis);
       clientRef.current?.stop();
@@ -89,6 +91,11 @@ function DebugRtcApp() {
   }, []);
 
   const selectedHost = hosts.find((h) => h.hostSignPub === selectedHostPub) ?? null;
+
+  const updateRelayPolicy = (p: RelayPolicy) => {
+    setRelayPolicy(p);
+    setSavedRelayPolicy(p);
+  };
 
   const pairNewHost = async (rawCode?: string) => {
     if (!identity) return;
@@ -132,7 +139,6 @@ function DebugRtcApp() {
         if (err) setErrorMsg(err);
         resolve();
       };
-
       const timeout = setTimeout(() => {
         finish('Hết thời gian chờ phản hồi ghép nối (15s). Kiểm tra mrhost.exe đang chạy.');
       }, 15_000);
@@ -235,6 +241,8 @@ function DebugRtcApp() {
       identity,
       host: selectedHost,
       forceRelay,
+      relayPolicy,
+      wantVideo: false,
       onStateChange: (st) => setRtcState(st),
       onLog: (line) => addLog(line),
     });
@@ -263,14 +271,12 @@ function DebugRtcApp() {
   const runSpeedTest = async () => {
     const client = clientRef.current;
     if (!client || rtcState?.ctlState !== 'open') return;
-
     if (rtcState.isRelay) {
       const ok = confirm(
         'Kết nối hiện đang đi qua TURN relay! Đo tốc độ 20 MB mỗi chiều sẽ tiêu tốn ~40 MB hạn mức TURN tháng này. Bạn vẫn muốn tiếp tục?',
       );
       if (!ok) return;
     }
-
     setSpeedBusy(true);
     setSpeedResult(null);
     setSpeedProgress('Đang chuẩn bị...');
@@ -290,15 +296,28 @@ function DebugRtcApp() {
 
   const copyLogs = async () => {
     const summary = [
-      `=== MiniRemote Phase 2 RTC Debug ===`,
+      `=== MiniRemote Phase 2.1 RTC Debug ===`,
       `Host: ${selectedHost?.name ?? '-'} (${selectedHost?.hostId ?? '-'})`,
-      `Force TURN: ${forceRelay}`,
+      `Relay Policy: ${relayPolicy} | Force TURN: ${forceRelay}`,
       `States: sig=${rtcState?.signalingState} ice=${rtcState?.iceState} dtls=${rtcState?.dtlsState} ctl=${rtcState?.ctlState} mouse=${rtcState?.mouseState}`,
-      `Candidate Pair: ${JSON.stringify(rtcState?.candidatePair ?? null)}`,
+      `Active Pair: ${JSON.stringify(rtcState?.candidatePair ?? null)}`,
       `Timings(ms): ${JSON.stringify(rtcState?.timings ?? null)}`,
       `DC RTT(ms): ${rtcState?.dcRttMs ?? '-'}`,
       `TURN Usage: ${JSON.stringify(rtcState?.turnUsage ?? null)}`,
       `Speed: ${JSON.stringify(speedResult ?? null)}`,
+      `--- Local Candidates (${rtcState?.localCandidates.length ?? 0}) ---`,
+      ...(rtcState?.localCandidates ?? []).map(
+        (c) => `  [local] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+      ),
+      `--- Remote Candidates (${rtcState?.remoteCandidates.length ?? 0}) ---`,
+      ...(rtcState?.remoteCandidates ?? []).map(
+        (c) => `  [remote] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+      ),
+      `--- All Candidate Pairs (${rtcState?.candidatePairs.length ?? 0}) ---`,
+      ...(rtcState?.candidatePairs ?? []).map(
+        (p) =>
+          `  ${p.selected ? '*' : ' '} ${p.localLabel} <-> ${p.remoteLabel} | state=${p.state} nom=${p.nominated} req=${p.requestsSent} resp=${p.responsesReceived} rtt=${p.rttMs ?? '-'}ms`,
+      ),
       `--- Logs ---`,
       ...[...logs].reverse(),
     ].join('\n');
@@ -316,12 +335,32 @@ function DebugRtcApp() {
 
   return (
     <div style={styles.page}>
+      {rtcState?.relayPrompt && (
+        <RelayConsentModal
+          prompt={rtcState.relayPrompt}
+          onApprove={() => clientRef.current?.approveRelay()}
+          onCancel={() => {
+            clientRef.current?.cancelRelay();
+            setConnected(false);
+          }}
+        />
+      )}
+
       <header style={styles.header}>
-        <h1 style={{ margin: 0, fontSize: '1.25rem' }}>MiniRemote — Debug WebRTC (Phase 2)</h1>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <h1 style={{ margin: 0, fontSize: '1.25rem' }}>MiniRemote — Debug WebRTC</h1>
+          {rtcState?.isRelay && rtcState.ctlState === 'open' && (
+            <span style={styles.relayBadge}>Đang qua trung gian</span>
+          )}
+        </div>
         <div style={styles.sub}>
           Controller ID: <code>{identity?.hostId ?? '...'}</code> ·{' '}
+          <a href="./viewer.html" style={{ color: '#60a5fa' }}>
+            Xem màn hình (Phase 3)
+          </a>{' '}
+          ·{' '}
           <a href="./debug-signal.html" style={{ color: '#60a5fa' }}>
-            Debug Signaling (Phase 1)
+            Debug Signaling
           </a>
         </div>
       </header>
@@ -334,8 +373,27 @@ function DebugRtcApp() {
         </div>
       )}
 
+      {rtcState?.cancelledDirect && (
+        <div style={styles.bannerWarn}>
+          <span>Đã huỷ. Không kết nối trực tiếp được từ mạng hiện tại. </span>
+          <button
+            style={{ ...styles.btnPrimary, padding: '6px 12px', marginLeft: 8 }}
+            onClick={() => {
+              setConnected(true);
+              clientRef.current?.retryDirect();
+            }}
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
+
       <section style={styles.card}>
-        <h2 style={styles.h2}>1. Host đã ghép nối (lưu trong IndexedDB)</h2>
+        <h2 style={styles.h2}>1. Host đã ghép nối & Cài đặt trung gian</h2>
+        <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginBottom: 8 }}>
+          Dữ liệu ghép nối được lưu riêng cho từng trình duyệt.
+        </div>
+
         {hosts.length > 0 ? (
           <>
             <select
@@ -351,14 +409,28 @@ function DebugRtcApp() {
             </select>
 
             <div style={styles.row}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.9rem' }}>
+              <label style={{ fontSize: '0.88rem' }}>
+                Máy chủ trung gian:{' '}
+                <select
+                  style={{ ...styles.select, width: 'auto', padding: '6px 8px', marginLeft: 4 }}
+                  value={relayPolicy}
+                  disabled={connected}
+                  onChange={(e) => updateRelayPolicy((e.target as HTMLSelectElement).value as RelayPolicy)}
+                >
+                  <option value="ask">Hỏi mỗi lần (mặc định)</option>
+                  <option value="always">Luôn cho phép</option>
+                  <option value="never">Không bao giờ</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.88rem' }}>
                 <input
                   type="checkbox"
                   checked={forceRelay}
                   disabled={connected}
                   onChange={(e) => setForceRelay((e.target as HTMLInputElement).checked)}
                 />
-                Buộc TURN (<code>iceTransportPolicy: relay</code>)
+                Buộc TURN
               </label>
             </div>
 
@@ -379,7 +451,7 @@ function DebugRtcApp() {
           </>
         ) : (
           <div style={{ color: '#94a3b8', fontSize: '0.9rem' }}>
-            Chưa có Host nào. Hãy ghép nối một lần bên dưới (lần sau tải lại trang không cần quét lại).
+            Chưa có Host nào. Hãy ghép nối một lần bên dưới.
           </div>
         )}
 
@@ -460,7 +532,7 @@ function DebugRtcApp() {
             <strong>Candidate Pair đang dùng:</strong>{' '}
             {pair ? (
               <span style={{ color: pair.isRelay ? '#f59e0b' : '#22c55e', fontWeight: 700 }}>
-                {pair.localType} ↔ {pair.remoteType} {pair.isRelay ? '(RELAY / TURN)' : '(P2P TRỰC TIẾP)'}
+                {pair.localType} ↔ {pair.remoteType} {pair.isRelay ? '(QUA TRUNG GIAN)' : '(TRỰC TIẾP P2P)'}
               </span>
             ) : (
               <span style={{ color: '#94a3b8' }}>chưa chọn</span>
@@ -480,18 +552,71 @@ function DebugRtcApp() {
         </div>
 
         <div style={{ ...styles.infoBox, marginTop: 8 }}>
-          <strong>Thời gian thiết lập (ms từ lúc bấm Kết nối):</strong>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 4 }}>
-            <span>Signaling: <strong>{rtcState?.timings.signalingMs ?? '-'} ms</strong></span>
-            <span>ICE: <strong>{rtcState?.timings.iceMs ?? '-'} ms</strong></span>
-            <span>DTLS: <strong>{rtcState?.timings.dtlsMs ?? '-'} ms</strong></span>
-            <span>DC Open: <strong>{rtcState?.timings.dcMs ?? '-'} ms</strong></span>
+          <strong>Thời gian thiết lập (ms):</strong>
+          <div style={{ marginTop: 4, lineHeight: 1.6 }}>
+            Signaling: <strong>{rtcState?.timings.signalingMs ?? '-'} ms</strong>
+            {' | '}ICE: <strong>{rtcState?.timings.iceMs ?? '-'} ms</strong>
+            {' | '}DTLS: <strong>{rtcState?.timings.dtlsMs ?? '-'} ms</strong>
+            {' | '}DC Open: <strong>{rtcState?.timings.dcMs ?? '-'} ms</strong>
           </div>
         </div>
       </section>
 
       <section style={styles.card}>
-        <h2 style={styles.h2}>3. Đo tốc độ DataChannel (20 MB mỗi chiều)</h2>
+        <h2 style={styles.h2}>3. Chẩn đoán ICE (Candidates & Pairs)</h2>
+        <div style={{ overflowX: 'auto', marginBottom: 10 }}>
+          <table style={styles.table}>
+            <thead>
+              <tr>
+                <th style={styles.th}>Bên</th>
+                <th style={styles.th}>Loại</th>
+                <th style={styles.th}>Giao thức</th>
+                <th style={styles.th}>Địa chỉ : Cổng</th>
+                <th style={styles.th}>IP</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...(rtcState?.localCandidates ?? []), ...(rtcState?.remoteCandidates ?? [])].map((c) => (
+                <tr key={c.id}>
+                  <td style={styles.td}>{c.side}</td>
+                  <td style={styles.td}><code>{c.candidateType}</code></td>
+                  <td style={styles.td}>{c.protocol}{c.relayProtocol ? `/${c.relayProtocol}` : ''}</td>
+                  <td style={styles.td}><code>{c.address}:{c.port}</code></td>
+                  <td style={styles.td}>{c.ipVersion}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{ overflowX: 'auto' }}>
+          <table style={styles.table}>
+            <thead>
+              <tr>
+                <th style={styles.th}>Local ↔ Remote</th>
+                <th style={styles.th}>State</th>
+                <th style={styles.th}>Nom</th>
+                <th style={styles.th}>Req / Resp</th>
+                <th style={styles.th}>RTT</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(rtcState?.candidatePairs ?? []).map((p) => (
+                <tr key={p.id} style={p.selected ? { background: '#172554' } : undefined}>
+                  <td style={styles.td}><code>{p.localLabel} ↔ {p.remoteLabel}</code></td>
+                  <td style={styles.td}>{p.state}</td>
+                  <td style={styles.td}>{p.nominated ? 'YES' : 'no'}</td>
+                  <td style={styles.td}>{p.requestsSent} / {p.responsesReceived}</td>
+                  <td style={styles.td}>{p.rttMs !== null ? `${p.rttMs} ms` : '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section style={styles.card}>
+        <h2 style={styles.h2}>4. Đo tốc độ DataChannel (20 MB mỗi chiều)</h2>
         <div style={styles.row}>
           <button
             style={styles.btnPrimary}
@@ -518,7 +643,7 @@ function DebugRtcApp() {
 
       <section style={styles.card}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-          <h2 style={{ ...styles.h2, margin: 0 }}>4. Nhật ký (Log)</h2>
+          <h2 style={{ ...styles.h2, margin: 0 }}>5. Nhật ký (Log)</h2>
           <button style={styles.btn} onClick={() => void copyLogs()}>
             {copiedLog ? 'Đã copy!' : 'Copy toàn bộ log'}
           </button>
@@ -536,12 +661,20 @@ const styles: Record<string, Record<string, string | number>> = {
     color: '#e2e8f0',
     minHeight: '100vh',
     padding: 16,
-    maxWidth: 820,
+    maxWidth: 860,
     margin: '0 auto',
     boxSizing: 'border-box',
   },
   header: { marginBottom: 14 },
   sub: { fontSize: '0.85rem', color: '#94a3b8', marginTop: 4 },
+  relayBadge: {
+    background: '#d97706',
+    color: '#fff',
+    fontSize: '0.78rem',
+    fontWeight: 700,
+    padding: '3px 8px',
+    borderRadius: 6,
+  },
   card: {
     background: '#1e293b',
     borderRadius: 10,
@@ -557,7 +690,7 @@ const styles: Record<string, Record<string, string | number>> = {
     background: '#0f172a',
     color: '#f8fafc',
     border: '1px solid #475569',
-    fontSize: '0.92rem',
+    fontSize: '0.9rem',
   },
   textarea: {
     width: '100%',
@@ -570,7 +703,7 @@ const styles: Record<string, Record<string, string | number>> = {
     fontFamily: 'monospace',
     fontSize: '0.84rem',
   },
-  row: { display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10, alignItems: 'center' },
+  row: { display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 10, alignItems: 'center' },
   btnPrimary: {
     background: '#2563eb',
     color: '#fff',
@@ -622,6 +755,9 @@ const styles: Record<string, Record<string, string | number>> = {
     flexDirection: 'column',
     gap: 4,
   },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' },
+  th: { textAlign: 'left', borderBottom: '1px solid #334155', padding: '5px 6px', color: '#94a3b8' },
+  td: { borderBottom: '1px solid #0f172a', padding: '5px 6px', verticalAlign: 'top' },
   error: {
     marginTop: 10,
     padding: 10,

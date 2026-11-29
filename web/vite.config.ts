@@ -9,6 +9,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(import.meta.dirname, 'index.html'),
+        viewer: resolve(import.meta.dirname, 'viewer.html'),
         debugSignal: resolve(import.meta.dirname, 'debug-signal.html'),
         debugRtc: resolve(import.meta.dirname, 'debug-rtc.html'),
       },

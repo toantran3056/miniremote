@@ -51,3 +51,18 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 3. **Lưu Identity lâu dài (Phase 2)**:
    - Host lưu tại `%ProgramData%\MiniRemote\` (`identity.json`, `trusted.json`, `config.json`, `usage.json`) dưới dạng JSON thường (Phase 6 sẽ bọc DPAPI).
    - Controller lưu trong IndexedDB (`miniremote-v1`, object stores `identity` và `hosts`).
+
+---
+
+## 2026-11-29 — Định hướng dự án & Phase 2.1 + Phase 3
+
+### Nguyên tắc cốt lõi (áp dụng cho toàn bộ dự án)
+1. **"Bật là chạy"**: Người dùng không phải cấu hình gì trên máy tính, modem hay router (không yêu cầu bật IPv6, mở port, đổi DNS hay chỉnh modem). Mọi tối ưu mạng đều tự động; nếu không khả dụng thì bỏ qua im lặng. `diag` chỉ dùng để chẩn đoán.
+2. **Không dùng máy chủ trung gian (TURN) nếu chưa được phép**: Mặc định chỉ kết nối trực tiếp (P2P). Host không cấp TURN credential và không bật TURN trong Pion trừ khi Controller gửi `caps.allowRelay: true` sau khi người dùng đồng ý (hoặc chọn "Luôn cho phép" trong Cài đặt).
+
+### Quyết định kỹ thuật Phase 2.1 & Phase 3
+1. **UPnP / NAT-PMP tự động (`host/internal/netmap/`)**: Tối ưu tự động tuỳ chọn, hoàn toàn đúng `PLAN.md §1` (chỉ cấm *bắt buộc* UPnP). Host dùng 1 cổng UDP cố định (chọn ngẫu nhiên một lần trong `40000..60000` qua Pion `ICEUDPMux`), thử map qua UPnP-IGDv2 → UPnP-IGDv1 → NAT-PMP, gia hạn mỗi 20 phút, gỡ khi thoát; chỉ công bố candidate `srflx` (`SetNAT1To1IPs`) nếu IP ngoài là IPv4 public thật (loại RFC1918 và CGNAT `100.64/10`).
+2. **Capture màn hình bằng C/cgo (`host/internal/capture/`)**: Dùng DXGI Desktop Duplication (MinGW `d3d11.h` / `dxgi1_2.h`) copy sang staging texture đọc theo `RowPitch`, xử lý `DXGI_ERROR_ACCESS_LOST`, tự fallback sang GDI BitBlt khi DXGI không dùng được, vẽ con trỏ chuột bằng `GetCursorInfo` + `DrawIconEx`, bật `PER_MONITOR_AWARE_V2`.
+3. **Chuyển màu BGRA → I420 + Scale bằng C (`-O2`) & Buffer Pool**: Benchmark 1080p đạt **~3.4 ms/frame** (mục tiêu < 8 ms/frame).
+4. **OpenH264 Encoder (`host/internal/encode/`)**: `SCREEN_CONTENT_REAL_TIME`, `RC_BITRATE_MODE`, 1 spatial/temporal layer, Constrained Baseline (`PRO_BASELINE`, CAVLC), không B-frame, single slice, `bEnableFrameSkip=true`, Annex-B kèm SPS/PPS ở mọi IDR. P2P mặc định 1080p30 ~2.5 Mbps; khi qua trung gian tự áp preset "Tiết kiệm" 720p20 ~600 kbps. Màn hình đứng yên không encode/gửi (bitrate gần 0).
+5. **Đo độ trễ thật không cần đồng bộ đồng hồ**: Controller gửi `{"t":"lmark","ts":uint32}` mỗi 500ms; Host vẽ mã khối đen/trắng 40-bit (ô 8×8 px, sync `1010` + 32-bit `ts` + 4-bit checksum) trực tiếp lên mặt phẳng Y của I420 tại góc `(8, 8)` (đảm bảo toạ độ cố định kể cả khi scale xuống 720p); Controller đọc bằng canvas và tính `now - ts`.

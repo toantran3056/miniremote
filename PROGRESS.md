@@ -1,66 +1,46 @@
 # PROGRESS.md — Tiến độ dự án MiniRemote
 
 ## Trạng thái hiện tại
-- **Phase hiện tại:** Phase 2 — Kết nối WebRTC P2P + TURN (**CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**)
-- **Phase tiếp theo:** Phase 3 — Stream màn hình (chưa bắt đầu)
+- **Phase hiện tại:** Phase 2.1 (Ưu tiên P2P / UPnP / Hỏi trước khi dùng TURN) + Phase 3 (Stream màn hình) — **CHỜ NGƯỜI DÙNG TEST THỦ CÔNG & XÁC NHẬN**
+- **Phase tiếp theo:** Phase 4 — Điều khiển chuột, bàn phím, cảm ứng (chưa bắt đầu)
 
 ---
 
 ## Phiên bản công cụ môi trường
-| Công cụ | Phiên bản | Đường dẫn / Ghi chú |
-|---|---|---|
-| Git | `2.55.0.windows.5` | `C:\Program Files\Git\cmd\git.exe` |
-| Go | `go1.27.4 windows/amd64` | `C:\Program Files\Go\bin\go.exe` |
-| Node.js / npm | `v22.13.1` / `10.9.2` | Dùng `npm.cmd` trong script PowerShell |
-| MinGW-w64 (GCC) | `16.2.0` (`x86_64-ucrt-posix-seh`, WinLibs r3) | Dùng cho cgo |
-| Inno Setup | `6.7.3` | `ISCC.exe` |
-
-## Thư viện chính
-- **Cisco OpenH264 `v2.7.0`**: tải tự động từ Cisco bởi `tools/build.ps1` + xác minh SHA-256 (`0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288`), không commit DLL vào Git.
-- **Go**: `github.com/pion/webrtc/v4 v4.2.29`, `github.com/pion/ice/v4 v4.4.9`, `github.com/pion/stun/v3 v3.1.7`, `github.com/pion/turn/v4 v4.1.4`, `golang.org/x/crypto v0.59.0`, `github.com/nbd-wtf/go-nostr v0.52.3`, `github.com/eclipse/paho.mqtt.golang v1.5.2`.
-- **Web**: `preact ^11.2.0`, `tweetnacl ^1.0.3`, `nostr-tools ^2.26.1`, `mqtt ^5.16.1`, `qr-scanner ^1.4.2`, `vitest ^5.1.2`.
+| Công cụ | Phiên bản |
+|---|---|
+| Git | `2.55.0.windows.5` |
+| Go | `go1.27.4 windows/amd64` |
+| Node.js / npm | `v22.13.1` / `10.9.2` |
+| MinGW-w64 (GCC) | `16.2.0` (`x86_64-ucrt-posix-seh`, WinLibs r3) |
+| Inno Setup | `6.7.3` |
 
 ---
 
 ## Chi tiết theo từng Phase
 
-### Phase 0: Môi trường và khung dự án — [ĐÃ XÁC NHẬN] (2026-11-29)
-- Cài toolchain, dựng khung dự án, test cgo OpenH264 v2.7.0, viết `PROTOCOL.md`, `tools/build.ps1`.
+### Phase 0, 1, 2 — [ĐÃ HOÀN THÀNH]
+- Phase 0: Môi trường, khung dự án, OpenH264 v2.7.0 cgo.
+- Phase 1: Signaling Nostr + MQTT không server, test vector chéo Go ↔ TS, `debug-signal.html`, GitHub Pages CI (đã test Wi-Fi ↔ 4G đạt).
+- Phase 2: Identity bền vững (`%ProgramData%\MiniRemote` + IndexedDB), WebRTC Pion v4, TURN Metered.ca + bộ đếm hạn mức 500 MB/tháng, `debug-rtc.html`, `diag --rtc`, gỡ OpenH264 DLL khỏi Git.
 
-### Phase 1: Signaling không server — [ĐÃ XÁC NHẬN] (2026-11-29)
-- Crypto & test vector chéo Go ↔ TS, transport Nostr + MQTT + Multiplexer, `mrhost.exe diag --signal` (7/7 endpoints), `debug-signal.html`, GitHub Pages CI. Người dùng đã test thủ công Wi-Fi ↔ 4G, chỉ-MQTT, chỉ-Nostr đều đạt.
+### Phase 2.1 (Phần A): Ưu tiên kết nối trực tiếp — [HOÀN THÀNH CODE & TEST TỰ ĐỘNG] (2026-11-29)
+- **A1 (Hỏi trước khi dùng trung gian):** Mặc định Host chỉ gửi STUN và không bật TURN trừ khi nhận `caps.allowRelay: true`. Controller đặt timeout 8 giây cho kết nối trực tiếp; nếu không nối thẳng được sẽ hiện hộp thoại xin phép dùng Metered.ca (kèm dung lượng đã dùng tháng này), hỗ trợ Cài đặt "Máy chủ trung gian" (`Hỏi mỗi lần` / `Luôn cho phép` / `Không bao giờ`) và nhãn cam **"Đang qua trung gian"**.
+- **A2 (UPnP / NAT-PMP tự động):** `host/internal/netmap/` + cổng UDP cố định `40000..60000` (`config.json` → `network.icePort`) + Pion `ICEUDPMux` + `SetNAT1To1IPs(..., ICECandidateTypeSrflx)` khi IP ngoài là IPv4 public thật; tự gia hạn lease và gỡ mapping khi thoát; bổ sung mục UPnP vào `diag --rtc`.
+- **A3 (IPv6):** Kiểm tra IPv6 global; nếu không có thì in `"Host không có IPv6 global, bỏ qua"`.
+- **A4 (Chẩn đoán ICE):** `debug-rtc.html` hiển thị bảng đầy đủ tất cả local/remote candidates và candidate pairs (hiện `"ẩn bởi trình duyệt"` khi bị che IP), xuất toàn bộ vào **Copy log**; Host `--verbose` in candidate & kết quả cặp.
+- **A5 (Sửa lỗi nhỏ):** Hàng đợi publish khi chưa có transport signaling kết nối (timeout 10s), sửa dính chữ dòng thời gian thiết lập, thêm ghi chú dữ liệu ghép nối lưu riêng từng trình duyệt.
 
-### Phase 2: Kết nối WebRTC P2P + TURN — [HOÀN THÀNH CODE & TEST TỰ ĐỘNG, CHỜ TEST THỦ CÔNG] (2026-11-29)
-**Đã hoàn thành:**
-1. **Lưu Identity lâu dài:**
-   - Host (`host/internal/config/`): lưu `identity.json`, `trusted.json`, `config.json`, `usage.json` tại `%ProgramData%\MiniRemote\` (chạy lại `mrhost.exe run-console` không cần ghép nối lại).
-   - Controller (`web/src/crypto/store.ts`): lưu khoá thiết bị và danh sách Host đã ghép nối trong IndexedDB (`miniremote-v1`).
-2. **WebRTC (Pion v4 + Browser WebRTC):**
-   - Luồng `hello → welcome (iceServers + turnUsage) → offer → answer → trickle ice` hoàn toàn qua envelope mã hoá Phase 1.
-   - Controller tạo DataChannel `ctl` (reliable, ordered) và `mouse` (`ordered:false, maxRetransmits:0`).
-   - Xác thực DTLS fingerprint của chứng chỉ thực tế khớp với `a=fingerprint:sha-256` trong SDP đã ký.
-   - Pion `SettingEngine`: bật `MulticastDNSModeQueryAndGather`, `UDP4 + UDP6`, lọc card mạng ảo cấu hình được (`vEthernet`, `Hyper-V`, `WSL`, `VirtualBox`, `VMware`, `TAP`, `WireGuard`, `ZeroTier`, `Tailscale`, `VPN`, `Loopback`).
-3. **TURN đa nhà cung cấp & Tiết kiệm dữ liệu TURN:**
-   - `host/internal/turn/provider.go`: `metered` (đọc đúng docs Metered REST API `/api/v1/turn/credentials?apiKey=...`, cache 80% TTL), `static` (dự phòng), `cloudflare` (khung sẵn). Gộp nhiều provider theo thứ tự ưu tiên, lỗi bỏ qua không làm gãy kết nối, không log key.
-   - `config.example.json` tại thư mục gốc làm mẫu để người dùng tự điền vào `%ProgramData%\MiniRemote\config.json`.
-   - `host/internal/config/usage.go`: đếm tổng byte gửi/nhận qua relay theo tháng vào `usage.json`, cảnh báo theo `monthlyBudgetMB` (500 MB) và `warnAtPercent` (80%), tuỳ chọn `blockWhenExceeded`, hook `Session.IsRelay()` sẵn sàng cho Phase 3/9.
-4. **Trang `web/debug-rtc.html` (`web/src/ui/debug-rtc.tsx`) & Tự phục hồi:**
-   - Hiển thị trạng thái signaling / ICE / DTLS / DataChannel, Candidate Pair đang dùng (loại, IPv4/IPv6, UDP/TCP/TLS, IP:port 2 đầu), RTT, thời gian thiết lập từng giai đoạn (ms), dung lượng TURN tháng này.
-   - Công tắc **Buộc TURN**, nút **Đo tốc độ datachannel** (20 MB mỗi chiều dùng backpressure, hỏi xác nhận nếu đang qua relay), nút **Copy toàn bộ log**.
-   - Tự ICE restart sau 3 giây `disconnected`, tạo lại phiên mới khi `failed`, tự kiểm tra & nối lại khi quay lại foreground (`visibilitychange`).
-5. **Lệnh `mrhost.exe diag --rtc`:**
-   - Đo STUN IPv4/IPv6 từ 2 STUN server và ước lượng loại NAT (Endpoint-Independent vs Symmetric).
-   - Thực hiện TURN Allocate thật trên UDP / TCP / TLS cho từng provider đã bật, in RTT và relay addr (không in key).
-   - In dung lượng TURN đã dùng trong tháng.
-6. **Gỡ OpenH264 DLL khỏi Git:**
-   - `git rm --cached host/third_party/openh264/openh264-2.7.0-win64.dll`, thêm vào `.gitignore`, cập nhật `tools/build.ps1` + `tools/fetch-openh264.go` tự tải từ Cisco và kiểm tra SHA-256.
+### Phase 3 (Phần B): Stream màn hình — [HOÀN THÀNH CODE & TEST TỰ ĐỘNG] (2026-11-29)
+- **B1 (`host/internal/capture/`):** Capture màn hình chính bằng C/cgo (DXGI Desktop Duplication copy staging texture đọc theo `RowPitch`, xử lý `DXGI_ERROR_ACCESS_LOST`, fallback GDI BitBlt), vẽ con trỏ chuột (`GetCursorInfo` + `DrawIconEx`), `PER_MONITOR_AWARE_V2`, `runtime.LockOSThread()`.
+- **B2 (`host/internal/encode/colorconv*`):** BGRA → I420 + scale chẵn viết bằng C (`-O2`) kèm `I420Pool` (không cấp phát mỗi frame). **Benchmark 1080p: ~3.4 ms/frame** (< 8 ms mục tiêu).
+- **B3 (`host/internal/encode/openh264*`):** `Encoder` interface + OpenH264 (`SCREEN_CONTENT_REAL_TIME`, `RC_BITRATE_MODE`, Constrained Baseline CAVLC, không B-frame, single slice, Annex-B kèm SPS/PPS mỗi IDR, giới hạn PLI/FIR tối đa 1 lần / 2 giây). P2P 1080p30 ~2.5 Mbps; tự chuyển preset "Tiết kiệm" 720p20 ~600 kbps khi qua trung gian; màn hình đứng yên không encode/gửi. **Benchmark convert+encode 1080p: ~17 ms/frame**.
+- **B4 (`host/internal/peer/streamer.go`):** Đăng ký H.264 `level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f`, `TrackLocalStaticSample`, đọc RTCP PLI/FIR. Controller thêm transceiver `video recvonly`, `<video muted autoplay playsinline>`, đặt `jitterBufferTarget = 0`.
+- **B5 & B6 (`web/viewer.html`, `web/src/ui/viewer.tsx`):** Trang xem toàn màn hình giữ tỉ lệ, pinch-zoom & pan cục bộ trên điện thoại, overlay chỉ số (FPS, bitrate, độ phân giải, RTT, dropped, decode time, Trực tiếp/Trung gian), nút **Đo độ trễ** bằng mã khối 40-bit đen/trắng (không cần đồng bộ đồng hồ).
 
 **Kết quả kiểm tra tự động:**
-- `go test -v ./...`: **PASS** toàn bộ 5 package (`config`, `encode`, `peer` gồm tích hợp 2 Pion peer + ping + DTLS verify + ICE restart, `signal`, `turn`).
+- `go test -v ./...`: **PASS** toàn bộ 6 package (`config`, `encode`, `netmap`, `peer`, `signal`, `turn`).
+- `BenchmarkColorConv1080p`: **~3.4 ms/frame** (< 8 ms).
+- `BenchmarkConvertAndEncode1080p`: **~17 ms/frame**.
 - `npm.cmd test` (Vitest): **PASS** (5/5 tests).
-- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist/debug-rtc.html`, `debug-signal.html`, `index.html`).
-- `.\bin\mrhost.exe diag --rtc`: **PASS** (STUN IPv4 Google 33ms / Cloudflare 28ms, Endpoint-Independent Cone NAT, usage 0.00/500 MB).
-
-**Bước test thủ công cần người dùng làm:**
-- Copy `config.example.json` → `C:\ProgramData\MiniRemote\config.json`, điền thông tin Metered.ca, chạy `.\bin\mrhost.exe diag --rtc`.
-- Push code để GitHub Actions deploy `debug-rtc.html`, chạy `.\bin\mrhost.exe run-console`, và điền ma trận test 5 kịch bản (LAN, Wi-Fi ↔ 4G, Buộc TURN, rút mạng 15s, tắt màn hình điện thoại 1 phút).
+- `tools/build.ps1`: **PASS** (`bin/mrhost.exe` + `web/dist/{index,viewer,debug-rtc,debug-signal}.html`).

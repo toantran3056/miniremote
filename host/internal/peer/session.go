@@ -13,17 +13,33 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/turn"
 )
 
-// NewAPI creates a Pion WebRTC API configured per MiniRemote requirements:
+// H264CodecCapability is the Constrained Baseline H.264 codec registered for iOS Safari & Android Chrome compatibility.
+var H264CodecCapability = webrtc.RTPCodecCapability{
+	MimeType:     webrtc.MimeTypeH264,
+	ClockRate:    90000,
+	SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+	RTCPFeedback: []webrtc.RTCPFeedback{{Type: "goog-remb"}, {Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}},
+}
+
+// NewAPI creates a Pion WebRTC API with default SettingEngine options.
+func NewAPI(cfg *config.Config) *webrtc.API {
+	return NewAPIWithOptions(cfg, nil, "", true)
+}
+
+// NewAPIWithOptions creates a Pion WebRTC API configured with:
 // - mDNS query & gather (for Chrome .local LAN candidates)
 // - UDP4 + UDP6 enabled
 // - Virtual network interface filter from config
-func NewAPI(cfg *config.Config) *webrtc.API {
+// - Optional fixed UDP port ICEUDPMux and UPnP/NAT-PMP mapped public IP (srflx)
+// - H.264 Constrained Baseline (profile-level-id=42e01f) codec registration
+func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP string, registerH264 bool) *webrtc.API {
 	var se webrtc.SettingEngine
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryAndGather)
 	se.SetNetworkTypes([]webrtc.NetworkType{
@@ -35,15 +51,33 @@ func NewAPI(cfg *config.Config) *webrtc.API {
 			return !cfg.ShouldIgnoreInterface(iface)
 		})
 	}
-	return webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	if udpMux != nil {
+		se.SetICEUDPMux(udpMux)
+	}
+	if mappedPublicIP != "" {
+		se.SetNAT1To1IPs([]string{mappedPublicIP}, webrtc.ICECandidateTypeSrflx)
+	}
+
+	opts := []func(*webrtc.API){webrtc.WithSettingEngine(se)}
+	if registerH264 {
+		me := &webrtc.MediaEngine{}
+		_ = me.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: H264CodecCapability,
+			PayloadType:        102,
+		}, webrtc.RTPCodecTypeVideo)
+		opts = append(opts, webrtc.WithMediaEngine(me))
+	}
+	return webrtc.NewAPI(opts...)
 }
 
 // Callbacks connects a Host WebRTC Session to the outer encrypted signaling layer.
 type Callbacks struct {
-	SendAnswer    func(sessionID, sdp string) error
-	SendCandidate func(sessionID string, cand webrtc.ICECandidateInit) error
-	OnRelayChange func(isRelay bool) // hook for Phase 3/9 to apply "Tiết kiệm" video preset
-	OnClosed      func(sessionID string)
+	SendAnswer      func(sessionID, sdp string) error
+	SendCandidate   func(sessionID string, cand webrtc.ICECandidateInit) error
+	OnRelayChange   func(isRelay bool)
+	OnPLI           func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
+	OnLatencyMarker func(ts uint32)
+	OnClosed        func(sessionID string)
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -140,6 +174,8 @@ func (s *Session) wireHandlers() {
 		if c == nil || s.closed.Load() {
 			return
 		}
+		s.logger.Debug("gathered local ICE candidate", "session", s.ID, "type", c.Typ.String(),
+			"proto", c.Protocol.String(), "addr", fmt.Sprintf("%s:%d", c.Address, c.Port))
 		if s.cb.SendCandidate != nil {
 			if err := s.cb.SendCandidate(s.ID, c.ToJSON()); err != nil {
 				s.logger.Debug("send ice candidate failed", "session", s.ID, "err", err)
@@ -279,6 +315,14 @@ func (s *Session) handleCtlText(raw []byte) {
 			target = 20 * 1024 * 1024
 		}
 		go s.runDownloadSpeedTest(fmt.Sprint(msg.ID), target)
+	case "kf":
+		if s.cb.OnPLI != nil {
+			s.cb.OnPLI()
+		}
+	case "lmark":
+		if s.cb.OnLatencyMarker != nil {
+			s.cb.OnLatencyMarker(uint32(msg.Ts))
+		}
 	}
 }
 
@@ -493,9 +537,14 @@ func (s *Session) checkSelectedPairAndNotify() {
 	stats := s.pc.GetStats()
 	var totalSent, totalRecv uint64
 	for _, st := range stats {
-		if ts, ok := st.(webrtc.TransportStats); ok {
-			totalSent += ts.BytesSent
-			totalRecv += ts.BytesReceived
+		switch v := st.(type) {
+		case webrtc.TransportStats:
+			totalSent += v.BytesSent
+			totalRecv += v.BytesReceived
+		case webrtc.ICECandidatePairStats:
+			s.logger.Debug("ICE candidate pair", "session", s.ID, "state", string(v.State),
+				"nominated", v.Nominated, "reqSent", v.RequestsSent, "respRecv", v.ResponsesReceived,
+				"rttMs", int(v.CurrentRoundTripTime*1000))
 		}
 	}
 
@@ -577,4 +626,35 @@ func (s *Session) WaitReady(ctx context.Context) error {
 		case <-t.C:
 		}
 	}
+}
+
+// AttachVideoTrack adds a TrackLocalStaticSample (H.264) to the PeerConnection
+// and starts an RTCP reader goroutine to trigger OnPLI on PLI/FIR packets.
+func (s *Session) AttachVideoTrack(track *webrtc.TrackLocalStaticSample) error {
+	sender, err := s.pc.AddTrack(track)
+	if err != nil {
+		return fmt.Errorf("add video track: %w", err)
+	}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, _, err := sender.Read(buf)
+			if err != nil {
+				return
+			}
+			pkts, err := rtcp.Unmarshal(buf[:n])
+			if err != nil {
+				continue
+			}
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					if s.cb.OnPLI != nil {
+						s.cb.OnPLI()
+					}
+				}
+			}
+		}
+	}()
+	return nil
 }

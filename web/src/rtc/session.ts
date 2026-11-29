@@ -12,7 +12,36 @@ import {
 import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
 import type { Delivery, EndpointStatus } from '../signal/nostr';
-import { type CandidatePairStats, collectCandidatePairStats } from './stats';
+import {
+  type CandidateInfo,
+  type CandidatePairRow,
+  type CandidatePairStats,
+  collectIceDiagnostics,
+  type VideoInboundStats,
+} from './stats';
+
+export type RelayPolicy = 'ask' | 'always' | 'never';
+
+const RELAY_POLICY_KEY = 'mr_relay_policy';
+const DIRECT_CONNECT_TIMEOUT_MS = 8000;
+
+export function getSavedRelayPolicy(): RelayPolicy {
+  try {
+    const v = localStorage.getItem(RELAY_POLICY_KEY);
+    if (v === 'ask' || v === 'always' || v === 'never') return v;
+  } catch {
+    // ignore
+  }
+  return 'ask';
+}
+
+export function setSavedRelayPolicy(p: RelayPolicy): void {
+  try {
+    localStorage.setItem(RELAY_POLICY_KEY, p);
+  } catch {
+    // ignore
+  }
+}
 
 export interface TurnUsageSnapshot {
   month: string;
@@ -34,6 +63,11 @@ export interface SetupTimings {
   totalMs: number | null;
 }
 
+export interface RelayPromptState {
+  hostName: string;
+  usage: TurnUsageSnapshot | null;
+}
+
 export interface RtcStateSnapshot {
   sessionId: string;
   signalingState: 'idle' | 'connecting' | 'connected' | 'error';
@@ -44,10 +78,16 @@ export interface RtcStateSnapshot {
   isRelay: boolean;
   hostReportedRelay: boolean | null;
   candidatePair: CandidatePairStats | null;
+  localCandidates: CandidateInfo[];
+  remoteCandidates: CandidateInfo[];
+  candidatePairs: CandidatePairRow[];
+  videoStats: VideoInboundStats | null;
   dcRttMs: number | null;
   timings: SetupTimings;
   turnUsage: TurnUsageSnapshot | null;
   endpoints: EndpointStatus[];
+  relayPrompt: RelayPromptState | null;
+  cancelledDirect: boolean;
 }
 
 export interface SpeedTestResult {
@@ -61,7 +101,10 @@ export interface SpeedTestResult {
 export interface RtcClientOptions {
   identity: DeviceIdentity;
   host: SavedHost;
-  forceRelay: boolean;
+  forceRelay?: boolean;
+  relayPolicy?: RelayPolicy;
+  wantVideo?: boolean;
+  onVideoStream?: (stream: MediaStream) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -80,6 +123,7 @@ export class RtcClient {
   private sessionId = '';
   private stopped = false;
   private helloSent = false;
+  private allowRelayThisSession = false;
   private remoteDescSet = false;
   private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
 
@@ -92,10 +136,10 @@ export class RtcClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private directTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private pingSeq = 0;
   private pingSentAt = new Map<number, number>();
 
-  // Speed test resolvers
   private bwUpReadyResolve: (() => void) | null = null;
   private bwUpDoneResolve: ((elapsedMs: number) => void) | null = null;
   private bwDownDoneResolve: ((res: { bytes: number; elapsedMs: number }) => void) | null = null;
@@ -123,10 +167,16 @@ export class RtcClient {
       isRelay: false,
       hostReportedRelay: null,
       candidatePair: null,
+      localCandidates: [],
+      remoteCandidates: [],
+      candidatePairs: [],
+      videoStats: null,
       dcRttMs: null,
       timings: { signalingMs: null, iceMs: null, dtlsMs: null, dcMs: null, totalMs: null },
       turnUsage: null,
       endpoints: [],
+      relayPrompt: null,
+      cancelledDirect: false,
     };
   }
 
@@ -141,6 +191,11 @@ export class RtcClient {
   start(): void {
     this.stopped = false;
     this.helloSent = false;
+    this.state.relayPrompt = null;
+    this.state.cancelledDirect = false;
+    const policy = this.opts.relayPolicy ?? getSavedRelayPolicy();
+    this.allowRelayThisSession = Boolean(this.opts.forceRelay) || policy === 'always';
+
     this.state.signalingState = 'connecting';
     this.emitState();
 
@@ -161,7 +216,7 @@ export class RtcClient {
 
         if (anyConn && !this.helloSent && !this.stopped) {
           this.helloSent = true;
-          void this.startNewWebRtcSession();
+          void this.startNewWebRtcSession(this.allowRelayThisSession);
         }
       },
     });
@@ -169,8 +224,42 @@ export class RtcClient {
     this.log(`Đang kết nối signaling tới Host ${this.opts.host.name} (${this.opts.host.hostId})...`);
   }
 
+  /** User clicked "Tiếp tục qua trung gian" in the A1 TURN consent modal. */
+  approveRelay(): void {
+    if (this.stopped) return;
+    this.state.relayPrompt = null;
+    this.state.cancelledDirect = false;
+    this.allowRelayThisSession = true;
+    this.emitState();
+    this.log('Người dùng đồng ý dùng máy chủ trung gian Metered.ca -> tạo phiên mới (allowRelay=true)...');
+    void this.startNewWebRtcSession(true);
+  }
+
+  /** User clicked "Huỷ" in the A1 TURN consent modal. */
+  cancelRelay(): void {
+    this.state.relayPrompt = null;
+    this.state.cancelledDirect = true;
+    this.teardownPeerConnection();
+    this.emitState();
+    this.log('Đã huỷ kết nối qua trung gian theo yêu cầu người dùng.');
+  }
+
+  /** Retry direct connection from cancelled state. */
+  retryDirect(): void {
+    this.state.cancelledDirect = false;
+    this.state.relayPrompt = null;
+    this.emitState();
+    if (!this.mux) {
+      this.start();
+    } else {
+      const policy = this.opts.relayPolicy ?? getSavedRelayPolicy();
+      void this.startNewWebRtcSession(Boolean(this.opts.forceRelay) || policy === 'always');
+    }
+  }
+
   stop(): void {
     this.stopped = true;
+    this.state.relayPrompt = null;
     if (this.sessionId) {
       void this.sendSignal({ type: 'bye', sessionId: this.sessionId, reason: 'user_disconnect' });
     }
@@ -182,12 +271,8 @@ export class RtcClient {
     this.log('Đã ngắt phiên WebRTC và signaling.');
   }
 
-  /**
-   * Called on document visibilitychange -> visible (e.g., unlocking phone screen).
-   * Automatically checks signaling & WebRTC health and recovers if dropped.
-   */
   handleForegroundResume(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.state.relayPrompt || this.state.cancelledDirect) return;
     const anySig = this.state.endpoints.some((e) => e.state === 'connected');
     const ice = this.pc?.iceConnectionState;
     const ctlOk = this.ctlDC?.readyState === 'open';
@@ -200,10 +285,21 @@ export class RtcClient {
       return;
     }
     if (!this.pc || ice === 'failed' || ice === 'closed') {
-      void this.startNewWebRtcSession();
+      void this.startNewWebRtcSession(this.allowRelayThisSession);
     } else if (ice === 'disconnected' || !ctlOk) {
       void this.triggerIceRestart();
     }
+  }
+
+  /** Sends a latency timestamp marker on ctl DataChannel for Phase 3 B6 glass-to-glass measurement. */
+  sendLatencyMarker(ts32: number): void {
+    if (this.ctlDC?.readyState !== 'open') return;
+    this.ctlDC.send(JSON.stringify({ t: 'lmark', ts: ts32 >>> 0 }));
+  }
+
+  requestKeyframe(): void {
+    if (this.ctlDC?.readyState !== 'open') return;
+    this.ctlDC.send(JSON.stringify({ t: 'kf' }));
   }
 
   private async sendSignal(payload: Record<string, unknown>): Promise<void> {
@@ -221,7 +317,15 @@ export class RtcClient {
     }
   }
 
+  private clearDirectTimer(): void {
+    if (this.directTimeoutTimer) {
+      clearTimeout(this.directTimeoutTimer);
+      this.directTimeoutTimer = null;
+    }
+  }
+
   private teardownPeerConnection(): void {
+    this.clearDirectTimer();
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -248,9 +352,10 @@ export class RtcClient {
     this.pendingRemoteCandidates = [];
   }
 
-  private async startNewWebRtcSession(): Promise<void> {
+  private async startNewWebRtcSession(allowRelay: boolean): Promise<void> {
     if (this.stopped) return;
     this.teardownPeerConnection();
+    this.allowRelayThisSession = allowRelay;
 
     this.sessionId = toBase64Url(nacl.randomBytes(16));
     this.tStart = performance.now();
@@ -265,15 +370,59 @@ export class RtcClient {
     this.state.ctlState = 'connecting';
     this.state.mouseState = 'connecting';
     this.state.candidatePair = null;
+    this.state.localCandidates = [];
+    this.state.remoteCandidates = [];
+    this.state.candidatePairs = [];
     this.state.timings = { signalingMs: null, iceMs: null, dtlsMs: null, dcMs: null, totalMs: null };
     this.emitState();
 
-    this.log(`Bắt đầu phiên ${this.sessionId.slice(0, 8)}... (forceRelay=${this.opts.forceRelay})`);
+    // A1: If trying direct P2P only, enforce an 8-second timeout instead of waiting ~30s for ICE failed
+    if (!allowRelay) {
+      const attemptSid = this.sessionId;
+      this.directTimeoutTimer = setTimeout(() => {
+        if (this.stopped || this.sessionId !== attemptSid) return;
+        if (this.ctlDC?.readyState === 'open') return;
+        void this.pollStats().finally(() => {
+          this.handleDirectConnectTimeout();
+        });
+      }, DIRECT_CONNECT_TIMEOUT_MS);
+    }
+
+    const forceRelay = Boolean(this.opts.forceRelay) && allowRelay;
+    this.log(
+      `Bắt đầu phiên ${this.sessionId.slice(0, 8)}... (allowRelay=${allowRelay}, forceRelay=${forceRelay}, video=${Boolean(this.opts.wantVideo)})`,
+    );
     await this.sendSignal({
       type: 'hello',
       sessionId: this.sessionId,
-      caps: { video: [], forceRelay: this.opts.forceRelay },
+      caps: {
+        video: this.opts.wantVideo ? ['h264'] : [],
+        allowRelay,
+        forceRelay,
+      },
     });
+  }
+
+  private handleDirectConnectTimeout(): void {
+    const policy = this.opts.relayPolicy ?? getSavedRelayPolicy();
+    this.log(`Không kết nối trực tiếp được sau ${DIRECT_CONNECT_TIMEOUT_MS / 1000} giây (chính sách trung gian: ${policy}).`);
+    this.teardownPeerConnection();
+
+    if (policy === 'never') {
+      this.state.cancelledDirect = true;
+      this.emitState();
+      return;
+    }
+    if (policy === 'always') {
+      void this.startNewWebRtcSession(true);
+      return;
+    }
+    // policy === 'ask': show modal prompt
+    this.state.relayPrompt = {
+      hostName: this.opts.host.name,
+      usage: this.state.turnUsage,
+    };
+    this.emitState();
   }
 
   private handleSignalDelivery(d: Delivery): void {
@@ -327,13 +476,35 @@ export class RtcClient {
       `Nhận welcome (${this.state.timings.signalingMs} ms): ${iceServers.length} iceServers (${turnCount} TURN).`,
     );
 
+    const forceRelay = Boolean(this.opts.forceRelay) && this.allowRelayThisSession;
     const pc = new RTCPeerConnection({
       iceServers,
-      iceTransportPolicy: this.opts.forceRelay ? 'relay' : 'all',
+      iceTransportPolicy: forceRelay ? 'relay' : 'all',
     });
     this.pc = pc;
     this.remoteDescSet = false;
     this.pendingRemoteCandidates = [];
+
+    if (this.opts.wantVideo) {
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = (ev) => {
+        // Minimize browser jitter buffer for lowest latency when supported
+        const receiver = ev.receiver as RTCRtpReceiver & { jitterBufferTarget?: number; playoutDelayHint?: number };
+        try {
+          if ('jitterBufferTarget' in receiver) {
+            receiver.jitterBufferTarget = 0;
+          }
+          if ('playoutDelayHint' in receiver) {
+            receiver.playoutDelayHint = 0;
+          }
+        } catch {
+          // ignore if browser restricts property
+        }
+        const stream = ev.streams?.[0] ?? new MediaStream([ev.track]);
+        this.log('Đã nhận video track từ Host.');
+        this.opts.onVideoStream?.(stream);
+      };
+    }
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate && !this.stopped) {
@@ -351,6 +522,7 @@ export class RtcClient {
       this.log(`ICE state -> ${st}`);
 
       if (st === 'connected' || st === 'completed') {
+        this.clearDirectTimer();
         if (this.disconnectTimer) {
           clearTimeout(this.disconnectTimer);
           this.disconnectTimer = null;
@@ -361,7 +533,6 @@ export class RtcClient {
         }
         void this.pollStats();
       } else if (st === 'disconnected') {
-        // Trigger ICE restart if disconnected > 3 seconds
         if (!this.disconnectTimer) {
           this.disconnectTimer = setTimeout(() => {
             this.disconnectTimer = null;
@@ -376,10 +547,15 @@ export class RtcClient {
           clearTimeout(this.disconnectTimer);
           this.disconnectTimer = null;
         }
+        if (!this.allowRelayThisSession) {
+          this.clearDirectTimer();
+          void this.pollStats().finally(() => this.handleDirectConnectTimeout());
+          return;
+        }
         this.log('ICE failed -> tự tạo lại phiên mới...');
         setTimeout(() => {
           if (!this.stopped && this.pc === pc) {
-            void this.startNewWebRtcSession();
+            void this.startNewWebRtcSession(this.allowRelayThisSession);
           }
         }, 1000);
       }
@@ -396,10 +572,9 @@ export class RtcClient {
       this.emitState();
     };
 
-    // Create DataChannels: ctl (reliable, ordered) and mouse (unreliable, unordered)
     const ctl = pc.createDataChannel('ctl', { ordered: true });
     ctl.binaryType = 'arraybuffer';
-    ctl.bufferedAmountLowThreshold = 1024 * 1024; // 1 MB
+    ctl.bufferedAmountLowThreshold = 1024 * 1024;
     this.ctlDC = ctl;
 
     const mouse = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
@@ -407,6 +582,7 @@ export class RtcClient {
     this.mouseDC = mouse;
 
     ctl.onopen = () => {
+      this.clearDirectTimer();
       this.state.ctlState = 'open';
       if (!this.tDcOpen) {
         this.tDcOpen = performance.now();
@@ -455,7 +631,7 @@ export class RtcClient {
       this.log('Đã gửi ICE restart offer.');
     } catch (e) {
       this.log(`ICE restart lỗi: ${e instanceof Error ? e.message : String(e)} -> tạo phiên mới`);
-      void this.startNewWebRtcSession();
+      void this.startNewWebRtcSession(this.allowRelayThisSession);
     }
   }
 
@@ -499,8 +675,7 @@ export class RtcClient {
     this.pingTimer = setInterval(() => {
       if (this.ctlDC?.readyState !== 'open') return;
       const id = ++this.pingSeq;
-      const now = performance.now();
-      this.pingSentAt.set(id, now);
+      this.pingSentAt.set(id, performance.now());
       if (this.pingSentAt.size > 30) {
         const oldest = this.pingSentAt.keys().next().value;
         if (oldest !== undefined) this.pingSentAt.delete(oldest);
@@ -510,19 +685,24 @@ export class RtcClient {
 
     this.statsTimer = setInterval(() => {
       void this.pollStats();
-    }, 2000);
+    }, 1000);
     void this.pollStats();
   }
 
   private async pollStats(): Promise<void> {
     if (!this.pc) return;
     try {
-      const pair = await collectCandidatePairStats(this.pc);
-      if (pair) {
-        this.state.candidatePair = pair;
-        this.state.isRelay = pair.isRelay || this.state.hostReportedRelay === true;
+      const diag = await collectIceDiagnostics(this.pc, this.state.videoStats);
+      this.state.localCandidates = diag.localCandidates;
+      this.state.remoteCandidates = diag.remoteCandidates;
+      this.state.candidatePairs = diag.candidatePairs;
+      if (diag.activePair) {
+        this.state.candidatePair = diag.activePair;
+        this.state.isRelay = diag.activePair.isRelay || this.state.hostReportedRelay === true;
       }
-      // Also check DTLS transport state from sctp if exposed
+      if (diag.video) {
+        this.state.videoStats = diag.video;
+      }
       const dtlsState = this.pc.sctp?.transport?.state;
       if (dtlsState) {
         this.state.dtlsState = dtlsState;
@@ -589,10 +769,6 @@ export class RtcClient {
     }
   }
 
-  /**
-   * Bidirectional DataChannel throughput test (default 20 MB each way)
-   * using bufferedAmount / bufferedamountlow backpressure.
-   */
   async runSpeedTest(
     bytesEachWay = 20 * 1024 * 1024,
     onProgress?: (phase: 'upload' | 'download', pct: number) => void,
@@ -608,7 +784,6 @@ export class RtcClient {
     const chunk = new Uint8Array(chunkSize);
     for (let i = 0; i < chunk.length; i++) chunk[i] = i & 0xff;
 
-    // 1. Upload (Controller -> Host)
     this.log(`Bắt đầu đo tốc độ Upload (${Math.round(bytesEachWay / 1048576)} MB)...`);
     const readyPromise = new Promise<void>((resolve) => {
       this.bwUpReadyResolve = resolve;
@@ -645,7 +820,6 @@ export class RtcClient {
     onProgress?.('upload', 100);
     this.log(`Upload xong: ${uploadMbps.toFixed(2)} Mbps (${uploadMs} ms)`);
 
-    // 2. Download (Host -> Controller)
     this.log(`Bắt đầu đo tốc độ Download (${Math.round(bytesEachWay / 1048576)} MB)...`);
     this.bwDownReceived = 0;
     this.bwDownStart = performance.now();
@@ -665,12 +839,6 @@ export class RtcClient {
     onProgress?.('download', 100);
     this.log(`Download xong: ${downloadMbps.toFixed(2)} Mbps (${downloadMs} ms)`);
 
-    return {
-      uploadMbps,
-      downloadMbps,
-      bytesEachWay,
-      uploadMs,
-      downloadMs,
-    };
+    return { uploadMbps, downloadMbps, bytesEachWay, uploadMs, downloadMs };
   }
 }

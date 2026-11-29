@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -15,19 +16,23 @@ import (
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
+	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 
+	"miniremote/host/internal/capture"
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/encode"
 	"miniremote/host/internal/identity"
+	"miniremote/host/internal/netmap"
 	"miniremote/host/internal/peer"
 	mrsig "miniremote/host/internal/signal"
 	"miniremote/host/internal/turn"
 )
 
-const appVersion = "0.2.0-dev"
+const appVersion = "0.3.0-dev"
 
 func main() {
+	capture.EnablePerMonitorDPIAwareness()
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
@@ -163,6 +168,23 @@ func runRTCDiag(dataDir string) {
 	_ = tw.Flush()
 	fmt.Printf("IPv4 NAT Estimate : %s\n", nat.IPv4NATType)
 	fmt.Printf("IPv6 Status       : %s\n", nat.IPv6Status)
+
+	fmt.Printf("\n=== UPnP / NAT-PMP / PCP ===\n")
+	icePort, _ := config.EnsureICEPort(dataDir, cfg)
+	if icePort == 0 {
+		icePort = 45678
+	}
+	nmLogger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	mapping := netmap.MapUDP(ctx, icePort, nmLogger)
+	if mapping.Res.OK {
+		fmt.Printf("Status  : OK\n")
+		fmt.Printf("Method  : %s\n", mapping.Res.Method)
+		fmt.Printf("Mapped  : %s:%d -> local UDP %d\n", mapping.Res.ExternalIP, mapping.Res.ExternalPort, mapping.Res.InternalPort)
+		mapping.Close()
+	} else {
+		fmt.Printf("Status  : Không khả dụng (%s)\n", mapping.Res.Note)
+		fmt.Printf("Method  : %s (UDP port %d)\n", mapping.Res.Method, icePort)
+	}
 
 	fmt.Printf("\n=== TURN Providers (Live Allocate Check) ===\n")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelWarn}))
@@ -335,7 +357,43 @@ func runConsole(args []string) {
 	fmt.Println("============================================================")
 
 	turnMgr := turn.NewManager(cfg.TURN, logger)
-	rtcAPI := peer.NewAPI(cfg)
+	icePort, err := config.EnsureICEPort(*dataDir, cfg)
+	if err != nil {
+		logger.Warn("could not persist icePort; using ephemeral", "err", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		udpConn        net.PacketConn
+		udpMux         ice.UDPMux
+		portMapping    *netmap.Mapping
+		mappedPublicIP string
+	)
+	if !*signalOnly && icePort > 0 {
+		if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
+			udpConn = c
+			udpMux = webrtc.NewICEUDPMux(nil, udpConn)
+			portMapping = netmap.MapUDP(ctx, icePort, logger)
+			if portMapping.Res.OK {
+				mappedPublicIP = portMapping.Res.ExternalIP
+				portMapping.StartRenew(ctx)
+			}
+		} else {
+			logger.Warn("failed to bind fixed ICE UDP port; falling back to ephemeral ports", "port", icePort, "err", err)
+		}
+	}
+	defer func() {
+		if portMapping != nil {
+			portMapping.Close()
+		}
+		if udpConn != nil {
+			_ = udpConn.Close()
+		}
+	}()
+
+	rtcAPI := peer.NewAPIWithOptions(cfg, udpMux, mappedPublicIP, true)
 	hostTopic := id.Topic()
 
 	var (
@@ -347,9 +405,6 @@ func runConsole(args []string) {
 	)
 
 	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	var mux *mrsig.Multiplexer
 
@@ -400,7 +455,9 @@ func runConsole(args []string) {
 				Seq        int    `json:"seq"`
 				SessionID  string `json:"sessionId"`
 				Caps       struct {
-					ForceRelay bool `json:"forceRelay"`
+					Video      []string `json:"video"`
+					AllowRelay bool     `json:"allowRelay"`
+					ForceRelay bool     `json:"forceRelay"`
 				} `json:"caps"`
 				SDP       string                  `json:"sdp"`
 				Candidate webrtc.ICECandidateInit `json:"candidate"`
@@ -470,9 +527,28 @@ func runConsole(args []string) {
 					return
 				}
 				usageSnap := usageTracker.Snapshot(cfg.TURN.MonthlyBudgetMB, cfg.TURN.WarnAtPercent)
-				turnCtx, turnCancel := context.WithTimeout(ctx, 10*time.Second)
-				iceServers := turnMgr.GetICEServers(turnCtx, cfg.Network.STUNServers, &usageSnap)
-				turnCancel()
+				var iceServers []turn.ICEServer
+				if msg.Caps.AllowRelay || msg.Caps.ForceRelay {
+					turnCtx, turnCancel := context.WithTimeout(ctx, 10*time.Second)
+					iceServers = turnMgr.GetICEServers(turnCtx, cfg.Network.STUNServers, &usageSnap)
+					turnCancel()
+				} else {
+					// Direct P2P only: never issue TURN credentials unless Controller explicitly sent allowRelay:true.
+					for _, u := range cfg.Network.STUNServers {
+						iceServers = append(iceServers, turn.ICEServer{URLs: []string{u}})
+					}
+				}
+
+				// Create optional VideoStreamer if Controller requested H.264 video (Phase 3)
+				wantVideo := len(msg.Caps.Video) > 0
+				var streamer *peer.VideoStreamer
+				if wantVideo {
+					var sErr error
+					streamer, sErr = peer.NewVideoStreamer(msg.Caps.ForceRelay, logger)
+					if sErr != nil {
+						logger.Error("create video streamer failed", "err", sErr)
+					}
+				}
 
 				// Create Host Pion Session ready for incoming Offer
 				sess, err := peer.NewSession(
@@ -502,8 +578,24 @@ func runConsole(args []string) {
 						},
 						OnRelayChange: func(isRelay bool) {
 							logger.Info("active transport relay state changed", "session", msg.SessionID, "isRelay", isRelay)
+							if streamer != nil {
+								streamer.SetRelayMode(isRelay)
+							}
+						},
+						OnPLI: func() {
+							if streamer != nil {
+								streamer.ForceKeyframe()
+							}
+						},
+						OnLatencyMarker: func(ts uint32) {
+							if streamer != nil {
+								streamer.SetLatencyMarker(ts)
+							}
 						},
 						OnClosed: func(sid string) {
+							if streamer != nil {
+								streamer.Stop()
+							}
 							sessMu.Lock()
 							delete(sessions, sid)
 							sessMu.Unlock()
@@ -514,6 +606,14 @@ func runConsole(args []string) {
 				if err != nil {
 					logger.Error("create WebRTC session failed", "err", err)
 					return
+				}
+
+				if streamer != nil {
+					if err := sess.AttachVideoTrack(streamer.Track); err != nil {
+						logger.Error("attach video track failed", "err", err)
+					} else {
+						streamer.Start(ctx)
+					}
 				}
 
 				sessMu.Lock()

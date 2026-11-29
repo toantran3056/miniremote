@@ -1,3 +1,26 @@
+export interface CandidateInfo {
+  id: string;
+  side: 'local' | 'remote';
+  candidateType: string;
+  protocol: string;
+  address: string;
+  port: number;
+  ipVersion: string;
+  relayProtocol?: string;
+}
+
+export interface CandidatePairRow {
+  id: string;
+  state: string;
+  nominated: boolean;
+  selected: boolean;
+  localLabel: string;
+  remoteLabel: string;
+  requestsSent: number;
+  responsesReceived: number;
+  rttMs: number | null;
+}
+
 export interface CandidatePairStats {
   localType: string;
   remoteType: string;
@@ -16,68 +39,150 @@ export interface CandidatePairStats {
   bytesReceived: number;
 }
 
-function ipVersion(addr: string | undefined): string {
-  if (!addr) return '?';
+export interface VideoInboundStats {
+  fps: number;
+  bitrateKbps: number;
+  width: number;
+  height: number;
+  framesDecoded: number;
+  framesDropped: number;
+  avgDecodeMs: number | null;
+  bytesReceived: number;
+  timestampMs: number;
+}
+
+export interface IceDiagnostics {
+  activePair: CandidatePairStats | null;
+  localCandidates: CandidateInfo[];
+  remoteCandidates: CandidateInfo[];
+  candidatePairs: CandidatePairRow[];
+  video: VideoInboundStats | null;
+}
+
+const HIDDEN_IP_LABEL = 'ẩn bởi trình duyệt';
+
+function cleanAddress(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s || s === '?') return HIDDEN_IP_LABEL;
+  return s;
+}
+
+function ipVersion(addr: string): string {
+  if (!addr || addr === HIDDEN_IP_LABEL) return HIDDEN_IP_LABEL;
   if (addr.includes(':')) return 'IPv6';
   if (addr.endsWith('.local')) return 'mDNS';
   return 'IPv4';
 }
 
-export async function collectCandidatePairStats(
+export async function collectIceDiagnostics(
   pc: RTCPeerConnection,
-): Promise<CandidatePairStats | null> {
+  prevVideo?: VideoInboundStats | null,
+): Promise<IceDiagnostics> {
   const report = await pc.getStats();
   let selectedPairId: string | undefined;
+
+  const localMap = new Map<string, CandidateInfo>();
+  const remoteMap = new Map<string, CandidateInfo>();
+  const candidatePairs: CandidatePairRow[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let activePairRaw: any = null;
+  let video: VideoInboundStats | null = null;
 
   report.forEach((stat) => {
     if (stat.type === 'transport' && stat.selectedCandidatePairId) {
       selectedPairId = stat.selectedCandidatePairId as string;
+    } else if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+      const addr = cleanAddress(stat.address ?? stat.ip);
+      const info: CandidateInfo = {
+        id: stat.id,
+        side: stat.type === 'local-candidate' ? 'local' : 'remote',
+        candidateType: String(stat.candidateType ?? 'unknown'),
+        protocol: String(stat.protocol ?? 'udp').toUpperCase(),
+        address: addr,
+        port: Number(stat.port ?? 0),
+        ipVersion: ipVersion(addr),
+        relayProtocol: stat.relayProtocol ? String(stat.relayProtocol).toUpperCase() : undefined,
+      };
+      if (info.side === 'local') localMap.set(stat.id, info);
+      else remoteMap.set(stat.id, info);
+    } else if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+      const bytes = Number(stat.bytesReceived ?? 0);
+      const ts = Number(stat.timestamp ?? Date.now());
+      const framesDecoded = Number(stat.framesDecoded ?? 0);
+      const totalDecodeTime = Number(stat.totalDecodeTime ?? 0);
+      let bitrateKbps = 0;
+      if (prevVideo && ts > prevVideo.timestampMs && bytes >= prevVideo.bytesReceived) {
+        const dtSec = (ts - prevVideo.timestampMs) / 1000;
+        bitrateKbps = Math.round(((bytes - prevVideo.bytesReceived) * 8) / (dtSec * 1000));
+      }
+      video = {
+        fps: Number(stat.framesPerSecond ?? 0),
+        bitrateKbps,
+        width: Number(stat.frameWidth ?? 0),
+        height: Number(stat.frameHeight ?? 0),
+        framesDecoded,
+        framesDropped: Number(stat.framesDropped ?? 0),
+        avgDecodeMs: framesDecoded > 0 ? Number(((totalDecodeTime / framesDecoded) * 1000).toFixed(1)) : null,
+        bytesReceived: bytes,
+        timestampMs: ts,
+      };
     }
   });
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let activePair: any = selectedPairId ? report.get(selectedPairId) : undefined;
-  if (!activePair) {
-    report.forEach((stat) => {
-      if (
-        stat.type === 'candidate-pair' &&
-        (stat.selected || (stat.nominated && stat.state === 'succeeded'))
-      ) {
-        activePair = stat;
-      }
+  report.forEach((stat) => {
+    if (stat.type !== 'candidate-pair') return;
+    const isSel = stat.id === selectedPairId || Boolean(stat.selected);
+    if (isSel || (!activePairRaw && stat.nominated && stat.state === 'succeeded')) {
+      activePairRaw = stat;
+    }
+    const loc = localMap.get(stat.localCandidateId);
+    const rem = remoteMap.get(stat.remoteCandidateId);
+    candidatePairs.push({
+      id: stat.id,
+      state: String(stat.state ?? '?'),
+      nominated: Boolean(stat.nominated),
+      selected: isSel,
+      localLabel: loc ? `${loc.candidateType} ${loc.address}:${loc.port}` : String(stat.localCandidateId),
+      remoteLabel: rem ? `${rem.candidateType} ${rem.address}:${rem.port}` : String(stat.remoteCandidateId),
+      requestsSent: Number(stat.requestsSent ?? 0),
+      responsesReceived: Number(stat.responsesReceived ?? 0),
+      rttMs: typeof stat.currentRoundTripTime === 'number' ? Math.round(stat.currentRoundTripTime * 1000) : null,
     });
+  });
+
+  let activePair: CandidatePairStats | null = null;
+  if (activePairRaw) {
+    const loc = localMap.get(activePairRaw.localCandidateId);
+    const rem = remoteMap.get(activePairRaw.remoteCandidateId);
+    const localType = loc?.candidateType ?? 'unknown';
+    const remoteType = rem?.candidateType ?? 'unknown';
+    activePair = {
+      localType,
+      remoteType,
+      localAddress: loc?.address ?? HIDDEN_IP_LABEL,
+      localPort: loc?.port ?? 0,
+      localProtocol: loc?.protocol ?? 'UDP',
+      localIPVersion: loc?.ipVersion ?? HIDDEN_IP_LABEL,
+      remoteAddress: rem?.address ?? HIDDEN_IP_LABEL,
+      remotePort: rem?.port ?? 0,
+      remoteProtocol: rem?.protocol ?? 'UDP',
+      remoteIPVersion: rem?.ipVersion ?? HIDDEN_IP_LABEL,
+      relayProtocol: loc?.relayProtocol,
+      isRelay: localType === 'relay' || remoteType === 'relay',
+      rttMs:
+        typeof activePairRaw.currentRoundTripTime === 'number'
+          ? Math.round(activePairRaw.currentRoundTripTime * 1000)
+          : null,
+      bytesSent: Number(activePairRaw.bytesSent ?? 0),
+      bytesReceived: Number(activePairRaw.bytesReceived ?? 0),
+    };
   }
-  if (!activePair) return null;
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const local: any = report.get(activePair.localCandidateId);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const remote: any = report.get(activePair.remoteCandidateId);
-
-  const localType = String(local?.candidateType ?? '?');
-  const remoteType = String(remote?.candidateType ?? '?');
-  const localAddr = String(local?.address ?? local?.ip ?? '?');
-  const remoteAddr = String(remote?.address ?? remote?.ip ?? '?');
-  const relayProto = local?.relayProtocol ? String(local.relayProtocol).toUpperCase() : undefined;
 
   return {
-    localType,
-    remoteType,
-    localAddress: localAddr,
-    localPort: Number(local?.port ?? 0),
-    localProtocol: String(local?.protocol ?? '?').toUpperCase(),
-    localIPVersion: ipVersion(localAddr),
-    remoteAddress: remoteAddr,
-    remotePort: Number(remote?.port ?? 0),
-    remoteProtocol: String(remote?.protocol ?? '?').toUpperCase(),
-    remoteIPVersion: ipVersion(remoteAddr),
-    relayProtocol: relayProto,
-    isRelay: localType === 'relay' || remoteType === 'relay',
-    rttMs:
-      typeof activePair.currentRoundTripTime === 'number'
-        ? Math.round(activePair.currentRoundTripTime * 1000)
-        : null,
-    bytesSent: Number(activePair.bytesSent ?? 0),
-    bytesReceived: Number(activePair.bytesReceived ?? 0),
+    activePair,
+    localCandidates: Array.from(localMap.values()),
+    remoteCandidates: Array.from(remoteMap.values()),
+    candidatePairs,
+    video,
   };
 }
