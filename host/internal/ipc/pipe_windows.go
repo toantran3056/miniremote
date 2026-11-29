@@ -328,25 +328,33 @@ func (c *PipeConn) ClientPID() (uint32, error) {
 	return pid, nil
 }
 
-// VerifyClientExecutable verifies that the connected pipe client's full executable
-// path matches expectedExePath (case-insensitive).
-func (c *PipeConn) VerifyClientExecutable(expectedExePath string) error {
+// ClientExecutablePath returns the full executable path of the connected pipe client.
+func (c *PipeConn) ClientExecutablePath() (string, error) {
 	pid, err := c.ClientPID()
 	if err != nil {
-		return err
+		return "", err
 	}
 	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return fmt.Errorf("OpenProcess(pid=%d): %w", pid, err)
+		return "", fmt.Errorf("OpenProcess(pid=%d): %w", pid, err)
 	}
 	defer windows.CloseHandle(proc)
 
 	buf := make([]uint16, 1024)
 	size := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(proc, 0, &buf[0], &size); err != nil {
-		return fmt.Errorf("QueryFullProcessImageName(pid=%d): %w", pid, err)
+		return "", fmt.Errorf("QueryFullProcessImageName(pid=%d): %w", pid, err)
 	}
-	actual := windows.UTF16ToString(buf[:size])
+	return windows.UTF16ToString(buf[:size]), nil
+}
+
+// VerifyClientExecutable verifies that the connected pipe client's full executable
+// path matches expectedExePath (case-insensitive).
+func (c *PipeConn) VerifyClientExecutable(expectedExePath string) error {
+	actual, err := c.ClientExecutablePath()
+	if err != nil {
+		return err
+	}
 	if !strings.EqualFold(filepath.Clean(actual), filepath.Clean(expectedExePath)) {
 		return fmt.Errorf("unexpected pipe client exe: got %q, want %q", actual, expectedExePath)
 	}

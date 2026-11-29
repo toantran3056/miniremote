@@ -155,5 +155,10 @@
 - **Controller UI (`web/src/rtc/session.ts`, `web/src/ui/viewer-screen.tsx`):**
   - Hiển thị tên desktop (`Default` / `Winlogon` / `Screen-saver`) trên dòng `Host:` của overlay, huy hiệu `"Bảo mật"` / `"Màn hình chờ"` trên thanh lệnh và banner `"Đang chuyển màn hình..."` khi chuyển desktop hoặc khởi động lại agent mà không ngắt WebRTC.
 - **Kiểm chứng tự động:**
-  - `go test -count=1 ./...`: **PASS** toàn bộ 12 package có test (gồm `ipc` framing/LatestVideoSlot/named-pipe/VerifyClientExecutable/mutex và `service` state machine/backoff/cap/dry-run).
-  - `npm.cmd test`: **PASS** 24/24 test; `npm.cmd run build`: **PASS**.
+  - `go test -count=1 ./...`: **PASS** toàn bộ 12 package có test (gồm `ipc` framing/LatestVideoSlot/named-pipe/VerifyClientExecutable/mutex, `service` state machine/backoff/cap/dry-run, và `peer` `TestHostAlwaysRepliesToFstart`).
+  - `npm.cmd test`: **PASS** 27/27 test (gồm `clipboard-sync.test.ts`); `npm.cmd run build`: **PASS**.
+- **Sửa lỗi Phase 8.1 (Truyền tệp trong chế độ Service & Clipboard gần như tự động, v0.8.1):**
+  - Sửa lỗi gọi `WTSQueryUserToken` bên trong đoạn đã `ImpersonateLoggedOnUser` (mất quyền `SE_TCB_NAME` → báo nhầm `"Cần đăng nhập Windows để dùng tính năng này"`): `WithSessionUserImpersonation` giờ lấy token và `profileDir` trước khi mạo danh rồi truyền `profileDir` vào callback; hỗ trợ fallback `WTSEnumerateSessionsW`.
+  - Sửa `FileTransferController` từ chối ngay `uploadReadyResolvers` khi nhận `ferror` (không bị chờ timeout 15s báo `"Host không phản hồi fstart"`).
+  - Thêm lệnh tự kiểm tra qua Service pipe: `mrhost.exe selftest files` và `mrhost.exe selftest clipboard`.
+  - Nâng cấp clipboard 2 chiều gần như tự động ([clipboard-sync.ts](web/src/features/clipboard-sync.ts)): Máy tính → iPhone/Android ghi đồng bộ ngay ở lần chạm/click kế tiếp (`"Đã chép từ máy tính"` 1.5s); nút `📋 Dán` 1 chạm đọc clipboard điện thoại → Host đặt clipboard + gửi `Ctrl+V` (`clip_paste`); tuỳ chọn `"Tự lấy clipboard điện thoại khi quay lại app"` (mặc định Bật); Windows Chrome/Edge đồng bộ tự động hoàn toàn 2 chiều.

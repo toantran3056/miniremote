@@ -216,6 +216,40 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 				}
 			case "ping":
 				_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{Cmd: "pong"})
+			case "selftest_clipboard":
+				prevText, _ := clipboard.ReadText()
+				if err := clipWatcher.WriteFromRemote(ctrl.Text); err != nil {
+					_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
+						Cmd:   "selftest_clipboard_res",
+						OK:    false,
+						Error: "WriteFromRemote failed: " + err.Error(),
+					})
+					continue
+				}
+				got, err := clipboard.ReadText()
+				if prevText != "" {
+					_ = clipWatcher.WriteFromRemote(prevText)
+				}
+				if err != nil {
+					_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
+						Cmd:   "selftest_clipboard_res",
+						OK:    false,
+						Error: "ReadText failed: " + err.Error(),
+					})
+				} else if got != ctrl.Text {
+					_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
+						Cmd:   "selftest_clipboard_res",
+						OK:    false,
+						Text:  got,
+						Error: "clipboard text mismatch",
+					})
+				} else {
+					_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
+						Cmd:  "selftest_clipboard_res",
+						OK:   true,
+						Text: got,
+					})
+				}
 			case "shutdown":
 				logger.Info("agent received shutdown command")
 				cancel()

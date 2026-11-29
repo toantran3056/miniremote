@@ -340,6 +340,11 @@ export class RtcClient {
     this.sendCtl({ t: 'clip', text });
   }
 
+  sendClipboardAndPaste(text: string): void {
+    if (!text || text.length > 1024 * 1024) return;
+    this.sendCtl({ t: 'clip_paste', text });
+  }
+
   listDir(path: string, reqId: string): void {
     this.sendCtl({ t: 'ls', path, reqId });
   }

@@ -2,7 +2,7 @@ import { DEFAULT_MQTT_BROKERS, DEFAULT_NOSTR_RELAYS } from '../signal/defaults';
 import type { Lang } from './i18n';
 import { isQualityPreset, type QualityPreset } from './quality';
 
-export const APP_VERSION = '0.7.0';
+export const APP_VERSION = '0.8.1';
 
 export type DefaultTouchPref = 'auto' | 'trackpad' | 'direct';
 
@@ -14,6 +14,7 @@ export interface AppSettings {
   lang: Lang;
   qualityPreset: QualityPreset;
   showTouchDebug: boolean;
+  autoReadClipboardOnReturn: boolean;
 }
 
 const STORAGE_KEY = 'miniremote.settings.v1';
@@ -27,6 +28,7 @@ export function defaultSettings(): AppSettings {
     lang: 'vi',
     qualityPreset: 'auto',
     showTouchDebug: false,
+    autoReadClipboardOnReturn: true,
   };
 }
 
@@ -61,6 +63,10 @@ export function loadSettings(): AppSettings {
       lang: parsed.lang === 'en' ? 'en' : 'vi',
       qualityPreset: isQualityPreset(parsed.qualityPreset) ? parsed.qualityPreset : base.qualityPreset,
       showTouchDebug: Boolean(parsed.showTouchDebug),
+      autoReadClipboardOnReturn:
+        typeof parsed.autoReadClipboardOnReturn === 'boolean'
+          ? parsed.autoReadClipboardOnReturn
+          : base.autoReadClipboardOnReturn,
     };
   } catch {
     return base;

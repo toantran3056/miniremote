@@ -50,19 +50,22 @@ type InputPayload struct {
 
 // ControlPayload carries control commands between service and agent.
 type ControlPayload struct {
-	Cmd      string `json:"cmd"` // "set_active", "set_preset", "request_keyframe", "latency_marker", "ping", "pong", "shutdown"
+	Cmd      string `json:"cmd"` // "set_active", "set_preset", "request_keyframe", "latency_marker", "selftest_clipboard", "selftest_clipboard_res", "ping", "pong", "shutdown"
 	Active   bool   `json:"active,omitempty"`
 	Preset   string `json:"preset,omitempty"`
 	MarkerTS uint32 `json:"marker_ts,omitempty"`
+	Text     string `json:"text,omitempty"`
+	OK       bool   `json:"ok,omitempty"`
+	Error    string `json:"err,omitempty"`
 }
 
-// TrayRequest is sent from `mrhost.exe tray` to `mrhost.exe service`.
+// TrayRequest is sent from `mrhost.exe tray` or `mrhost.exe selftest` to `mrhost.exe service`.
 type TrayRequest struct {
 	ID  uint64 `json:"id"`
-	Cmd string `json:"cmd"` // "get_status", "get_localui_url", "disconnect"
+	Cmd string `json:"cmd"` // "get_status", "get_localui_url", "disconnect", "selftest_files", "selftest_clipboard"
 }
 
-// TrayResponse is returned from `mrhost.exe service` to `mrhost.exe tray`.
+// TrayResponse is returned from `mrhost.exe service` to `mrhost.exe tray` / `selftest`.
 type TrayResponse struct {
 	ID        uint64 `json:"id"`
 	OK        bool   `json:"ok"`
@@ -70,6 +73,7 @@ type TrayResponse struct {
 	Connected bool   `json:"connected,omitempty"`
 	PeerName  string `json:"peer_name,omitempty"`
 	HostName  string `json:"host_name,omitempty"`
+	Detail    string `json:"detail,omitempty"`
 	Error     string `json:"err,omitempty"`
 }
 

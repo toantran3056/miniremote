@@ -129,6 +129,21 @@ export function SettingsScreen({
         </summary>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 14 }}>
+          {/* Auto-read phone clipboard on return */}
+          <label style={styles.toggleRow}>
+            <span>
+              {settings.lang === 'en'
+                ? 'Auto-read phone clipboard when returning to app'
+                : 'Tự lấy clipboard điện thoại khi quay lại app'}
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.autoReadClipboardOnReturn}
+              onChange={(e) => patch({ autoReadClipboardOnReturn: (e.target as HTMLInputElement).checked })}
+              style={{ width: 20, height: 20 }}
+            />
+          </label>
+
           {/* Touch Debug Toggle */}
           <label style={styles.toggleRow}>
             <span>{settings.lang === 'en' ? 'Show touch points (debug)' : 'Hiện điểm chạm (debug xoay)'}</span>

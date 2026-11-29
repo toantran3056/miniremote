@@ -48,6 +48,8 @@ var (
 	procCloseDesktop                 = modUser32.NewProc("CloseDesktop")
 	procGetUserObjectInformationW    = modUser32.NewProc("GetUserObjectInformationW")
 	procWTSQueryUserToken            = modWtsapi32.NewProc("WTSQueryUserToken")
+	procWTSEnumerateSessionsW        = modWtsapi32.NewProc("WTSEnumerateSessionsW")
+	procWTSFreeMemory                = modWtsapi32.NewProc("WTSFreeMemory")
 	procImpersonateLoggedOnUser      = modAdvapi32.NewProc("ImpersonateLoggedOnUser")
 	procRevertToSelf                 = modAdvapi32.NewProc("RevertToSelf")
 	procCreateEnvironmentBlock       = modUserenv.NewProc("CreateEnvironmentBlock")
@@ -117,9 +119,66 @@ func ActiveConsoleSessionID() uint32 {
 	return uint32(r)
 }
 
+type wtsSessionInfoW struct {
+	SessionID         uint32
+	WinStationNamePtr *uint16
+	State             uint32
+}
+
+const wtsActive = 0
+
+// FindActiveUserSession returns the active console session ID that has a logged-in
+// interactive user token. Checks WTSGetActiveConsoleSessionId first, then falls back
+// to WTSEnumerateSessionsW for any active non-zero session.
+func FindActiveUserSession() (uint32, error) {
+	sid := ActiveConsoleSessionID()
+	if sid != 0xFFFFFFFF && sid != 0 {
+		var tok windows.Token
+		r, _, err := procWTSQueryUserToken.Call(uintptr(sid), uintptr(unsafe.Pointer(&tok)))
+		if r != 0 && tok != 0 {
+			_ = tok.Close()
+			return sid, nil
+		}
+		// Fall through to enumerate sessions in case console session switched
+		if altSID, ok := findActiveEnumeratedSession(); ok {
+			return altSID, nil
+		}
+		return 0xFFFFFFFF, fmt.Errorf("WTSQueryUserToken(session=%d): %w", sid, err)
+	}
+	if altSID, ok := findActiveEnumeratedSession(); ok {
+		return altSID, nil
+	}
+	return 0xFFFFFFFF, fmt.Errorf("no active user session (console=%d)", sid)
+}
+
+func findActiveEnumeratedSession() (uint32, bool) {
+	var pInfo uintptr
+	var count uint32
+	r, _, _ := procWTSEnumerateSessionsW.Call(0, 0, 1, uintptr(unsafe.Pointer(&pInfo)), uintptr(unsafe.Pointer(&count)))
+	if r == 0 || pInfo == 0 {
+		return 0xFFFFFFFF, false
+	}
+	defer procWTSFreeMemory.Call(pInfo)
+
+	elemSize := unsafe.Sizeof(wtsSessionInfoW{})
+	for i := uint32(0); i < count; i++ {
+		info := (*wtsSessionInfoW)(unsafe.Pointer(pInfo + uintptr(i)*elemSize))
+		if info.SessionID == 0 || info.State != wtsActive {
+			continue
+		}
+		var tok windows.Token
+		r2, _, _ := procWTSQueryUserToken.Call(uintptr(info.SessionID), uintptr(unsafe.Pointer(&tok)))
+		if r2 != 0 && tok != 0 {
+			_ = tok.Close()
+			return info.SessionID, true
+		}
+	}
+	return 0xFFFFFFFF, false
+}
+
 // HasLoggedInUser returns true if sessionID currently has an interactive logged-in user token.
 func HasLoggedInUser(sessionID uint32) bool {
-	if sessionID == 0xFFFFFFFF {
+	if sessionID == 0xFFFFFFFF || sessionID == 0 {
 		return false
 	}
 	var tok windows.Token
@@ -131,18 +190,7 @@ func HasLoggedInUser(sessionID uint32) bool {
 	return true
 }
 
-// ActiveUserProfileDir returns the profile directory (e.g. C:\Users\Alice) for sessionID.
-func ActiveUserProfileDir(sessionID uint32) (string, error) {
-	if sessionID == 0xFFFFFFFF {
-		return "", errors.New("no active console session")
-	}
-	var tok windows.Token
-	r, _, err := procWTSQueryUserToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&tok)))
-	if r == 0 || tok == 0 {
-		return "", fmt.Errorf("WTSQueryUserToken(%d): %w", sessionID, err)
-	}
-	defer tok.Close()
-
+func userProfileDirFromToken(tok windows.Token) (string, error) {
 	var size uint32 = 512
 	buf := make([]uint16, size)
 	r2, _, err2 := procGetUserProfileDirectoryW.Call(uintptr(tok), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
@@ -152,17 +200,38 @@ func ActiveUserProfileDir(sessionID uint32) (string, error) {
 	return syscall.UTF16ToString(buf), nil
 }
 
-// WithSessionUserImpersonation runs fn on an OS-locked thread impersonating the logged-in user of sessionID.
-func WithSessionUserImpersonation(sessionID uint32, fn func() error) error {
-	if sessionID == 0xFFFFFFFF {
+// ActiveUserProfileDir returns the profile directory (e.g. C:\Users\Alice) for sessionID.
+func ActiveUserProfileDir(sessionID uint32) (string, error) {
+	if sessionID == 0xFFFFFFFF || sessionID == 0 {
+		return "", errors.New("no active console session")
+	}
+	var tok windows.Token
+	r, _, err := procWTSQueryUserToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&tok)))
+	if r == 0 || tok == 0 {
+		return "", fmt.Errorf("WTSQueryUserToken(%d): %w", sessionID, err)
+	}
+	defer tok.Close()
+	return userProfileDirFromToken(tok)
+}
+
+// WithSessionUserImpersonation queries the user token and profile directory while still
+// running as LocalSystem (SE_TCB_NAME), then locks the OS thread, impersonates the user,
+// invokes fn(profileDir), and always reverts to self before unlocking the OS thread.
+func WithSessionUserImpersonation(sessionID uint32, fn func(profileDir string) error) error {
+	if sessionID == 0xFFFFFFFF || sessionID == 0 {
 		return errors.New("no active console session")
 	}
 	var tok windows.Token
 	r, _, err := procWTSQueryUserToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&tok)))
 	if r == 0 || tok == 0 {
-		return fmt.Errorf("no logged-in user in session %d: %w", sessionID, err)
+		return fmt.Errorf("WTSQueryUserToken(%d): %w", sessionID, err)
 	}
 	defer tok.Close()
+
+	profileDir, err := userProfileDirFromToken(tok)
+	if err != nil {
+		return err
+	}
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -172,7 +241,27 @@ func WithSessionUserImpersonation(sessionID uint32, fn func() error) error {
 		return fmt.Errorf("ImpersonateLoggedOnUser: %w", err2)
 	}
 	defer procRevertToSelf.Call()
-	return fn()
+	return fn(profileDir)
+}
+
+// GetFileOwner returns the Windows account name ("DOMAIN\User") owning path.
+func GetFileOwner(path string) (string, error) {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "", fmt.Errorf("GetNamedSecurityInfo: %w", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return "", fmt.Errorf("SD.Owner: %w", err)
+	}
+	acct, domain, _, err := owner.LookupAccount("")
+	if err != nil {
+		return owner.String(), nil
+	}
+	if domain != "" {
+		return domain + `\` + acct, nil
+	}
+	return acct, nil
 }
 
 // SwitchThreadToInputDesktop attaches the calling OS-locked thread to the currently active

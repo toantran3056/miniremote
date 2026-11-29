@@ -35,7 +35,7 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-const appVersion = "0.8.0-dev"
+const appVersion = "0.8.1-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -69,6 +69,8 @@ func main() {
 		runStatusCmd(os.Args[2:])
 	case "logs":
 		runLogsCmd(os.Args[2:])
+	case "selftest":
+		runSelftestCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
 		printUsage()
@@ -77,7 +79,18 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("Usage: mrhost <install|uninstall|update|status|logs|service|agent|tray|pair|run-console|diag|version> [flags]")
+	fmt.Println("Usage: mrhost <install|uninstall|update|status|logs|selftest|service|agent|tray|pair|run-console|diag|version> [flags]")
+}
+
+func runSelftestCmd(args []string) {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "Usage: mrhost selftest <files|clipboard>")
+		os.Exit(1)
+	}
+	if err := service.RunSelftest(args[0]); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 }
 
 func runServiceCmd(args []string) {

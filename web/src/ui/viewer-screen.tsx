@@ -2,6 +2,7 @@ import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DeviceIdentity } from '../crypto/identity';
 import { type SavedHost, saveHost } from '../crypto/store';
+import { ClipboardSyncState } from '../features/clipboard-sync';
 import type { HostDirEntry, TransferItem } from '../features/files';
 import { t } from '../features/i18n';
 import { clampFabPosition, getSafeAreaInsets, getViewportSize } from '../features/layout';
@@ -131,12 +132,14 @@ export function ViewerScreen({
   const [sensitivity, setSensitivity] = useState<number>(settings.trackpadSensitivity);
   const [toastMsg, setToastMsg] = useState('');
 
-  // Phase 7A: Clipboard state (in-memory only, max 5 items each direction)
+  // Phase 7A / 8.1: Near-automatic 2-way clipboard state (in-memory only, max 5 items each direction)
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
   const [clipFromHost, setClipFromHost] = useState<string[]>([]);
   const [clipToHost, setClipToHost] = useState<string[]>([]);
   const [clipToastText, setClipToastText] = useState<string | null>(null);
-  const lastLocalClipRef = useRef('');
+  const clipSyncRef = useRef<ClipboardSyncState>(new ClipboardSyncState());
+  const autoReadClipRef = useRef<boolean>(settings.autoReadClipboardOnReturn);
+  autoReadClipRef.current = settings.autoReadClipboardOnReturn;
 
   // Phase 7B: File Transfer state
   const [filesPanelOpen, setFilesPanelOpen] = useState(false);
@@ -222,11 +225,11 @@ export function ViewerScreen({
   const latencyLoopRef = useRef<number | null>(null);
   const lastDecodedMarkerRef = useRef<number>(0);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, durationMs = 3500) => {
     setToastMsg(msg);
     setTimeout(() => {
       setToastMsg((prev) => (prev === msg ? '' : prev));
-    }, 3500);
+    }, durationMs);
   };
 
   // Start / restart RTC client helper
@@ -251,17 +254,18 @@ export function ViewerScreen({
       },
       onNotice: (msg) => showToast(msg),
       onClipboard: (text) => {
+        if (!clipSyncRef.current.onHostClipboard(text)) return;
         setClipFromHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
-        lastLocalClipRef.current = text;
         const mobile = isIOSDevice() || /Android/i.test(navigator.userAgent);
         if (!mobile && document.hasFocus() && navigator.clipboard?.writeText) {
+          clipSyncRef.current.markWriteSucceeded(text);
           void navigator.clipboard.writeText(text).then(
-            () => showToast('Đã đồng bộ clipboard từ máy Windows'),
-            () => setClipToastText(text),
+            () => showToast('Đã chép từ máy tính', 1500),
+            () => clipSyncRef.current.restorePendingWrite(text),
           );
-        } else {
-          setClipToastText(text);
         }
+        // On mobile (iOS/Android), keep text pending in clipSyncRef so the very next
+        // user touch/click writes it synchronously inside that gesture's activation!
       },
       onLsResult: (res) => {
         setDirLoading(false);
@@ -448,26 +452,124 @@ export function ViewerScreen({
     touchCtrlRef.current?.setSensitivity(sensitivity);
   }, [sensitivity]);
 
-  // Phase 7A: Desktop auto-send clipboard on window focus if changed
+  // Near-automatic 2-way clipboard:
+  // - Desktop (Windows Chrome/Edge): auto-read on focus + every 1s while focused.
+  // - Mobile (iPhone/Android): write pending Host clip synchronously on next user gesture;
+  //   on returning from background, optionally read phone clipboard on first gesture (no auto-paste).
   useEffect(() => {
     const mobile = isIOSDevice() || /Android/i.test(navigator.userAgent);
-    if (mobile) return;
-    const onFocus = async () => {
+
+    const readAndSendLocalClip = () => {
       if (rtcStateRef.current?.ctlState !== 'open' || !navigator.clipboard?.readText) return;
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text && text !== lastLocalClipRef.current) {
-          lastLocalClipRef.current = text;
-          rtcRef.current?.sendClipboard(text);
-          setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+      void navigator.clipboard.readText().then(
+        (text) => {
+          if (text && clipSyncRef.current.acceptLocalRead(text)) {
+            rtcRef.current?.sendClipboard(text);
+            setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+          }
+        },
+        () => {
+          // Permission not granted; ignore silently
+        },
+      );
+    };
+
+    const onGestureCapture = () => {
+      // 1. Flush any pending Host -> device clipboard write synchronously inside user gesture
+      const pending = clipSyncRef.current.getPendingWrite();
+      if (pending && navigator.clipboard?.writeText) {
+        clipSyncRef.current.markWriteSucceeded(pending);
+        try {
+          let p: Promise<void>;
+          if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+            const blob = new Blob([pending], { type: 'text/plain' });
+            p = navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]).catch(() =>
+              navigator.clipboard.writeText(pending),
+            );
+          } else {
+            p = navigator.clipboard.writeText(pending);
+          }
+          void p.then(
+            () => showToast('Đã chép từ máy tính', 1500),
+            () => clipSyncRef.current.restorePendingWrite(pending),
+          );
+        } catch {
+          clipSyncRef.current.restorePendingWrite(pending);
         }
-      } catch {
-        // Permission not granted; user can use Clipboard button
+        return;
+      }
+
+      // 2. On mobile, if app just returned to foreground, try 1-time readText on first tap
+      if (mobile && clipSyncRef.current.consumeForegroundReadFlag(autoReadClipRef.current)) {
+        readAndSendLocalClip();
       }
     };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (mobile) {
+          clipSyncRef.current.onReturnForeground();
+        } else {
+          readAndSendLocalClip();
+        }
+      }
+    };
+
+    const onFocus = () => {
+      if (mobile) {
+        clipSyncRef.current.onReturnForeground();
+      } else {
+        readAndSendLocalClip();
+      }
+    };
+
+    document.addEventListener('touchend', onGestureCapture, { capture: true, passive: true });
+    document.addEventListener('pointerup', onGestureCapture, { capture: true, passive: true });
+    document.addEventListener('click', onGestureCapture, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+
+    let desktopPoll: ReturnType<typeof setInterval> | null = null;
+    if (!mobile) {
+      desktopPoll = setInterval(() => {
+        if (document.hasFocus()) {
+          readAndSendLocalClip();
+        }
+      }, 1000);
+    }
+
+    return () => {
+      document.removeEventListener('touchend', onGestureCapture, true);
+      document.removeEventListener('pointerup', onGestureCapture, true);
+      document.removeEventListener('click', onGestureCapture, true);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      if (desktopPoll) clearInterval(desktopPoll);
+    };
   }, []);
+
+  const handleOneTapPaste = () => {
+    if (!navigator.clipboard?.readText) {
+      setClipPanelOpen(true);
+      return;
+    }
+    void navigator.clipboard.readText().then(
+      (text) => {
+        if (!text) {
+          setClipPanelOpen(true);
+          return;
+        }
+        clipSyncRef.current.acceptLocalRead(text);
+        setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+        rtcRef.current?.sendClipboardAndPaste(text);
+        showToast('Đã dán vào máy tính', 1500);
+      },
+      () => {
+        // Permission denied -> fall back to manual paste box / history panel
+        setClipPanelOpen(true);
+      },
+    );
+  };
 
   // Desktop keyboard capture & focus release
   useEffect(() => {
@@ -968,7 +1070,7 @@ export function ViewerScreen({
           fromHost={clipFromHost}
           toHost={clipToHost}
           onSendText={(text) => {
-            lastLocalClipRef.current = text;
+            clipSyncRef.current.acceptLocalRead(text);
             rtcRef.current?.sendClipboard(text);
             setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
           }}
@@ -1181,10 +1283,14 @@ export function ViewerScreen({
               <button
                 type="button"
                 style={{ ...styles.tbBtn, background: clipPanelOpen ? '#0284c7' : '#334155' }}
-                onClick={() => setClipPanelOpen((v) => !v)}
-                title="Clipboard"
+                onClick={handleOneTapPaste}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setClipPanelOpen((v) => !v);
+                }}
+                title="Dán từ điện thoại vào máy tính (giữ/chuột phải để mở lịch sử)"
               >
-                📋
+                📋 Dán
               </button>
 
               <button

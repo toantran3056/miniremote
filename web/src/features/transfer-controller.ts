@@ -49,7 +49,7 @@ export class FileTransferController {
   private downloadQueue: DownloadTask[] = [];
   private activeCount = 0;
 
-  private uploadReadyResolvers = new Map<string, () => void>();
+  private uploadReadyResolvers = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
   private uploadAckResolvers = new Map<string, { resolve: (savedName: string) => void; reject: (e: Error) => void }>();
   private canceledIds = new Set<string>();
   private activeDCs = new Map<string, RTCDataChannel>();
@@ -148,6 +148,11 @@ export class FileTransferController {
       void dl.sink.abort();
       this.activeDownloads.delete(id);
     }
+    const ready = this.uploadReadyResolvers.get(id);
+    if (ready) {
+      this.uploadReadyResolvers.delete(id);
+      ready.reject(new Error('Đã huỷ'));
+    }
     const ack = this.uploadAckResolvers.get(id);
     if (ack) {
       this.uploadAckResolvers.delete(id);
@@ -179,11 +184,12 @@ export class FileTransferController {
     if (!id) return;
 
     switch (msg.t) {
-      case 'fready': {
+      case 'fready':
+      case 'fstart_ok': {
         const res = this.uploadReadyResolvers.get(id);
         if (res) {
           this.uploadReadyResolvers.delete(id);
-          res();
+          res.resolve();
         }
         break;
       }
@@ -196,7 +202,12 @@ export class FileTransferController {
         break;
       }
       case 'ferror': {
-        const errMsg = String(msg.msg ?? 'Lỗi truyền tệp');
+        const errMsg = String(msg.reason ?? msg.msg ?? 'Lỗi truyền tệp');
+        const ready = this.uploadReadyResolvers.get(id);
+        if (ready) {
+          this.uploadReadyResolvers.delete(id);
+          ready.reject(new Error(errMsg));
+        }
         const ack = this.uploadAckResolvers.get(id);
         if (ack) {
           this.uploadAckResolvers.delete(id);
@@ -319,9 +330,15 @@ export class FileTransferController {
           this.uploadReadyResolvers.delete(task.id);
           reject(new Error('Host không phản hồi fstart'));
         }, 15_000);
-        this.uploadReadyResolvers.set(task.id, () => {
-          clearTimeout(tmr);
-          resolve();
+        this.uploadReadyResolvers.set(task.id, {
+          resolve: () => {
+            clearTimeout(tmr);
+            resolve();
+          },
+          reject: (e) => {
+            clearTimeout(tmr);
+            reject(e);
+          },
         });
       });
 

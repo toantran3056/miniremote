@@ -95,8 +95,7 @@ type Callbacks struct {
 	// Phase 8 service-mode hooks (nil in run-console mode)
 	OnRemoteInput func(kind string, payload []byte)
 	OnSAS         func() error
-	FileOpWrapper func(fn func() error) error
-	UserProfileFn func() (string, error)
+	FileOpWrapper func(fn func(profileDir string) error) error
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -458,18 +457,32 @@ func (s *Session) handleCtlText(raw []byte) {
 		if s.cb.OnClipboardFromRemote != nil && len(msg.Text) <= 1024*1024 {
 			s.cb.OnClipboardFromRemote(msg.Text)
 		}
+	case "clip_paste":
+		if s.cb.OnClipboardFromRemote != nil && len(msg.Text) > 0 && len(msg.Text) <= 1024*1024 {
+			s.cb.OnClipboardFromRemote(msg.Text)
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				if s.closed.Load() {
+					return
+				}
+				if s.cb.OnRemoteInput != nil {
+					rawCombo, _ := json.Marshal(map[string]any{"t": "combo", "keys": []string{"ControlLeft", "KeyV"}})
+					s.cb.OnRemoteInput("ctl", rawCombo)
+				} else if s.inputCtrl != nil {
+					s.inputCtrl.Combo([]string{"ControlLeft", "KeyV"})
+				}
+			}()
+		}
 	case "ls":
 		var entries []files.Entry
-		err := s.withFileUser(func() error {
-			roots, rErr := s.allowedRoots()
-			if rErr != nil {
-				return rErr
-			}
+		err := s.withFileUser(func(profileDir string) error {
+			roots := s.allowedRootsFor(profileDir)
 			var lErr error
 			entries, lErr = files.ListDir(msg.Path, roots)
 			return lErr
 		})
 		if err != nil {
+			s.logger.Warn("file ls failed", "path", msg.Path, "err", err)
 			s.sendCtlJSON(map[string]any{"t": "ls_res", "reqId": msg.ReqID, "path": msg.Path, "error": err.Error()})
 		} else {
 			s.sendCtlJSON(map[string]any{"t": "ls_res", "reqId": msg.ReqID, "path": msg.Path, "entries": entries})
@@ -886,51 +899,54 @@ func (s *Session) SetVideoCongested(congested bool) {
 	s.videoUnderTarget.Store(congested)
 }
 
-func (s *Session) withFileUser(fn func() error) error {
+func (s *Session) withFileUser(fn func(profileDir string) error) error {
 	if s.cb.FileOpWrapper != nil {
 		return s.cb.FileOpWrapper(fn)
 	}
-	return fn()
+	return fn("")
 }
 
-func (s *Session) allowedRoots() ([]files.RootEntry, error) {
-	if s.cb.UserProfileFn != nil {
-		prof, err := s.cb.UserProfileFn()
-		if err != nil {
-			return nil, err
-		}
-		return files.AllowedRootsForProfile(prof), nil
+func (s *Session) allowedRootsFor(profileDir string) []files.RootEntry {
+	if profileDir != "" {
+		return files.AllowedRootsForProfile(profileDir)
 	}
-	return files.AllowedRoots(), nil
+	return files.AllowedRoots()
 }
 
-func (s *Session) downloadDir() (string, error) {
+func (s *Session) downloadDirFor(profileDir string) string {
 	if s.cb.FileDownloadDir != "" {
-		return s.cb.FileDownloadDir, nil
+		return s.cb.FileDownloadDir
 	}
-	if s.cb.UserProfileFn != nil {
-		prof, err := s.cb.UserProfileFn()
-		if err != nil {
-			return "", err
-		}
-		return files.DownloadDirForProfile(prof), nil
+	if profileDir != "" {
+		return files.DownloadDirForProfile(profileDir)
 	}
-	return files.DefaultDownloadDir(), nil
+	return files.DefaultDownloadDir()
+}
+
+func (s *Session) sendFileError(idHex, reason string) {
+	s.sendCtlJSON(map[string]any{
+		"t":      "ferror",
+		"id":     idHex,
+		"msg":    reason,
+		"reason": reason,
+	})
 }
 
 func (s *Session) handleFileUploadStart(idHex, name string, size int64) {
+	if idHex == "" || name == "" || size < 0 {
+		s.sendFileError(idHex, "tham số fstart không hợp lệ")
+		return
+	}
 	var rec *files.Receiver
-	err := s.withFileUser(func() error {
-		dir, dErr := s.downloadDir()
-		if dErr != nil {
-			return dErr
-		}
+	err := s.withFileUser(func(profileDir string) error {
+		dir := s.downloadDirFor(profileDir)
 		var rErr error
 		rec, rErr = files.NewReceiver(dir, idHex, name, size)
 		return rErr
 	})
 	if err != nil {
-		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		s.logger.Warn("fstart failed", "id", idHex, "name", name, "err", err)
+		s.sendFileError(idHex, err.Error())
 		return
 	}
 	s.fileMu.Lock()
@@ -989,11 +1005,12 @@ func (s *Session) handleFileUploadEnd(idHex, expectedSHA256 string) {
 		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": "transfer not found"})
 		return
 	}
-	err := s.withFileUser(func() error {
+	err := s.withFileUser(func(_ string) error {
 		return rec.Finish(expectedSHA256)
 	})
 	if err != nil {
-		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		s.logger.Warn("fend finish failed", "id", idHex, "err", err)
+		s.sendFileError(idHex, err.Error())
 		return
 	}
 	s.sendCtlJSON(map[string]any{"t": "fack", "id": idHex, "ok": true, "savedName": rec.FinalName})
@@ -1007,11 +1024,8 @@ func (s *Session) handleFileDownloadRequest(idHex, rawPath string) {
 		validPath string
 		info      os.FileInfo
 	)
-	err := s.withFileUser(func() error {
-		roots, rErr := s.allowedRoots()
-		if rErr != nil {
-			return rErr
-		}
+	err := s.withFileUser(func(profileDir string) error {
+		roots := s.allowedRootsFor(profileDir)
 		vp, vErr := files.ValidatePath(rawPath, roots)
 		if vErr != nil {
 			return vErr
@@ -1025,7 +1039,8 @@ func (s *Session) handleFileDownloadRequest(idHex, rawPath string) {
 		return nil
 	})
 	if err != nil {
-		s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+		s.logger.Warn("fget failed", "id", idHex, "path", rawPath, "err", err)
+		s.sendFileError(idHex, err.Error())
 		return
 	}
 
@@ -1094,14 +1109,14 @@ func (s *Session) streamFileDownload(idHex, filePath string, dc *webrtc.DataChan
 	}
 
 	var shaHex string
-	err := s.withFileUser(func() error {
+	err := s.withFileUser(func(_ string) error {
 		var sErr error
 		shaHex, sErr = files.SendFileOverDataChannel(ctx, dc, filePath, idHex, chunkSize, paceFn)
 		return sErr
 	})
 	if err != nil {
 		if ctx.Err() == nil {
-			s.sendCtlJSON(map[string]any{"t": "ferror", "id": idHex, "msg": err.Error()})
+			s.sendFileError(idHex, err.Error())
 		}
 		return
 	}

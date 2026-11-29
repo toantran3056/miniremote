@@ -3,6 +3,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/encode"
+	"miniremote/host/internal/ipc"
 	"miniremote/host/internal/logrot"
 	"miniremote/host/internal/winutil"
 )
@@ -339,6 +341,52 @@ func PrintLogs(dataDir string, lines int) error {
 		fmt.Println(l)
 	}
 	return nil
+}
+
+// RunSelftest asks the running MiniRemote Windows Service over the tray pipe to
+// run an end-to-end self-test ("files" or "clipboard") under the active logged-in user.
+func RunSelftest(kind string) error {
+	var cmd string
+	switch kind {
+	case "files":
+		cmd = "selftest_files"
+	case "clipboard":
+		cmd = "selftest_clipboard"
+	default:
+		return fmt.Errorf("không hỗ trợ selftest %q (dùng: files | clipboard)", kind)
+	}
+
+	conn, err := ipc.DialPipe(ipc.TrayPipeName, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("không kết nối được tới MiniRemote Service (hãy kiểm tra mrhost.exe status): %w", err)
+	}
+	defer conn.Close()
+	fc := ipc.NewFrameConn(conn)
+
+	if err := fc.SendJSON(ipc.MsgTrayReq, ipc.TrayRequest{ID: 1, Cmd: cmd}); err != nil {
+		return fmt.Errorf("gửi yêu cầu selftest thất bại: %w", err)
+	}
+	for {
+		mt, payload, err := fc.Recv()
+		if err != nil {
+			return fmt.Errorf("đọc kết quả selftest thất bại: %w", err)
+		}
+		if mt != ipc.MsgTrayResp {
+			continue
+		}
+		var resp ipc.TrayResponse
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			return err
+		}
+		if resp.Detail != "" {
+			fmt.Print(resp.Detail)
+		}
+		if !resp.OK {
+			return fmt.Errorf("selftest %s THẤT BẠI: %s", kind, resp.Error)
+		}
+		fmt.Printf("==> selftest %s: ĐẠT (PASS)\n", kind)
+		return nil
+	}
 }
 
 func stateString(st svc.State) string {

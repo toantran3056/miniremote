@@ -4,6 +4,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -22,6 +25,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 
 	"miniremote/host/internal/config"
+	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
 	"miniremote/host/internal/ipc"
 	"miniremote/host/internal/localui"
@@ -155,8 +159,9 @@ type serviceRuntime struct {
 	agentSID   uint32
 	trayProc   windows.Handle
 
-	trayMu      sync.Mutex
-	trayClients map[*ipc.FrameConn]struct{}
+	trayMu         sync.Mutex
+	trayClients    map[*ipc.FrameConn]struct{}
+	selftestClipCh chan ipc.ControlPayload
 
 	netMu       sync.Mutex
 	portMapping *netmap.Mapping
@@ -199,9 +204,10 @@ func newRuntime(dataDir string) (*serviceRuntime, error) {
 		tracks:      make(map[string]*webrtc.TrackLocalStaticSample),
 		activeMeta:  make(map[string]sessionMeta),
 		lastPreset:  "fast",
-		videoSlot:   ipc.NewLatestVideoSlot(),
-		trayClients: make(map[*ipc.FrameConn]struct{}),
-		eventCh:     make(chan func(), 32),
+		videoSlot:      ipc.NewLatestVideoSlot(),
+		trayClients:    make(map[*ipc.FrameConn]struct{}),
+		selftestClipCh: make(chan ipc.ControlPayload, 1),
+		eventCh:        make(chan func(), 32),
 	}, nil
 }
 
@@ -518,8 +524,8 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							return nil
 						},
 						OnClipboardFromRemote: func(text string) {
-							sid := winutil.ActiveConsoleSessionID()
-							if !winutil.HasLoggedInUser(sid) {
+							if _, err := winutil.FindActiveUserSession(); err != nil {
+								r.logger.Warn("clipboard from remote skipped (no active user session)", "err", err)
 								return
 							}
 							r.sendAgentClipboard(text)
@@ -535,19 +541,13 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							r.logger.Info("sending SAS (Ctrl+Alt+Del)")
 							return winutil.SendSAS(false)
 						},
-						FileOpWrapper: func(fn func() error) error {
-							sid := winutil.ActiveConsoleSessionID()
-							if !winutil.HasLoggedInUser(sid) {
+						FileOpWrapper: func(fn func(profileDir string) error) error {
+							sid, err := winutil.FindActiveUserSession()
+							if err != nil {
+								r.logger.Warn("file op rejected: no active user session", "err", err)
 								return errors.New(errNeedWindowsLogin)
 							}
 							return winutil.WithSessionUserImpersonation(sid, fn)
-						},
-						UserProfileFn: func() (string, error) {
-							sid := winutil.ActiveConsoleSessionID()
-							if !winutil.HasLoggedInUser(sid) {
-								return "", errors.New(errNeedWindowsLogin)
-							}
-							return winutil.ActiveUserProfileDir(sid)
 						},
 						OnClosed: func(sid string) {
 							r.sessMu.Lock()
@@ -958,6 +958,15 @@ func (r *serviceRuntime) readAgentLoop(fc *ipc.FrameConn) {
 				}
 				r.sessMu.Unlock()
 			}
+
+		case ipc.MsgControl:
+			var ctrl ipc.ControlPayload
+			if json.Unmarshal(payload, &ctrl) == nil && ctrl.Cmd == "selftest_clipboard_res" {
+				select {
+				case r.selftestClipCh <- ctrl:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -1004,8 +1013,9 @@ func (r *serviceRuntime) runTrayPipeServer(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		if err := conn.VerifyClientExecutable(r.selfExe); err != nil {
-			r.logger.Warn("rejected unauthorized tray pipe client", "err", err)
+		exePath, err := conn.ClientExecutablePath()
+		if err != nil || !strings.EqualFold(filepath.Base(exePath), "mrhost.exe") {
+			r.logger.Warn("rejected unauthorized tray pipe client", "exe", exePath, "err", err)
 			_ = conn.Close()
 			continue
 		}
@@ -1053,11 +1063,130 @@ func (r *serviceRuntime) handleTrayClient(conn *ipc.PipeConn) {
 			}
 		case "disconnect":
 			r.disconnectAll()
+		case "selftest_files":
+			detail, err := r.runSelftestFiles()
+			resp.Detail = detail
+			if err != nil {
+				resp.OK = false
+				resp.Error = err.Error()
+			}
+		case "selftest_clipboard":
+			detail, err := r.runSelftestClipboard()
+			resp.Detail = detail
+			if err != nil {
+				resp.OK = false
+				resp.Error = err.Error()
+			}
 		default:
 			resp.OK = false
 			resp.Error = "unknown cmd"
 		}
 		_ = fc.SendJSON(ipc.MsgTrayResp, resp)
+	}
+}
+
+func (r *serviceRuntime) runSelftestFiles() (string, error) {
+	var b strings.Builder
+	sid, err := winutil.FindActiveUserSession()
+	if err != nil {
+		fmt.Fprintf(&b, "[FAIL] Tìm session user đang đăng nhập: %v\n", err)
+		return b.String(), err
+	}
+	fmt.Fprintf(&b, "[OK]   Session user đang đăng nhập: %d\n", sid)
+
+	testData := []byte("MiniRemote selftest files — tiếng Việt UTF-8: ăâđêôơư ĂÂĐÊÔƠƯ 1234567890\n")
+	wantSum := sha256.Sum256(testData)
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	err = winutil.WithSessionUserImpersonation(sid, func(profileDir string) error {
+		fmt.Fprintf(&b, "[OK]   Impersonate user thành công, profile: %s\n", profileDir)
+		dir := files.DownloadDirForProfile(profileDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(&b, "[FAIL] Tạo thư mục %s: %v\n", dir, err)
+			return err
+		}
+		testPath := filepath.Join(dir, fmt.Sprintf(".miniremote-selftest-%d.tmp", time.Now().UnixNano()))
+		if err := os.WriteFile(testPath, testData, 0o644); err != nil {
+			fmt.Fprintf(&b, "[FAIL] Ghi tệp thử %s: %v\n", testPath, err)
+			return err
+		}
+		defer os.Remove(testPath)
+		fmt.Fprintf(&b, "[OK]   Đã ghi tệp thử (%d byte): %s\n", len(testData), testPath)
+
+		owner, oErr := winutil.GetFileOwner(testPath)
+		if oErr != nil {
+			fmt.Fprintf(&b, "[WARN] Không đọc được chủ sở hữu tệp: %v\n", oErr)
+		} else {
+			fmt.Fprintf(&b, "[OK]   Chủ sở hữu tệp (NTFS Owner): %s\n", owner)
+		}
+
+		got, err := os.ReadFile(testPath)
+		if err != nil {
+			fmt.Fprintf(&b, "[FAIL] Đọc lại tệp thử: %v\n", err)
+			return err
+		}
+		gotSum := sha256.Sum256(got)
+		gotHex := hex.EncodeToString(gotSum[:])
+		if gotHex != wantHex {
+			fmt.Fprintf(&b, "[FAIL] SHA-256 không khớp: got=%s want=%s\n", gotHex, wantHex)
+			return errors.New("sha256 mismatch")
+		}
+		fmt.Fprintf(&b, "[OK]   Đọc lại & kiểm tra SHA-256 khớp (%s...)\n", gotHex[:16])
+
+		if err := os.Remove(testPath); err != nil {
+			fmt.Fprintf(&b, "[FAIL] Xoá tệp thử: %v\n", err)
+			return err
+		}
+		fmt.Fprintf(&b, "[OK]   Đã xoá tệp thử gọn gàng.\n")
+		return nil
+	})
+	return b.String(), err
+}
+
+func (r *serviceRuntime) runSelftestClipboard() (string, error) {
+	var b strings.Builder
+	sid, err := winutil.FindActiveUserSession()
+	if err != nil {
+		fmt.Fprintf(&b, "[FAIL] Tìm session user đang đăng nhập: %v\n", err)
+		return b.String(), err
+	}
+	fmt.Fprintf(&b, "[OK]   Session user đang đăng nhập: %d\n", sid)
+
+	r.agentMu.Lock()
+	fc := r.agentConn
+	r.agentMu.Unlock()
+	if fc == nil {
+		fmt.Fprintf(&b, "[FAIL] Agent của session chưa kết nối về Service.\n")
+		return b.String(), errors.New("agent not connected")
+	}
+	fmt.Fprintf(&b, "[OK]   Agent đã kết nối pipe.\n")
+
+	// Drain stale responses
+	select {
+	case <-r.selftestClipCh:
+	default:
+	}
+
+	sample := "MiniRemote kiểm tra clipboard tiếng Việt: ăâđêôơư ĂÂĐÊÔƠƯ ✓"
+	if err := fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
+		Cmd:  "selftest_clipboard",
+		Text: sample,
+	}); err != nil {
+		fmt.Fprintf(&b, "[FAIL] Gửi lệnh tới agent: %v\n", err)
+		return b.String(), err
+	}
+
+	select {
+	case res := <-r.selftestClipCh:
+		if !res.OK {
+			fmt.Fprintf(&b, "[FAIL] Agent báo lỗi: %s\n", res.Error)
+			return b.String(), errors.New(res.Error)
+		}
+		fmt.Fprintf(&b, "[OK]   Đặt và đọc lại clipboard UTF-8 tiếng Việt khớp 100%% (đã khôi phục clipboard cũ).\n")
+		return b.String(), nil
+	case <-time.After(5 * time.Second):
+		fmt.Fprintf(&b, "[FAIL] Hết thời gian chờ agent phản hồi clipboard.\n")
+		return b.String(), errors.New("clipboard selftest timeout")
 	}
 }
 
