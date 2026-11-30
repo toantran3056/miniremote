@@ -281,8 +281,8 @@ func (s *Session) wireHandlers() {
 			s.hasSrflxCand = true
 		}
 		s.mu.Unlock()
-		s.logger.Debug("gathered local ICE candidate", "session", s.ID, "type", c.Typ.String(),
-			"proto", c.Protocol.String(), "addr", fmt.Sprintf("%s:%d", c.Address, c.Port))
+		s.logger.Info("gathered local ICE candidate", "session", s.ID, "type", c.Typ.String(),
+			"proto", c.Protocol.String(), "addr", fmt.Sprintf("%s:%d", maskCandidateIP(c.Address), c.Port))
 		if s.cb.SendCandidate != nil {
 			if err := s.cb.SendCandidate(s.ID, c.ToJSON()); err != nil {
 				s.logger.Debug("send ice candidate failed", "session", s.ID, "err", err)

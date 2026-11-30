@@ -360,6 +360,8 @@ func (t *Tray) showMenu(hwnd uintptr) {
 		procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
 	}
 
+	appendItem(mfString|mfGrayed, 0, "MiniRemote — Dịch vụ đang chạy")
+	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	appendItem(mfString, cmdShowPair, "Hiện mã ghép nối")
 	appendItem(mfString, cmdDevices, "Thiết bị tin cậy")
 
@@ -377,7 +379,7 @@ func (t *Tray) showMenu(hwnd uintptr) {
 	}
 	appendItem(mfString, cmdOpenDownloads, "Mở thư mục tải về")
 	appendItem(mfString, cmdOpenLogs, "Mở thư mục log")
-	appendItem(mfString, cmdCheckUpdate, "Kiểm tra cập nhật")
+	appendItem(mfString, cmdCheckUpdate, "Kiểm tra cập nhật ngay")
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	appendItem(mfString, cmdQuit, "Thoát")
 

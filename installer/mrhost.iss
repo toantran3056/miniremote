@@ -77,7 +77,9 @@ Source: "..\bin\mrhost.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{commonprograms}\MiniRemote"; Filename: "{app}\mrhost.exe"; IconFilename: "{app}\mrhost.exe"
+Name: "{commonprograms}\MiniRemote – Điều khiển máy khác"; Filename: "{app}\mrhost.exe"; Parameters: "open-controller"; IconFilename: "{app}\mrhost.exe"
 Name: "{commondesktop}\MiniRemote"; Filename: "{app}\mrhost.exe"; IconFilename: "{app}\mrhost.exe"; Tasks: desktopicon
+Name: "{commondesktop}\MiniRemote – Điều khiển máy khác"; Filename: "{app}\mrhost.exe"; Parameters: "open-controller"; IconFilename: "{app}\mrhost.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\mrhost.exe"; Parameters: "open-ui --pair --wait 15"; Description: "{cm:OpenQRDesc}"; Flags: runhidden nowait postinstall runasoriginaluser; Check: ShouldOpenLocalUI

@@ -2,6 +2,7 @@ import { bytesToUtf8, toBase64Url, utf8ToBytes } from '../crypto/encoding';
 import { decodePubKey32, type DeviceIdentity, topicFromPubB64 } from '../crypto/identity';
 import { markHostKeyRotated, type SavedHost } from '../crypto/store';
 import { signDetachedAsync } from '../crypto/webcrypto';
+import { APP_VERSION } from '../features/version';
 import {
   DEFAULT_MQTT_BROKERS,
   DEFAULT_NOSTR_RELAYS,
@@ -172,6 +173,7 @@ export class RtcClient {
     candidatePairs: CandidatePairRow[];
   }> = [];
   private hostIceDiag: Record<string, unknown> | null = null;
+  private logLines: string[] = [];
 
   // Bandwidth test hooks (for debug-rtc)
   private bwUpReadyResolve: (() => void) | null = null;
@@ -223,7 +225,13 @@ export class RtcClient {
   }
 
   private log(msg: string): void {
-    this.opts.onLog(msg);
+    const ts = new Date().toISOString().slice(11, 23);
+    const entry = `[${ts}] ${msg}`;
+    this.logLines.push(entry);
+    if (this.logLines.length > 120) {
+      this.logLines.shift();
+    }
+    this.opts.onLog(entry);
   }
 
   start(): void {
@@ -391,9 +399,11 @@ export class RtcClient {
   }
 
   formatDiagLog(extraLogs: string[] = []): string {
+    const combinedLogs = extraLogs.length > 0 ? extraLogs : this.logLines;
     const lines: string[] = [
       `=== MiniRemote P2P Diagnostics ===`,
-      `Host: ${this.opts.host.name} (${this.opts.host.hostId})`,
+      `Controller: v${APP_VERSION} (${typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown'})`,
+      `Host: ${this.opts.host.name} (${this.opts.host.hostId}, v${this.opts.host.hostVersion ?? '?'})`,
       `Attempt: ${this.state.attempt}/${this.state.maxAttempts} | Phase: ${this.state.connectPhase}`,
       `States: sig=${this.state.signalingState} ice=${this.state.iceState} dtls=${this.state.dtlsState} ctl=${this.state.ctlState}`,
       `Active Pair: ${JSON.stringify(this.state.candidatePair ?? null)}`,
@@ -441,8 +451,8 @@ export class RtcClient {
     if (this.hostIceDiag) {
       lines.push(`--- Host ICE Diagnostics ---`, JSON.stringify(this.hostIceDiag, null, 2));
     }
-    if (extraLogs.length > 0) {
-      lines.push('--- Logs ---', ...extraLogs);
+    if (combinedLogs.length > 0) {
+      lines.push('--- Logs ---', ...combinedLogs);
     }
     return lines.join('\n');
   }

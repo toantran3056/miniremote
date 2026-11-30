@@ -57,9 +57,9 @@ if (-not $SkipCI) {
     Write-Host "==> [1/5] Skipping check-ci.ps1 (-SkipCI)" -ForegroundColor Yellow
 }
 
-# 4. Build mrhost.exe (Release)
-Write-Host "==> [2/5] Building mrhost.exe v$Version ..." -ForegroundColor Cyan
-& (Join-Path $Root "tools\build.ps1") -HostOnly -Release -Version $Version
+# 4. Build Web + Host (so mrhost.exe embeds the exact matching web/dist version)
+Write-Host "==> [2/5] Building Web + mrhost.exe v$Version ..." -ForegroundColor Cyan
+& (Join-Path $Root "tools\build.ps1") -Release -Version $Version
 if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
 
 # 5. Build MiniRemote-Setup-<Version>.exe via Inno Setup
@@ -134,12 +134,18 @@ if (-not $gh) {
     exit 0
 }
 
-Write-Host "==> [5/5] Creating git tag v$Version and GitHub Release ..." -ForegroundColor Cyan
+Write-Host "==> [5/5] Pushing main + tag v$Version, publishing GitHub Release & verifying Pages..." -ForegroundColor Cyan
 Push-Location $Root
 try {
+    git push origin main
+    if ($LASTEXITCODE -ne 0) { throw "git push origin main failed" }
+
     $tag = "v$Version"
-    git tag -a $tag -m "MiniRemote $tag"
-    if ($LASTEXITCODE -ne 0) { throw "git tag $tag failed" }
+    $existingTag = git tag -l $tag
+    if (-not $existingTag) {
+        git tag -a $tag -m "MiniRemote $tag"
+        if ($LASTEXITCODE -ne 0) { throw "git tag $tag failed" }
+    }
     git push origin $tag
     if ($LASTEXITCODE -ne 0) { throw "git push $tag failed" }
 
@@ -149,7 +155,40 @@ try {
         --title "MiniRemote $tag" `
         --notes $releaseNotes
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-    Write-Host "==> Published GitHub Release $tag successfully!" -ForegroundColor Green
+
+    # Wait for GitHub Actions Pages deploy workflow to finish
+    Write-Host "==> Waiting for GitHub Pages deploy workflow..." -ForegroundColor Cyan
+    Start-Sleep -Seconds 5
+    $runId = & gh run list --repo $Repo --workflow "pages.yml" --branch main --limit 1 --json databaseId --jq ".[0].databaseId"
+    if ($runId) {
+        & gh run watch $runId --repo $Repo --exit-status
+        if ($LASTEXITCODE -ne 0) { throw "GitHub Pages workflow failed (run $runId)" }
+    }
+
+    # Verify live Pages version.json matches $Version
+    $owner = $Repo.Split('/')[0]
+    $repoName = $Repo.Split('/')[1]
+    $pagesVerUrl = "https://$owner.github.io/$repoName/version.json"
+    Write-Host "==> Verifying $pagesVerUrl ..." -ForegroundColor Cyan
+    $verified = $false
+    for ($i = 0; $i -lt 12; $i++) {
+        try {
+            $resp = Invoke-RestMethod -Uri "$pagesVerUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" -Headers @{ "Cache-Control" = "no-cache" } -TimeoutSec 10
+            if ($resp.version -eq $Version) {
+                $verified = $true
+                break
+            }
+            Write-Host "  Pages version.json currently '$($resp.version)', waiting for '$Version'..."
+        } catch {
+            Write-Host "  Waiting for $pagesVerUrl..."
+        }
+        Start-Sleep -Seconds 5
+    }
+    if (-not $verified) {
+        throw "Pages $pagesVerUrl did not report version $Version after 60s"
+    }
+    Write-Host ""
+    Write-Host "Host $Version đã phát hành – PWA đã cập nhật lên $Version" -ForegroundColor Green
 } finally {
     Pop-Location
 }

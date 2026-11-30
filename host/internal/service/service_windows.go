@@ -38,6 +38,7 @@ import (
 	"miniremote/host/internal/peer"
 	mrsig "miniremote/host/internal/signal"
 	"miniremote/host/internal/updater"
+	"miniremote/host/internal/webui"
 	"miniremote/host/internal/winutil"
 )
 
@@ -93,7 +94,7 @@ type windowsServiceHandler struct {
 }
 
 func (h *windowsServiceHandler) Execute(args []string, req <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange | svc.AcceptPowerEvent
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPreShutdown | svc.AcceptSessionChange | svc.AcceptPowerEvent
 	status <- svc.Status{State: svc.StartPending}
 
 	rt, err := newRuntime(h.dataDir)
@@ -124,7 +125,7 @@ func (h *windowsServiceHandler) Execute(args []string, req <-chan svc.ChangeRequ
 			switch c.Cmd {
 			case svc.Interrogate:
 				status <- c.CurrentStatus
-			case svc.Stop, svc.Shutdown:
+			case svc.Stop, svc.Shutdown, svc.PreShutdown:
 				status <- svc.Status{State: svc.StopPending}
 				cancel()
 				<-doneCh
@@ -333,6 +334,14 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		r.uiSrv = uiSrv
 		defer uiSrv.Close()
 		r.logger.Info("local management UI listening")
+	}
+
+	// Start built-in Windows Controller app on fixed loopback port 127.0.0.1:48765/app/
+	if ctrlSrv, cErr := webui.Start(webui.DefaultControllerPort, r.id.SignPubB64()); cErr != nil {
+		r.logger.Warn("embedded controller webui failed to start", "err", cErr)
+	} else {
+		defer ctrlSrv.Close()
+		r.logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
 	}
 
 	// Fixed UDP port (dual-stack IPv4 + IPv6 MultiUDPMux) + UPnP/NAT-PMP mapping
@@ -779,8 +788,14 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	r.mux = mux
 	r.netMu.Unlock()
 
-	mux.Start(ctx)
-	defer mux.Stop()
+	// Use a dedicated context for mux so on Stop/Shutdown/Preshutdown we can publish
+	// the signed "offline" presence BEFORE closing Nostr/MQTT connections!
+	muxCtx, muxCancel := context.WithCancel(context.Background())
+	mux.Start(muxCtx)
+	defer func() {
+		muxCancel()
+		mux.Stop()
+	}()
 
 	// Presence heartbeat every 30s (signed; to="" for online, "presence:paused", "presence:offline")
 	publishPresenceState := func(state string) {
@@ -859,7 +874,7 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			r.logger.Info("MiniRemote Windows Service stopping")
+			r.logger.Info("MiniRemote Windows Service stopping — publishing offline presence")
 			publishPresenceState("offline")
 			r.disconnectAll()
 			r.stopAgent()

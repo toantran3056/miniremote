@@ -310,9 +310,10 @@ const indexHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>MiniRemote Host <span id="verBadge" class="mono" style="font-size:0.85rem"></span></h1>
+    <h1>MiniRemote Host <span id="verBadge" class="mono" style="font-size:0.9rem;color:#38bdf8"></span></h1>
     <div class="row" style="margin-top:8px">
-      <div>Host ID: <strong id="hostId" class="mono">...</strong></div>
+      <div>Phiên bản: <strong id="verText">...</strong></div>
+      <div>· Host ID: <strong id="hostId" class="mono">...</strong></div>
       <div id="activeBadge" style="font-size:0.86rem;color:#4ade80"></div>
       <button id="discBtn" class="danger" style="display:none" onclick="disconnectNow()">Ngắt kết nối ngay</button>
     </div>
@@ -322,7 +323,7 @@ const indexHTML = `<!doctype html>
     </div>
     <div class="row" style="margin-top:10px;justify-content:space-between">
       <div class="mono" id="sysInfo"></div>
-      <button id="chkUpdBtn" class="sec" onclick="checkUpdate()">Kiểm tra cập nhật</button>
+      <button id="chkUpdBtn" onclick="checkUpdate()">Kiểm tra cập nhật ngay</button>
     </div>
     <div id="updMsg" class="mono" style="margin-top:6px;color:#38bdf8"></div>
   </div>
@@ -370,7 +371,10 @@ function fmtTs(v){
 async function refresh(){
   const st = await api('/api/status');
   document.getElementById('hostId').textContent = st.hostId;
-  if(st.version) document.getElementById('verBadge').textContent = 'v' + st.version;
+  if(st.version){
+    document.getElementById('verBadge').textContent = 'v' + st.version;
+    document.getElementById('verText').textContent = st.version;
+  }
   const infoParts = [];
   if(st.openh264) infoParts.push('OpenH264: ' + st.openh264);
   if(st.update){

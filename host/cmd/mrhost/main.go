@@ -36,11 +36,12 @@ import (
 	mrsig "miniremote/host/internal/signal"
 	"miniremote/host/internal/tray"
 	"miniremote/host/internal/updater"
+	"miniremote/host/internal/webui"
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.1.1".
-var appVersion = "1.1.1"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.0".
+var appVersion = "1.2.0"
 
 func main() {
 	service.SetAppVersion(appVersion)
@@ -86,6 +87,11 @@ func main() {
 		}
 	case "open-ui":
 		runOpenUICmd(os.Args[2:])
+	case "open-controller":
+		if err := service.OpenEmbeddedController(); err != nil {
+			fmt.Fprintf(os.Stderr, "open-controller error: %v\n", err)
+			os.Exit(1)
+		}
 	case "start-service":
 		if err := service.StartServiceAndOpenUI(); err != nil {
 			fmt.Fprintf(os.Stderr, "start-service error: %v\n", err)
@@ -576,11 +582,17 @@ func runRTCDiag(dataDir string) {
 	}
 
 	hasIPv6 := strings.HasPrefix(nat.IPv6Status, "Available")
-	if inRes.InboundOpen || hasIPv6 {
-		fmt.Printf("Kết luận: Mạng Host: 1 lớp NAT – từ 4G/5G có thể kết nối trực tiếp\n")
-	} else {
-		fmt.Printf("Kết luận: Mạng Host: 2 lớp NAT – từ 4G/5G có thể khó nối thẳng. Mẹo: nối Host vào modem nhà mạng\n")
+	switch {
+	case !anySTUNOK:
+		fmt.Printf("Kết luận: UDP ra Internet BỊ CHẶN — MiniRemote cần UDP để kết nối trực tiếp.\n")
+	case inRes.InboundOpen:
+		fmt.Printf("Kết luận: IPv4 chiều vào mở (1 lớp NAT) – có thể kết nối trực tiếp từ 4G/5G và mạng ngoài.\n")
+	case hasIPv6:
+		fmt.Printf("Kết luận: IPv4: 2 lớp NAT / chiều vào bị chặn. Kết nối từ ngoài cần IPv6 ở cả hai phía (Host đã có IPv6 global).\n")
+	default:
+		fmt.Printf("Kết luận: IPv4: 2 lớp NAT / chiều vào bị chặn và không có IPv6 – kết nối P2P từ ngoài có thể thất bại.\n")
 	}
+	service.PrintFirewallDiag()
 }
 
 func runConsole(args []string) {
@@ -593,6 +605,7 @@ func runConsole(args []string) {
 	noMQTT := fs.Bool("no-mqtt", false, "disable all MQTT brokers")
 	noTray := fs.Bool("no-tray", false, "disable Windows system tray icon")
 	e2eIsolated := fs.Bool("e2e-isolated", false, "use per-process mutex for isolated E2E test runs")
+	ctrlPort := fs.Int("controller-port", 0, "optional loopback port to serve embedded Controller (/app/)")
 	verbose := fs.Bool("verbose", false, "enable debug logging")
 	_ = fs.Parse(args)
 
@@ -1236,10 +1249,11 @@ func runConsole(args []string) {
 				sessMu.Unlock()
 
 				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
-					"type":       "welcome",
-					"sessionId":  msg.SessionID,
-					"iceServers": iceServers,
-					"screen":     map[string]int{"w": 0, "h": 0},
+					"type":        "welcome",
+					"sessionId":   msg.SessionID,
+					"iceServers":  iceServers,
+					"hostVersion": appVersion,
+					"screen":      map[string]int{"w": 0, "h": 0},
 				})
 				logger.Info("hello -> welcome sent", "session", msg.SessionID, "stunServers", len(iceServers))
 
@@ -1288,30 +1302,48 @@ func runConsole(args []string) {
 		},
 	})
 
-	mux.Start(ctx)
+	if *ctrlPort > 0 {
+		if ctrlSrv, cErr := webui.Start(*ctrlPort, id.SignPubB64()); cErr != nil {
+			logger.Warn("embedded controller webui failed to start", "err", cErr)
+		} else {
+			defer ctrlSrv.Close()
+			logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
+		}
+	}
+
+	muxCtx, muxCancel := context.WithCancel(context.Background())
+	mux.Start(muxCtx)
 	defer func() {
 		sessMu.Lock()
 		for _, s := range sessions {
 			s.Close()
 		}
 		sessMu.Unlock()
+		muxCancel()
 		mux.Stop()
 	}()
 
+	publishPresenceState := func(state string) {
+		toField := ""
+		if state == "offline" {
+			toField = "presence:offline"
+		}
+		presEnv, err := mrsig.SealEnvelope(id, toField, id.BoxPub, []byte(`{"type":"presence","state":"`+state+`"}`), nil)
+		if err != nil {
+			return
+		}
+		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = mux.Publish(pubCtx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
+	}
+
 	// Presence heartbeat: send once shortly after startup, then max once per 30 seconds.
 	go func() {
-		sendPresence := func() {
-			presEnv, err := mrsig.SealEnvelope(id, "", id.BoxPub, []byte(`{"type":"presence"}`), nil)
-			if err != nil {
-				return
-			}
-			_, _ = mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
-		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
-			sendPresence()
+		case <-time.After(1 * time.Second):
+			publishPresenceState("online")
 		}
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -1320,14 +1352,40 @@ func runConsole(args []string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				sendPresence()
+				publishPresenceState("online")
 			}
 		}
 	}()
 
+	e2eQuit := make(chan struct{})
+	if *e2eIsolated {
+		go func() {
+			buf := make([]byte, 64)
+			var acc string
+			for {
+				n, err := os.Stdin.Read(buf)
+				if n > 0 {
+					acc += string(buf[:n])
+					if strings.Contains(acc, "quit") {
+						close(e2eQuit)
+						return
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+
 	logger.Info("MiniRemote host listening; press Ctrl+C to stop")
-	<-ctx.Done()
-	logger.Info("shutting down MiniRemote host...")
+	select {
+	case <-ctx.Done():
+	case <-e2eQuit:
+		stop()
+	}
+	logger.Info("shutting down MiniRemote host (publishing offline presence)...")
+	publishPresenceState("offline")
 }
 
 func runPair(args []string) {

@@ -42,6 +42,14 @@ Cài PWA giúp màn hình điều khiển toàn màn hình, không bị thanh đ
 - **Android (Chrome):** Mở link Controller bằng Chrome → bấm **Cài đặt ứng dụng** (hoặc menu `⋮` → **Thêm vào màn hình chính**).
 - **Windows / macOS (Chrome / Edge):** Bấm biểu tượng **Cài đặt (⊕)** ở cuối thanh địa chỉ.
 
+### Điều khiển từ máy Windows (App tích hợp sẵn — không phụ thuộc GitHub)
+
+Khi bạn cài `MiniRemote-Setup` lên máy Windows, trình cài đặt tự tạo thêm lối tắt **Start Menu / Desktop → `MiniRemote – Điều khiển máy khác`**.
+- Ứng dụng điều khiển được nhúng trực tiếp bên trong dịch vụ MiniRemote (`http://127.0.0.1:48765/app/`), tự mở bằng chế độ cửa sổ ứng dụng của Microsoft Edge (hoặc trình duyệt mặc định) mà **không cần truy cập GitHub Pages**.
+- Máy hiện tại được tự động ẩn khỏi danh sách để tránh tự điều khiển chính mình.
+- Để thêm máy tính khác cần điều khiển: bấm **➕ Thêm máy** và dán mã mời `mr1:...` (hoặc quét QR).
+- Ứng dụng nhúng tự cập nhật đồng bộ cùng với dịch vụ MiniRemote trên máy.
+
 ---
 
 ## 4. Sử dụng hằng ngày

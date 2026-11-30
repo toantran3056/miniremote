@@ -18,6 +18,13 @@ import {
 } from './features/pwa';
 import type { QualityPreset } from './features/quality';
 import { type AppSettings, loadSettings, saveSettings } from './features/settings';
+import {
+  APP_VERSION,
+  applyWebUpdateAndReload,
+  fetchLatestWebVersion,
+  isEmbeddedHostApp,
+  isNewerSemver,
+} from './features/version';
 import { mqttTopicControllerIn, mqttTopicPresence } from './signal/defaults';
 import { EnvelopeVerifier } from './signal/envelope';
 import { SignalMultiplexer } from './signal/mux';
@@ -45,12 +52,47 @@ export function App() {
 
   // PWA update & install prompt
   const [swReload, setSwReload] = useState<(() => void) | null>(null);
+  const [latestWebVersion, setLatestWebVersion] = useState<string | null>(null);
+  const [selfHostSignPub, setSelfHostSignPub] = useState<string | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [installDismissed, setInstallDismissed] = useState(false);
   const [peerAlerts, setPeerAlerts] = useState<Array<{ id: string; text: string }>>([]);
+  const [appMountedAt] = useState<number>(() => Date.now());
 
   const standalone = isStandaloneMode();
+  const embedded = isEmbeddedHostApp();
   const ios = isIOSDevice();
+
+  // Check ./version.json (no-store) on mount & whenever returning to foreground (Pages PWA only)
+  useEffect(() => {
+    if (embedded) {
+      // Embedded Windows Controller: query local Host identity so we hide "this PC" from the list
+      void fetch('/app/api/self-host', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { hostSignPub?: string } | null) => {
+          if (d?.hostSignPub) setSelfHostSignPub(d.hostSignPub);
+        })
+        .catch(() => {});
+      return;
+    }
+    const checkVer = () => {
+      void fetchLatestWebVersion().then((info) => {
+        if (info && isNewerSemver(APP_VERSION, info.version)) {
+          setLatestWebVersion(info.version);
+        }
+      });
+    };
+    checkVer();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') checkVer();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', checkVer);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', checkVer);
+    };
+  }, [embedded]);
 
   // Load device identity + saved hosts on mount
   useEffect(() => {
@@ -71,9 +113,9 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', onBip);
   }, []);
 
-  // Periodic UI tick every 15s to refresh Online/Offline & "X phút trước"
+  // Periodic UI tick every 5s so 90s Offline expiry transitions promptly even with zero incoming messages
   useEffect(() => {
-    const timer = setInterval(() => setPresenceTick((n) => n + 1), 15_000);
+    const timer = setInterval(() => setPresenceTick((n) => n + 1), 5_000);
     return () => clearInterval(timer);
   }, []);
 
@@ -228,15 +270,54 @@ export function App() {
             )}
           </div>
         </div>
-        {swReload && (
-          <button type="button" style={styles.updateBtn} onClick={() => swReload()}>
-            ↻ {t(settings.lang, 'updateAvailable')}
+        {(swReload || latestWebVersion) && !embedded && (
+          <button
+            type="button"
+            style={styles.updateBtn}
+            onClick={() => void applyWebUpdateAndReload(swReload)}
+          >
+            ↻ {latestWebVersion ? `Có bản mới ${latestWebVersion} – Tải lại` : t(settings.lang, 'updateAvailable')}
           </button>
         )}
       </header>
 
       {/* Main Content */}
       <main style={styles.main}>
+        {!embedded && latestWebVersion && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '10px 12px',
+              marginBottom: 10,
+              borderRadius: 12,
+              background: '#0c4a6e',
+              border: '1px solid #38bdf8',
+              color: '#e0f2fe',
+              fontSize: '0.86rem',
+            }}
+          >
+            <span>✨ Có bản mới <strong>{latestWebVersion}</strong> (bản hiện tại: {APP_VERSION})</span>
+            <button
+              type="button"
+              style={{
+                padding: '6px 12px',
+                borderRadius: 8,
+                border: 'none',
+                background: '#38bdf8',
+                color: '#0f172a',
+                fontWeight: 700,
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+              onClick={() => void applyWebUpdateAndReload(swReload)}
+            >
+              Tải lại
+            </button>
+          </div>
+        )}
         {peerAlerts.map((al) => (
           <div
             key={al.id}
@@ -312,12 +393,23 @@ export function App() {
                 </button>
               </div>
             ) : (
-              hosts.map((h) => {
+              hosts
+                .filter((h) => !selfHostSignPub || h.hostSignPub !== selfHostSignPub)
+                .map((h) => {
                 const online = presenceRef.current.isOnline(h.hostSignPub, nowMs);
                 const paused = presenceRef.current.isPaused(h.hostSignPub, nowMs);
-                const statusText = presenceRef.current.formatLastSeen(h.hostSignPub, nowMs, settings.lang);
+                const neverSeen = presenceRef.current.getLastSeen(h.hostSignPub) === null;
+                const checking = neverSeen && nowMs - appMountedAt < 6_000;
+                const statusText = checking
+                  ? settings.lang === 'en'
+                    ? 'Checking...'
+                    : 'Đang kiểm tra...'
+                  : presenceRef.current.formatLastSeen(h.hostSignPub, nowMs, settings.lang);
                 const dotColor = online ? '#22c55e' : paused ? '#f59e0b' : '#64748b';
                 const statusColor = online ? '#86efac' : paused ? '#fde68a' : '#94a3b8';
+                const refVer = latestWebVersion ?? APP_VERSION;
+                const hostOutdated = Boolean(h.hostVersion && isNewerSemver(h.hostVersion, refVer));
+                const pwaOlderThanHost = Boolean(!embedded && h.hostVersion && isNewerSemver(APP_VERSION, h.hostVersion));
                 const menuOpen = menuHostPub === h.hostSignPub;
                 return (
                   <div key={h.hostSignPub} style={styles.hostCard}>
@@ -351,6 +443,46 @@ export function App() {
                         >
                           {statusText}
                         </div>
+                        <div style={{ fontSize: '0.7rem', color: '#64748b', marginTop: 2 }}>
+                          Online = MiniRemote đang chạy ngầm trên máy đó
+                        </div>
+                        {hostOutdated && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                            <span
+                              style={{
+                                background: '#78350f',
+                                color: '#fde68a',
+                                padding: '2px 7px',
+                                borderRadius: 6,
+                                fontSize: '0.72rem',
+                                fontWeight: 600,
+                              }}
+                            >
+                              Có bản cập nhật
+                            </span>
+                            <button
+                              type="button"
+                              style={{
+                                padding: '3px 8px',
+                                borderRadius: 6,
+                                border: '1px solid #f59e0b',
+                                background: 'transparent',
+                                color: '#fde68a',
+                                fontSize: '0.72rem',
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                              }}
+                              onClick={() => setManageModal({ mode: 'update', host: h })}
+                            >
+                              Cập nhật máy này
+                            </button>
+                          </div>
+                        )}
+                        {pwaOlderThanHost && (
+                          <div style={{ fontSize: '0.74rem', color: '#38bdf8', marginTop: 4 }}>
+                            ⚠ PWA ({APP_VERSION}) cũ hơn Host ({h.hostVersion}) — hãy tải lại trang để cập nhật.
+                          </div>
+                        )}
                       </div>
 
                       <div style={{ position: 'relative' }}>
@@ -428,6 +560,9 @@ export function App() {
                 );
               })
             )}
+            <div style={{ textAlign: 'center', fontSize: '0.74rem', color: '#64748b', marginTop: 8 }}>
+              MiniRemote {APP_VERSION} {embedded ? '· Bản nhúng Windows' : ''}
+            </div>
           </div>
         )}
 

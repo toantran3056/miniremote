@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.build_ver.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -50,6 +52,16 @@ jobs:
         working-directory: web
         run: npm run build
 
+      - name: Verify web/dist/version.json exists and export version
+        id: build_ver
+        working-directory: web
+        run: |
+          test -f dist/version.json
+          VER=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist/version.json','utf8')).version)")
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Built dist/version.json: $VER"
+
       - name: Setup Pages
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
@@ -71,3 +83,23 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      - name: Verify deployed version.json matches built version
+        run: |
+          EXPECTED="${{ needs.build.outputs.version }}"
+          URL="${{ steps.deployment.outputs.page_url }}version.json"
+          echo "Verifying $URL expects version=$EXPECTED ..."
+          for i in $(seq 1 12); do
+            BODY=$(curl -fsSL -H "Cache-Control: no-cache" "$URL?t=$(date +%s)" || true)
+            if [ -n "$BODY" ]; then
+              echo "Fetched version.json: $BODY"
+              GOT=$(echo "$BODY" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.version || '')")
+              if [ "$GOT" = "$EXPECTED" ]; then
+                echo "Verified deployed version.json matches $EXPECTED!"
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo "ERROR: version.json at $URL did not match expected version $EXPECTED"
+          exit 1

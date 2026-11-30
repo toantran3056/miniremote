@@ -1,7 +1,14 @@
 import { useState } from 'preact/hooks';
 import { type Lang, t } from '../features/i18n';
 import { QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
-import { APP_VERSION, type AppSettings, type DefaultTouchPref, defaultSettings } from '../features/settings';
+import { type AppSettings, type DefaultTouchPref, defaultSettings } from '../features/settings';
+import {
+  APP_VERSION,
+  applyWebUpdateAndReload,
+  fetchLatestWebVersion,
+  isEmbeddedHostApp,
+  isNewerSemver,
+} from '../features/version';
 
 export interface SettingsScreenProps {
   settings: AppSettings;
@@ -19,6 +26,28 @@ export function SettingsScreen({
   const [nostrText, setNostrText] = useState(() => settings.nostrRelays.join('\n'));
   const [mqttText, setMqttText] = useState(() => settings.mqttBrokers.join('\n'));
   const [savedNotice, setSavedNotice] = useState(false);
+  const [checkingUpd, setCheckingUpd] = useState(false);
+  const [updStatus, setUpdStatus] = useState<string>('');
+  const [newWebVer, setNewWebVer] = useState<string | null>(null);
+  const embedded = isEmbeddedHostApp();
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpd(true);
+    setUpdStatus('Đang kiểm tra...');
+    const info = await fetchLatestWebVersion();
+    setCheckingUpd(false);
+    if (!info) {
+      setUpdStatus('Không kiểm tra được (kiểm tra mạng hoặc thử lại).');
+      return;
+    }
+    if (isNewerSemver(APP_VERSION, info.version)) {
+      setNewWebVer(info.version);
+      setUpdStatus(`Có bản mới ${info.version}!`);
+    } else {
+      setNewWebVer(null);
+      setUpdStatus(`Đang ở phiên bản mới nhất (${APP_VERSION}).`);
+    }
+  };
 
   const patch = (partial: Partial<AppSettings>) => {
     onUpdate({ ...settings, ...partial });
@@ -196,14 +225,44 @@ export function SettingsScreen({
               </a>
             </div>
           </div>
-
-          {/* Version */}
-          <div style={styles.versionRow}>
-            <span>{t(settings.lang, 'versionLabel')}</span>
-            <strong>MiniRemote v{APP_VERSION}</strong>
-          </div>
         </div>
       </details>
+
+      {/* Version & Manual Update Check (always visible) */}
+      <div style={styles.card}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <div>
+            <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>{t(settings.lang, 'versionLabel')}</div>
+            <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 2 }}>
+              MiniRemote {APP_VERSION} {embedded ? '(Bản nhúng Windows)' : ''}
+            </div>
+          </div>
+          {!embedded && (
+            <button
+              type="button"
+              style={{ ...styles.secondaryBtn, flex: 'none', padding: '0 14px' }}
+              disabled={checkingUpd}
+              onClick={() => void handleCheckUpdate()}
+            >
+              {checkingUpd ? 'Đang kiểm tra...' : 'Kiểm tra cập nhật'}
+            </button>
+          )}
+        </div>
+        {updStatus && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 10 }}>
+            <span style={{ fontSize: '0.84rem', color: newWebVer ? '#38bdf8' : '#94a3b8' }}>{updStatus}</span>
+            {newWebVer && (
+              <button
+                type="button"
+                style={{ ...styles.primaryBtn, flex: 'none', padding: '0 14px', minHeight: 36 }}
+                onClick={() => void applyWebUpdateAndReload()}
+              >
+                Tải lại
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

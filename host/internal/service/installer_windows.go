@@ -553,7 +553,11 @@ func Update(dataDir string, pauseOnExit bool) error {
 	}
 	stepLog("[OK]   Service %s đã chạy (RUNNING); khay hệ thống sẽ tự khởi động lại.", ServiceName)
 
-	// (f) Create/update SendTo shortcut
+	// (f) Ensure Windows Firewall rule covers all profiles (Domain/Private/Public, IPv4+IPv6) & SendTo shortcut
+	_ = removeFirewallRule()
+	if fErr := addFirewallRule(dstExe); fErr != nil {
+		stepLog("[CẢNH BÁO] Không cập nhật được luật Windows Firewall: %v", fErr)
+	}
 	stepLog("[5/6] Đang cập nhật lối tắt Chuột phải -> Send to -> MiniRemote...")
 	if err := createSendToShortcut(dstExe); err != nil {
 		stepLog("[CẢNH BÁO] Không tạo được lối tắt SendTo: %v", err)
@@ -947,10 +951,47 @@ func addFirewallRule(exePath string) error {
 		"dir=in",
 		"action=allow",
 		"protocol=UDP",
+		"profile=any",
 		"program="+exePath,
 		"enable=yes",
 	)
 	return cmd.Run()
+}
+
+// PrintFirewallDiag checks Windows Firewall rules, active network profile (Domain/Private/Public),
+// and whether Group Policy overrides local firewall rules.
+func PrintFirewallDiag() {
+	fmt.Printf("\n=== Windows Firewall (IPv4 & IPv6 UDP) ===\n")
+	ps := `
+$profiles = Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }
+Write-Output ("ActiveProfile : " + ($(if($profiles){ $profiles -join ', ' } else { '(unknown)' })))
+$rules = Get-NetFirewallRule -DisplayName 'MiniRemote Host (UDP)' -ErrorAction SilentlyContinue
+if (-not $rules) {
+  Write-Output "RuleStatus    : THIẾU luật 'MiniRemote Host (UDP)' — chạy lại Setup hoặc mrhost.exe update để sửa"
+} else {
+  foreach ($r in $rules) {
+    $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+    $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+    Write-Output ("RuleStatus    : Enabled=$($r.Enabled) Action=$($r.Action) Direction=$($r.Direction) Profile=$($r.Profile) Proto=$($pf.Protocol) Program=$($af.Program)")
+  }
+}
+$gpo = Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.AllowLocalFirewallRules -eq 'False' } | ForEach-Object { $_.Name }
+if ($gpo) {
+  Write-Output ("GroupPolicy   : CẢNH BÁO — GPO công ty đang chặn local firewall rules trên profile: " + ($gpo -join ', '))
+} else {
+  Write-Output "GroupPolicy   : OK (cho phép local firewall rules)"
+}
+`
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", ps).CombinedOutput()
+	if err != nil {
+		fmt.Printf("  Không kiểm tra được Windows Firewall: %v\n", err)
+		return
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.TrimSpace(line) != "" {
+			fmt.Printf("  %s\n", strings.TrimSpace(line))
+		}
+	}
 }
 
 func removeFirewallRule() error {
@@ -1217,4 +1258,23 @@ func OpenLocalUI(waitTimeout time.Duration, autoPair bool) error {
 		}
 		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	}
+}
+
+// OpenEmbeddedController launches the built-in Windows Controller app (http://127.0.0.1:48765/app/)
+// using Microsoft Edge in app mode (or falls back to the default browser if Edge is unavailable).
+func OpenEmbeddedController() error {
+	url := fmt.Sprintf("http://127.0.0.1:%d/app/", 48765)
+	edgePaths := []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+	}
+	for _, ep := range edgePaths {
+		if _, err := os.Stat(ep); err == nil {
+			return exec.Command(ep, "--app="+url).Start()
+		}
+	}
+	if p, err := exec.LookPath("msedge.exe"); err == nil {
+		return exec.Command(p, "--app="+url).Start()
+	}
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 }

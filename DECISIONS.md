@@ -273,3 +273,20 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 3. **Trạng thái Online ổn định, Presence Offline tức thì & Tray Tạm ngưng:**
    - Presence dùng trường `to` được ký Ed25519: `""` (`online`), `"presence:paused"` (`paused`), `"presence:offline"` (`offline`, gửi trước khi dừng service/tắt máy). Controller kiểm tra chữ ký, cửa sổ 2 phút, chống trùng `id` và đơn điệu tăng `ts`; hiển thị ổn định `"● Đang online"` (< 90s, không đếm giây) và `"○ Offline · lần cuối X phút/giờ trước"`.
    - Tray thêm mục `"Tạm ngưng nhận kết nối"` / `"Tiếp tục nhận kết nối"` và đổi tooltip thành `"MiniRemote chạy ngầm – tắt icon không tắt dịch vụ"`.
+
+---
+
+## 2026-11-30 — Quyết định Phase 11.2 (Nguyên tắc xác minh thực tế, `version.json`, Offline tức thì, Firewall IPv6 & App Controller nhúng trên Windows, v1.2.0)
+
+1. **Nguyên tắc bắt buộc về xác minh trước khi báo xong:**
+   - **Không bao giờ** báo một tính năng là "đã xong" nếu chưa kiểm tra trực tiếp trên bản build/deploy thật (qua E2E, `selftest`, kiểm tra HTTP thật hoặc thực thi binary thật). Mọi báo cáo hoàn thành đều phải ghi rõ đã xác minh từng mục bằng cách nào.
+2. **Phiên bản PWA thật (`web/dist/version.json`) & hậu kiểm GitHub Pages (`.github/workflows/pages.yml`):**
+   - `web/vite.config.ts` phát trực tiếp `web/dist/version.json` (`{version, buildTime, commit}`), Workbox cấu hình `NetworkOnly` cho `version.json` + `clientsClaim: true`, Controller hiển thị rõ `MiniRemote x.y.z` ở chân trang danh sách máy & Cài đặt, tự kiểm tra `version.json` với `cache: 'no-store'` khi mở/quay lại ứng dụng và hiện banner `"Có bản mới x.y.z – [Tải lại]"`.
+   - Workflow `pages.yml` tự kiểm tra `https://<pages-url>/version.json` sau khi deploy và fail job nếu 404 hoặc sai phiên bản; `tools/release.ps1` tự đợi Pages deploy xong (`gh run watch`) và xác nhận `version.json` live khớp trước khi báo hoàn tất.
+3. **Sửa lỗi gốc `Stop-Service` không chuyển Controller sang `Offline` (`host/internal/service/service_windows.go`):**
+   - Trước đây `mux.Start(ctx)` dùng chung `ctx` với vòng chạy chính nên khi `Stop`/`Shutdown`/`PreShutdown` gọi `cancel()`, kết nối Nostr/MQTT của `mux` bị đóng **trước** khi `publishPresenceState("offline")` kịp gửi. Đã tách `muxCtx` riêng để gửi xong `presence:offline` (tối đa 2s) rồi mới dừng `mux`. Phía Controller khởi tạo trạng thái `"Đang kiểm tra..."` (không tin cache cũ) và chạy tick 5s áp dụng hết hạn 90s.
+4. **Windows Firewall `profile=any` (IPv4 + IPv6) & sửa kết luận mâu thuẫn của `diag --rtc`:**
+   - `addFirewallRule` dùng `profile=any` (bao phủ cả Domain/Private/Public cho IPv4 và IPv6 UDP), tự sửa lại trong cả `install` lẫn `update`; `diag --rtc` kiểm tra quy tắc tường lửa, profile đang hoạt động và GPO `AllowLocalFirewallRules`, đồng thời tách bạch kết luận khi IPv4 chiều vào bị chặn nhưng IPv6 toàn cục hoạt động. Giữ nguyên nguyên tắc không tự thêm TURN.
+5. **Ứng dụng Controller nhúng sẵn trong `mrhost.exe` (`host/internal/webui/embed.go`, `http://127.0.0.1:48765/app/`):**
+   - `tools/build.ps1` build Web Controller trước rồi sao chép `web/dist/*` vào `host/internal/webui/dist/` để `go:embed` đóng gói thẳng vào `mrhost.exe`.
+   - Service phục vụ giao diện Controller **chỉ trên** `127.0.0.1:48765/app/` (cổng cố định trên loopback, kiểm tra chặt `Host`/`Origin`, CSP nghiêm ngặt, tắt Service Worker cập nhật mạng vì đi cùng bản Host đã ký Ed25519), tự ẩn chính máy hiện tại qua `/app/api/self-host`. Lối tắt Start Menu/Desktop `"MiniRemote – Điều khiển máy khác"` chạy `mrhost.exe open-controller` mở cửa sổ độc lập bằng `msedge --app=http://127.0.0.1:48765/app/` (fallback trình duyệt mặc định).

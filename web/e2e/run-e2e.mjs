@@ -13,8 +13,10 @@ function runProject(project) {
       { cwd: webDir, stdio: ['ignore', 'pipe', 'pipe'] },
     );
 
+    let expectedTests = 1;
     let passed = 0;
     let failed = 0;
+    let skipped = 0;
     let settled = false;
     let killTimer = null;
 
@@ -27,13 +29,19 @@ function runProject(project) {
 
     const check = (chunk) => {
       const txt = chunk.toString('utf8');
-      const okMatches = txt.match(/^\s*ok\s+\d+\s+\[/gm);
+      const runMatch = txt.match(/Running\s+(\d+)\s+tests?/);
+      if (runMatch) {
+        expectedTests = Math.max(1, Number(runMatch[1]));
+      }
+      const okMatches = txt.match(/^\s*(?:ok|✓)\s+\d+\s+\[/gm);
       if (okMatches) passed += okMatches.length;
       const failMatches = txt.match(/^\s*[x✘×]\s+\d+\s+\[/gm);
       if (failMatches) failed += failMatches.length;
+      const skipMatches = txt.match(/^\s*-\s+\d+\s+\[/gm);
+      if (skipMatches) skipped += skipMatches.length;
 
-      // If Playwright hangs during Windows temp-dir cleanup after test finishes, force-clean after 5s grace.
-      if (passed + failed >= 1 && !killTimer) {
+      // If Playwright hangs during Windows temp-dir cleanup after ALL tests finish, force-clean after 5s grace.
+      if (passed + failed + skipped >= expectedTests && !killTimer) {
         killTimer = setTimeout(() => {
           try {
             if (process.platform === 'win32' && child.pid) {

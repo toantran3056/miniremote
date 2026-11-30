@@ -1,10 +1,56 @@
+import { execSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import preact from '@preact/preset-vite';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+function readAppVersion(): string {
+  if (process.env.MR_VERSION?.trim()) return process.env.MR_VERSION.trim();
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, 'package.json'), 'utf8')) as {
+      version?: string;
+    };
+    if (pkg.version) return pkg.version;
+  } catch {
+    // ignore
+  }
+  return '1.2.0';
+}
+
+function readGitCommit(): string {
+  if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA.slice(0, 7);
+  try {
+    return execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] })
+      .toString('utf8')
+      .trim();
+  } catch {
+    return 'local';
+  }
+}
+
+const appVersion = readAppVersion();
+const buildTime = new Date().toISOString();
+const gitCommit = readGitCommit();
+
+function emitVersionJsonPlugin(): Plugin {
+  return {
+    name: 'miniremote-emit-version-json',
+    closeBundle() {
+      const outPath = resolve(import.meta.dirname, 'dist', 'version.json');
+      const payload = JSON.stringify({ version: appVersion, buildTime, commit: gitCommit }, null, 2) + '\n';
+      writeFileSync(outPath, payload, 'utf8');
+    },
+  };
+}
 
 export default defineConfig({
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+    __BUILD_TIME__: JSON.stringify(buildTime),
+    __GIT_COMMIT__: JSON.stringify(gitCommit),
+  },
   plugins: [
     preact(),
     VitePWA({
@@ -51,10 +97,19 @@ export default defineConfig({
       },
       workbox: {
         cleanupOutdatedCaches: true,
+        clientsClaim: true,
         globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}'],
+        globIgnores: ['**/version.json'],
         navigateFallback: null,
+        runtimeCaching: [
+          {
+            urlPattern: /version\.json$/,
+            handler: 'NetworkOnly',
+          },
+        ],
       },
     }),
+    emitVersionJsonPlugin(),
   ],
   build: {
     rollupOptions: {

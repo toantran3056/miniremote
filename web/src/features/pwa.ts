@@ -1,4 +1,5 @@
 import { registerSW } from 'virtual:pwa-register';
+import { isEmbeddedHostApp } from './version';
 
 export function isStandaloneMode(): boolean {
   if (typeof window === 'undefined') return false;
@@ -72,6 +73,7 @@ export class WakeLockManager {
 
 export function initServiceWorker(onNeedRefresh: (doReload: () => void) => void): void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  if (isEmbeddedHostApp()) return; // Embedded Windows Controller updates together with Host binary.
   try {
     const updateSW = registerSW({
       immediate: true,

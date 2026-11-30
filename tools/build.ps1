@@ -3,7 +3,7 @@ param(
     [switch]$HostOnly,
     [switch]$WebOnly,
     [switch]$Release,
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,7 +24,40 @@ foreach ($p in $extraPaths) {
     }
 }
 
+if (-not $HostOnly) {
+    Write-Host "==> Building Web Controller (PWA v$Version)..." -ForegroundColor Cyan
+    Push-Location (Join-Path $Root "web")
+    try {
+        $env:MR_VERSION = $Version
+        npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
+        Write-Host "Web built: $Root\web\dist" -ForegroundColor Green
+    } finally {
+        Remove-Item Env:\MR_VERSION -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+}
+
 if (-not $WebOnly) {
+    # Sync web/dist into host/internal/webui/dist for go:embed inside mrhost.exe
+    $webDist = Join-Path $Root "web\dist"
+    $embedDist = Join-Path $Root "host\internal\webui\dist"
+    if (-not (Test-Path (Join-Path $webDist "index.html"))) {
+        Write-Host "==> web/dist missing; building Web Controller first for go:embed..." -ForegroundColor Cyan
+        Push-Location (Join-Path $Root "web")
+        try {
+            $env:MR_VERSION = $Version
+            npm.cmd run build
+            if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+        } finally {
+            Remove-Item Env:\MR_VERSION -ErrorAction SilentlyContinue
+            Pop-Location
+        }
+    }
+    New-Item -ItemType Directory -Force -Path $embedDist | Out-Null
+    Get-ChildItem $embedDist -Force | Where-Object { $_.Name -ne ".gitkeep" } | Remove-Item -Recurse -Force
+    Copy-Item (Join-Path $webDist "*") -Destination $embedDist -Recurse -Force
+
     # Ensure Cisco OpenH264 DLL is present & SHA-256 verified (downloaded directly from Cisco per license)
     $dllPath = Join-Path $Root "host\third_party\openh264\openh264-2.7.0-win64.dll"
     $expectedHash = "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288"
@@ -77,18 +110,6 @@ if (-not $WebOnly) {
 
         Copy-Item $dllPath -Destination (Join-Path $outDir "openh264-2.7.0-win64.dll") -Force
         Write-Host "Host built: $outDir\mrhost.exe (v$Version)" -ForegroundColor Green
-    } finally {
-        Pop-Location
-    }
-}
-
-if (-not $HostOnly) {
-    Write-Host "==> Building Web Controller (PWA)..." -ForegroundColor Cyan
-    Push-Location (Join-Path $Root "web")
-    try {
-        npm.cmd run build
-        if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
-        Write-Host "Web built: $Root\web\dist" -ForegroundColor Green
     } finally {
         Pop-Location
     }

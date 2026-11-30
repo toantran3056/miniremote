@@ -92,18 +92,22 @@ async function startIsolatedHost(dataDir: string): Promise<{ proc: ChildProcess;
   const proc = spawn(
     MRHOST_EXE,
     ['run-console', '--e2e-isolated', '--no-tray', '--data-dir', dataDir, '--name', 'E2E-Host'],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    { stdio: ['pipe', 'pipe', 'pipe'] },
   );
 
   let out = '';
   const pairCode = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Timed out waiting for MR1 pair code.\nOutput:\n${out}`)), 20_000);
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for MR1 pair code / host listening.\nOutput:\n${out}`)), 25_000);
+    let foundCode = '';
     const onData = (d: Buffer) => {
       out += d.toString('utf8');
-      const m = out.match(/mr1:[A-Za-z0-9_-]+/i);
-      if (m) {
+      if (!foundCode) {
+        const m = out.match(/mr1:[A-Za-z0-9_-]+/i);
+        if (m) foundCode = m[0];
+      }
+      if (foundCode && out.includes('MiniRemote host listening')) {
         clearTimeout(timer);
-        resolve(m[0]);
+        resolve(foundCode);
       }
     };
     proc.stdout?.on('data', onData);
@@ -114,8 +118,8 @@ async function startIsolatedHost(dataDir: string): Promise<{ proc: ChildProcess;
     });
   });
 
-  // Give signaling relays a short moment to finish subscribing
-  await new Promise((r) => setTimeout(r, 2500));
+  // Give signaling relays a short moment to finish subscribing after mux.Start
+  await new Promise((r) => setTimeout(r, 2000));
   return { proc, pairCode };
 }
 
@@ -334,5 +338,106 @@ test.describe('MiniRemote Real-Browser E2E', () => {
       }
     });
     await page.close();
+  });
+
+  test('version.json matches UI version & shows update banner when newer version is available', async ({
+    page,
+    browserName,
+  }) => {
+    const versionJson = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'version.json'), 'utf8')) as {
+      version: string;
+    };
+    expect(versionJson.version).toMatch(/^\d+\.\d+\.\d+/);
+
+    await page.goto(baseUrl);
+    await expect(page.getByText(`MiniRemote ${versionJson.version}`)).toBeVisible({ timeout: 10_000 });
+
+    // Simulate a newer version published at /version.json and return to foreground
+    await page.route('**/version.json*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ version: '9.9.9', buildTime: new Date().toISOString(), commit: 'e2e' }),
+      });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByText(/Có bản mới 9\.9\.9/).first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole('button', { name: /Tải lại/i }).first()).toBeVisible();
+    console.log(`[e2e:${browserName}] version.json (${versionJson.version}) & update banner (9.9.9) verified!`);
+    await page.close();
+  });
+
+  test('embedded Windows Controller (/app/) serves UI, hides self-host, and detects Host offline cleanly', async ({
+    page,
+    browserName,
+  }) => {
+    if (browserName !== 'chromium') {
+      return;
+    }
+    const embeddedPort = 48769;
+    const hostADir = fs.mkdtempSync(path.join(os.tmpdir(), 'mr-e2e-hostA-'));
+    const hostA = spawn(
+      MRHOST_EXE,
+      ['run-console', '--data-dir', hostADir, '--name', 'E2E-Host-A', '--no-tray', '--e2e-isolated', '--controller-port', String(embeddedPort)],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    try {
+      // Wait for embedded controller HTTP server on 127.0.0.1:48769/app/
+      let ready = false;
+      for (let i = 0; i < 30; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${embeddedPort}/app/api/self-host`);
+          if (r.ok) {
+            const j = (await r.json()) as { hostSignPub?: string };
+            if (j.hostSignPub) {
+              ready = true;
+              break;
+            }
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      expect(ready, 'embedded controller /app/ server did not start').toBe(true);
+
+      await page.goto(`http://127.0.0.1:${embeddedPort}/app/`);
+      await expect(page.getByText(/Bản nhúng Windows/)).toBeVisible({ timeout: 10_000 });
+
+      // Pair Host B (from beforeEach) into Host A's embedded Controller and verify P2P connects!
+      await page.getByRole('button', { name: /Thêm máy/i }).first().click();
+      await page.locator('textarea[placeholder="mr1:..."]').fill(pairCode);
+      await page.getByRole('button', { name: /^Ghép nối$/i }).click();
+      await expect(page.getByText('E2E-Host')).toBeVisible({ timeout: 25_000 });
+      await expect(page.getByText('● Đang online')).toBeVisible({ timeout: 25_000 });
+
+      await page.getByRole('button', { name: /^Kết nối$/i }).click();
+      await expect(page.getByText('P2P', { exact: true })).toBeVisible({ timeout: 30_000 });
+      console.log('[e2e:chromium] embedded Windows Controller (Host A) -> Host B P2P verified!');
+      await page.getByTitle('Ngắt kết nối').click();
+
+      // Verify clean Host B shutdown publishes presence:offline and Controller shows "○ Offline" within 10s
+      await expect(page.getByText('● Đang online')).toBeVisible({ timeout: 10_000 });
+      hostProc?.stdin?.write('quit\n');
+      hostProc?.stdin?.end();
+      await expect(page.getByText('○ Offline')).toBeVisible({ timeout: 10_000 });
+      console.log('[e2e:chromium] clean Host stop -> Controller Offline <= 10s verified!');
+      await page.close();
+    } finally {
+      try {
+        if (process.platform === 'win32' && hostA.pid) {
+          execFileSync('taskkill', ['/PID', String(hostA.pid), '/T', '/F'], { stdio: 'ignore' });
+        } else {
+          hostA.kill('SIGKILL');
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        fs.rmSync(hostADir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
   });
 });

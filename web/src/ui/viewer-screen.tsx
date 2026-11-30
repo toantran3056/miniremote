@@ -140,6 +140,7 @@ export function ViewerScreen({
   const [quality, setQuality] = useState<QualityPreset>(host.qualityPreset ?? settings.qualityPreset);
   const [sensitivity, setSensitivity] = useState<number>(settings.trackpadSensitivity);
   const [toastMsg, setToastMsg] = useState('');
+  const [diagModalText, setDiagModalText] = useState<string | null>(null);
 
   // Phase 7A / 8.1: Near-automatic 2-way clipboard state (in-memory only, max 5 items each direction)
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
@@ -1217,17 +1218,54 @@ export function ViewerScreen({
       {/* Connecting / Reconnecting progress banner */}
       {(!isOpen || reconnecting) && rtcState?.connectPhase !== 'failed' && (
         <div style={styles.connectingBanner}>
-          {reconnecting
-            ? t(settings.lang, 'reconnecting')
-            : rtcState?.connectPhase === 'connecting'
-              ? t(settings.lang, 'phaseConnecting')
-              : t(settings.lang, 'phaseFinding')}{' '}
-          ({host.name})
+          <div>
+            {reconnecting
+              ? t(settings.lang, 'reconnecting')
+              : rtcState?.connectPhase === 'connecting'
+                ? t(settings.lang, 'phaseConnecting')
+                : t(settings.lang, 'phaseFinding')}{' '}
+            ({host.name})
+          </div>
           {rtcState && rtcState.attempt > 1 && (
             <div style={{ fontSize: '0.76rem', color: '#93c5fd', marginTop: 4 }}>
               Lần thử {rtcState.attempt}/{rtcState.maxAttempts}
             </div>
           )}
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 10 }}>
+            <button
+              type="button"
+              style={{
+                padding: '6px 10px',
+                borderRadius: 8,
+                border: '1px solid #475569',
+                background: '#0f172a',
+                color: '#cbd5e1',
+                fontSize: '0.76rem',
+                cursor: 'pointer',
+              }}
+              onClick={() => {
+                const txt = rtcRef.current?.formatDiagLog() || `Đang khởi tạo kết nối tới ${host.name}...`;
+                setDiagModalText(txt);
+              }}
+            >
+              👁 Xem log
+            </button>
+            <button
+              type="button"
+              style={{
+                padding: '6px 10px',
+                borderRadius: 8,
+                border: '1px solid #475569',
+                background: '#0f172a',
+                color: '#cbd5e1',
+                fontSize: '0.76rem',
+                cursor: 'pointer',
+              }}
+              onClick={handleDisconnect}
+            >
+              Huỷ
+            </button>
+          </div>
         </div>
       )}
 
@@ -1256,20 +1294,96 @@ export function ViewerScreen({
               <button
                 type="button"
                 style={styles.modalSecondaryBtn}
-                onClick={async () => {
-                  const txt = rtcRef.current?.formatDiagLog() ?? '';
-                  try {
-                    await navigator.clipboard.writeText(txt);
-                    showToast(t(settings.lang, 'copiedDiagLog'));
-                  } catch {
-                    // ignore
+                onClick={() => {
+                  const txt = rtcRef.current?.formatDiagLog() || `Không có dữ liệu chẩn đoán cho ${host.name}.`;
+                  if (navigator.clipboard?.writeText) {
+                    navigator.clipboard.writeText(txt).then(
+                      () => showToast(t(settings.lang, 'copiedDiagLog')),
+                      () => setDiagModalText(txt),
+                    );
+                  } else {
+                    setDiagModalText(txt);
                   }
                 }}
               >
                 📋 {t(settings.lang, 'copyDiagLog')}
               </button>
+              <button
+                type="button"
+                style={styles.modalSecondaryBtn}
+                onClick={() => {
+                  const txt = rtcRef.current?.formatDiagLog() || `Không có dữ liệu chẩn đoán cho ${host.name}.`;
+                  setDiagModalText(txt);
+                }}
+              >
+                👁 Xem log
+              </button>
               <button type="button" style={styles.modalSecondaryBtn} onClick={handleDisconnect}>
                 ← {t(settings.lang, 'back')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Diagnostic log viewer modal (also used as iOS clipboard fallback) */}
+      {diagModalText !== null && (
+        <div style={styles.errorModalBackdrop} onClick={() => setDiagModalText(null)}>
+          <div style={{ ...styles.errorModalCard, width: 'min(540px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: '0.96rem' }}>Log chẩn đoán kết nối</div>
+              <button
+                type="button"
+                style={{
+                  border: '1px solid #475569',
+                  background: '#0f172a',
+                  color: '#e2e8f0',
+                  borderRadius: 8,
+                  padding: '4px 10px',
+                  cursor: 'pointer',
+                }}
+                onClick={() => setDiagModalText(null)}
+              >
+                ✕
+              </button>
+            </div>
+            <textarea
+              readOnly
+              rows={14}
+              value={diagModalText}
+              onFocus={(e) => (e.target as HTMLTextAreaElement).select()}
+              style={{
+                width: '100%',
+                boxSizing: 'border-box',
+                background: '#0f172a',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+                borderRadius: 10,
+                padding: 10,
+                fontFamily: 'monospace',
+                fontSize: '0.72rem',
+                lineHeight: 1.4,
+              }}
+            />
+            <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+              <button
+                type="button"
+                style={{ ...styles.modalPrimaryBtn, flex: 1 }}
+                onClick={() => {
+                  navigator.clipboard?.writeText(diagModalText).then(
+                    () => showToast(t(settings.lang, 'copiedDiagLog')),
+                    () => showToast('Hãy chạm giữ vào ô văn bản để chọn và sao chép.'),
+                  );
+                }}
+              >
+                📋 Copy
+              </button>
+              <button
+                type="button"
+                style={{ ...styles.modalSecondaryBtn, flex: 1 }}
+                onClick={() => setDiagModalText(null)}
+              >
+                Đóng
               </button>
             </div>
           </div>
