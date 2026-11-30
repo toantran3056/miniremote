@@ -1,13 +1,16 @@
 package peer
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5"
@@ -68,7 +71,6 @@ func classifySTUNPacket(b []byte) uint16 {
 	if len(b) < 20 {
 		return 0
 	}
-	// RFC 5389: top 2 bits of first byte must be 0, magic cookie at bytes 4..7 = 0x2112A442.
 	if b[0]&0xC0 != 0 {
 		return 0
 	}
@@ -121,16 +123,18 @@ func (c *stunObservingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) 
 	return c.PacketConn.WriteTo(p, addr)
 }
 
-// DualStackUDPMux holds a properly isolated per-interface IPv4 + IPv6 MultiUDPMux on a fixed port.
-// Unlike wrapping unspecified 0.0.0.0 and [::] UDPMuxDefault instances (where the [::] mux
-// erroneously registers IPv4 listen addresses and clobbers the IPv4 mux on Windows IPV6_V6ONLY),
-// binding each concrete interface IP guarantees IPv4 LAN host candidates use udp4 sockets and
-// IPv6 global host candidates use udp6 sockets on the exact same fixed port.
+// DualStackUDPMux holds a per-interface IPv4 + 1-stable-IPv6 MultiUDPMux on a fixed port.
+// IPv4 sockets use UniversalUDPMuxDefault so STUN reflexive discovery (DiscoverPublicIPv4)
+// runs directly over the EXACT SAME fixed UDP port socket used for ICE traffic.
 type DualStackUDPMux struct {
-	Mux       ice.UDPMux
-	Port      int
-	IPv4Conns []net.PacketConn
-	IPv6Conns []net.PacketConn
+	Mux            ice.UDPMux
+	Port           int
+	IPv4Conns      []net.PacketConn
+	IPv6Conns      []net.PacketConn
+	IPv4UnivMuxes  []*ice.UniversalUDPMuxDefault
+	SelectedIPv6   string
+	AllowedIPMap   map[string]bool
+	tNet           transport.Net
 }
 
 // Close closes the underlying MultiUDPMux and all bound sockets.
@@ -151,9 +155,42 @@ func (d *DualStackUDPMux) Close() error {
 	return firstErr
 }
 
-// NewDualStackUDPMux binds each non-ignored concrete IPv4 and global IPv6 interface address
-// on the specified UDP port and combines them into a single Pion ice.MultiUDPMuxDefault.
-// When customNet is nil, standard OS networking is used; tests can pass a pion/transport/v5/vnet.Net.
+// DiscoverPublicIPv4 sends a real STUN Binding Request from the fixed-port IPv4 UniversalUDPMux
+// socket and returns the exact NAT-mapped (publicIP, externalPort) for THIS socket.
+// Because UniversalUDPMuxDefault caches XOR-MAPPED-ADDRESS for 25s, repeated calls are instant
+// and keep the NAT mapping warm on the exact same port across retries.
+func (d *DualStackUDPMux) DiscoverPublicIPv4(ctx context.Context, stunURLs []string) (string, int) {
+	if d == nil || len(d.IPv4UnivMuxes) == 0 || len(stunURLs) == 0 {
+		return "", 0
+	}
+	for _, rawURL := range stunURLs {
+		hostPort := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rawURL), "stun:"), "stuns:")
+		if hostPort == "" {
+			continue
+		}
+		if !strings.Contains(hostPort, ":") {
+			hostPort += ":3478"
+		}
+		srvAddr, err := d.tNet.ResolveUDPAddr("udp4", hostPort)
+		if err != nil {
+			continue
+		}
+		for _, um := range d.IPv4UnivMuxes {
+			if ctx.Err() != nil {
+				return "", 0
+			}
+			xorAddr, err := um.GetXORMappedAddr(srvAddr, 2*time.Second)
+			if err == nil && xorAddr != nil && xorAddr.IP != nil && xorAddr.Port > 0 {
+				return xorAddr.IP.String(), xorAddr.Port
+			}
+		}
+	}
+	return "", 0
+}
+
+// NewDualStackUDPMux binds each non-ignored concrete IPv4 address (via UniversalUDPMuxDefault)
+// and at most ONE stable global unicast IPv6 address (skipping RFC 4941 temporary/privacy IPv6)
+// on the specified fixed UDP port.
 func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, logger *slog.Logger) (*DualStackUDPMux, error) {
 	if port <= 0 {
 		return nil, fmt.Errorf("invalid ICE UDP port %d", port)
@@ -172,8 +209,17 @@ func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, l
 		return nil, fmt.Errorf("list interfaces: %w", err)
 	}
 
-	res := &DualStackUDPMux{Port: port}
-	var muxes []ice.UDPMux
+	tempV6 := detectTemporaryIPv6Set()
+
+	type addrEntry struct {
+		iface string
+		ip    net.IP
+		isV6  bool
+		isTmp bool
+	}
+	var v4List []addrEntry
+	var v6Stable []addrEntry
+	var v6Fallback []addrEntry
 
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -197,42 +243,75 @@ func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, l
 			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 				continue
 			}
-
-			var network string
-			var isV6 bool
 			if ip4 := ip.To4(); ip4 != nil {
-				ip = ip4
-				network = "udp4"
-			} else {
-				isV6 = true
-				network = "udp6"
-			}
-
-			rawConn, lErr := tNet.ListenUDP(network, &net.UDPAddr{IP: ip, Port: port})
-			if lErr != nil {
-				if logger != nil {
-					logger.Debug("skipping ICE UDPMux bind on address", "iface", iface.Name, "addr", maskCandidateIP(ip.String()), "port", port, "err", lErr)
+				v4List = append(v4List, addrEntry{iface: iface.Name, ip: ip4, isV6: false})
+			} else if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				isTmp := tempV6[ip.String()]
+				entry := addrEntry{iface: iface.Name, ip: ip, isV6: true, isTmp: isTmp}
+				if !isTmp {
+					v6Stable = append(v6Stable, entry)
+				} else {
+					v6Fallback = append(v6Fallback, entry)
 				}
-				continue
 			}
-			obs := &stunObservingPacketConn{
-				PacketConn: rawConn,
-				logger:     logger,
-				localPort:  port,
+		}
+	}
+
+	// Pick all concrete IPv4 + at most ONE stable global IPv6 address (avoid 4-10 privacy IPv6 candidates).
+	selected := make([]addrEntry, 0, len(v4List)+1)
+	selected = append(selected, v4List...)
+	if len(v6Stable) > 0 {
+		selected = append(selected, v6Stable[0])
+	} else if len(v6Fallback) > 0 {
+		selected = append(selected, v6Fallback[0])
+	}
+
+	res := &DualStackUDPMux{
+		Port:         port,
+		AllowedIPMap: make(map[string]bool),
+		tNet:         tNet,
+	}
+	var muxes []ice.UDPMux
+
+	for _, e := range selected {
+		network := "udp4"
+		if e.isV6 {
+			network = "udp6"
+		}
+		rawConn, lErr := tNet.ListenUDP(network, &net.UDPAddr{IP: e.ip, Port: port})
+		if lErr != nil {
+			if logger != nil {
+				logger.Debug("skipping ICE UDPMux bind on address", "iface", e.iface, "addr", maskCandidateIP(e.ip.String()), "port", port, "err", lErr)
 			}
+			continue
+		}
+		obs := &stunObservingPacketConn{
+			PacketConn: rawConn,
+			logger:     logger,
+			localPort:  port,
+		}
+		if !e.isV6 {
+			// Use UniversalUDPMuxDefault for IPv4 so STUN reflexive discovery uses the EXACT SAME fixed port socket!
+			um := ice.NewUniversalUDPMuxDefault(ice.UniversalUDPMuxParams{
+				UDPConn:               obs,
+				Net:                   tNet,
+				XORMappedAddrCacheTTL: 25 * time.Second,
+			})
+			muxes = append(muxes, um)
+			res.IPv4UnivMuxes = append(res.IPv4UnivMuxes, um)
+			res.IPv4Conns = append(res.IPv4Conns, rawConn)
+		} else {
 			m := ice.NewUDPMuxDefault(ice.UDPMuxParams{
 				UDPConn: obs,
 				Net:     tNet,
 			})
 			muxes = append(muxes, m)
-			if isV6 {
-				res.IPv6Conns = append(res.IPv6Conns, rawConn)
-			} else {
-				res.IPv4Conns = append(res.IPv4Conns, rawConn)
-			}
-			if logger != nil {
-				logger.Info("ICE UDPMux bound", "net", network, "iface", iface.Name, "addr", maskCandidateIP(ip.String()), "port", port)
-			}
+			res.IPv6Conns = append(res.IPv6Conns, rawConn)
+			res.SelectedIPv6 = e.ip.String()
+		}
+		res.AllowedIPMap[e.ip.String()] = true
+		if logger != nil {
+			logger.Info("ICE UDPMux bound", "net", network, "iface", e.iface, "addr", maskCandidateIP(e.ip.String()), "port", port, "tempV6", e.isTmp)
 		}
 	}
 

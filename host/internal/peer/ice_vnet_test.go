@@ -72,24 +72,55 @@ func runVNetWebRTCPair(
 	hostMappedPublicIP string,
 	timeout time.Duration,
 ) (connected bool, hostCands []webrtc.ICECandidate, ctrlCands []webrtc.ICECandidate) {
+	return runVNetWebRTCPairWithDelay(t, ctrlNet, hostNet, stunURLs, hostFixedPort, hostMappedPublicIP, 0, timeout)
+}
+
+func runVNetWebRTCPairWithDelay(
+	t *testing.T,
+	ctrlNet transport.Net,
+	hostNet transport.Net,
+	stunURLs []string,
+	hostFixedPort int,
+	hostMappedPublicIP string,
+	firstPacketDelay time.Duration,
+	timeout time.Duration,
+) (connected bool, hostCands []webrtc.ICECandidate, ctrlCands []webrtc.ICECandidate) {
 	t.Helper()
 
-	// Host side: use our exact production NewDualStackUDPMux + NewAPIWithConfig
+	// Host side: use our exact production NewDualStackUDPMux + DiscoverPublicIPv4 + NewAPIWithConfig
 	var dualMux *DualStackUDPMux
 	var err error
+	hostSTUN := stunURLs
+	mappedIP := hostMappedPublicIP
+	mappedExtPort := hostFixedPort
 	if hostFixedPort > 0 {
 		dualMux, err = NewDualStackUDPMux(hostFixedPort, nil, hostNet, nil)
 		if err != nil {
 			t.Fatalf("NewDualStackUDPMux(host): %v", err)
 		}
 		defer dualMux.Close()
+		if mappedIP == "" && len(stunURLs) > 0 {
+			stCtx, stCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			pubIP, extPort := dualMux.DiscoverPublicIPv4(stCtx, stunURLs)
+			stCancel()
+			if pubIP != "" && extPort > 0 {
+				mappedIP = pubIP
+				mappedExtPort = extPort
+				// Fixed UniversalUDPMux discovered exact NAT-mapped (pubIP, extPort):
+				// attach directly to UDPMux socket with zero ephemeral STUN sockets!
+				hostSTUN = nil
+			}
+		}
 	}
 	var muxRef = dualMux.Mux
 	hostAPI := NewAPIWithConfig(APIOptions{
-		UDPMux:         muxRef,
-		MappedPublicIP: hostMappedPublicIP,
-		RegisterH264:   false,
-		Net:            hostNet,
+		UDPMux:             muxRef,
+		MappedPublicIP:     mappedIP,
+		MappedExternalPort: mappedExtPort,
+		LocalFixedPort:     hostFixedPort,
+		AllowedIPs:         dualMux.AllowedIPMap,
+		RegisterH264:       false,
+		Net:                hostNet,
 	})
 
 	// Controller side: standard Pion peer on ctrlNet (simulating browser ICE)
@@ -98,17 +129,21 @@ func runVNetWebRTCPair(
 		Net:          ctrlNet,
 	})
 
-	var iceServers []webrtc.ICEServer
+	var ctrlICEServers []webrtc.ICEServer
 	if len(stunURLs) > 0 {
-		iceServers = append(iceServers, webrtc.ICEServer{URLs: stunURLs})
+		ctrlICEServers = append(ctrlICEServers, webrtc.ICEServer{URLs: stunURLs})
 	}
-	pcCtrl, err := ctrlAPI.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	var hostICEServers []webrtc.ICEServer
+	if len(hostSTUN) > 0 {
+		hostICEServers = append(hostICEServers, webrtc.ICEServer{URLs: hostSTUN})
+	}
+	pcCtrl, err := ctrlAPI.NewPeerConnection(webrtc.Configuration{ICEServers: ctrlICEServers})
 	if err != nil {
 		t.Fatalf("ctrl NewPeerConnection: %v", err)
 	}
 	defer pcCtrl.Close()
 
-	pcHost, err := hostAPI.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	pcHost, err := hostAPI.NewPeerConnection(webrtc.Configuration{ICEServers: hostICEServers})
 	if err != nil {
 		t.Fatalf("host NewPeerConnection: %v", err)
 	}
@@ -117,37 +152,64 @@ func runVNetWebRTCPair(
 	var mu sync.Mutex
 	var hostPending, ctrlPending []webrtc.ICECandidateInit
 	hostRemoteSet, ctrlRemoteSet := false, false
+	ctrlDelayedOnce, hostDelayedOnce := false, false
 
-	// Trickle ICE in both directions (handles candidates arriving before or after SDP!)
+	// Trickle ICE in both directions (optionally delaying the first candidate from each side by firstPacketDelay)
 	pcCtrl.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
 			return
 		}
 		init := c.ToJSON()
-		mu.Lock()
-		ctrlCands = append(ctrlCands, *c)
-		if !hostRemoteSet {
-			hostPending = append(hostPending, init)
+		deliver := func() {
+			mu.Lock()
+			ctrlCands = append(ctrlCands, *c)
+			if !hostRemoteSet {
+				hostPending = append(hostPending, init)
+				mu.Unlock()
+				return
+			}
 			mu.Unlock()
-			return
+			_ = pcHost.AddICECandidate(init)
+		}
+		mu.Lock()
+		shouldDelay := firstPacketDelay > 0 && !ctrlDelayedOnce
+		if shouldDelay {
+			ctrlDelayedOnce = true
 		}
 		mu.Unlock()
-		_ = pcHost.AddICECandidate(init)
+		if shouldDelay {
+			time.AfterFunc(firstPacketDelay, deliver)
+		} else {
+			deliver()
+		}
 	})
 	pcHost.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
 			return
 		}
 		init := c.ToJSON()
-		mu.Lock()
-		hostCands = append(hostCands, *c)
-		if !ctrlRemoteSet {
-			ctrlPending = append(ctrlPending, init)
+		deliver := func() {
+			mu.Lock()
+			hostCands = append(hostCands, *c)
+			if !ctrlRemoteSet {
+				ctrlPending = append(ctrlPending, init)
+				mu.Unlock()
+				return
+			}
 			mu.Unlock()
-			return
+			_ = pcCtrl.AddICECandidate(init)
+		}
+		mu.Lock()
+		shouldDelay := firstPacketDelay > 0 && !hostDelayedOnce
+		if shouldDelay {
+			hostDelayedOnce = true
 		}
 		mu.Unlock()
-		_ = pcCtrl.AddICECandidate(init)
+		if shouldDelay {
+			time.AfterFunc(firstPacketDelay, deliver)
+		} else {
+			deliver()
+		}
 	})
 
 	dcOpenCh := make(chan struct{}, 1)
@@ -296,21 +358,18 @@ func TestVNet_ICE_Scenarios(t *testing.T) {
 		if !ok {
 			t.Fatalf("EIM+APDF both sides MUST connect via hole punching! hostCands=%d", len(hostCands))
 		}
-		hasHostFixedPort := false
-		hasSrflx := false
+		hasLAN := false
+		hasPublic := false
 		for _, c := range hostCands {
-			if c.Typ == webrtc.ICECandidateTypeHost && c.Port == 46651 {
-				hasHostFixedPort = true
+			if c.Address == "10.0.0.50" {
+				hasLAN = true
 			}
-			if c.Typ == webrtc.ICECandidateTypeSrflx {
-				hasSrflx = true
+			if c.Address == "1.2.3.30" {
+				hasPublic = true
 			}
 		}
-		if !hasHostFixedPort {
-			t.Fatalf("expected Host host candidate on fixed UDPMux port 46651, got %+v", hostCands)
-		}
-		if !hasSrflx {
-			t.Fatalf("expected Host srflx candidate, got %+v", hostCands)
+		if !hasLAN || !hasPublic {
+			t.Fatalf("expected Host LAN (10.0.0.50) and STUN-mapped public (1.2.3.30) via UniversalUDPMux, got %+v", hostCands)
 		}
 	})
 
@@ -485,5 +544,109 @@ func TestVNet_ICE_Scenarios(t *testing.T) {
 		if !hasMappedFixed {
 			t.Fatalf("expected mapped public candidate 1.2.6.30:46654 on fixed UDPMux port, got %+v", hostCands)
 		}
+	})
+
+	runDoubleNATBothSides := func(t *testing.T, baseOctet string, hostPort int, firstPacketDelay time.Duration) {
+		wan, _ := vnet.NewRouter(&vnet.RouterConfig{CIDR: "0.0.0.0/0", MinDelay: 15 * time.Millisecond, LoggerFactory: lf})
+		stunIP := fmt.Sprintf("1.2.%s.10", baseOctet)
+		stunNet, _ := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{stunIP}})
+		_ = wan.AddNet(stunNet)
+
+		// Controller behind 2-layer NAT: ISP Modem (EIM, PortPreservation, APDF) -> Deco Wi-Fi (EIM, PortPreservation, APDF)
+		ctrlOuter, _ := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR:          "192.168.100.0/24",
+			StaticIPs:     []string{fmt.Sprintf("1.2.%s.20", baseOctet)},
+			LoggerFactory: lf,
+			NATType: &vnet.NATType{
+				Mode:              vnet.NATModeNormal,
+				MappingBehavior:   vnet.EndpointIndependent,
+				FilteringBehavior: vnet.EndpointAddrPortDependent,
+				PortPreservation:  true,
+			},
+		})
+		ctrlInner, _ := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR:          "192.168.68.0/24",
+			StaticIPs:     []string{"192.168.100.2"},
+			LoggerFactory: lf,
+			NATType: &vnet.NATType{
+				Mode:              vnet.NATModeNormal,
+				MappingBehavior:   vnet.EndpointIndependent,
+				FilteringBehavior: vnet.EndpointAddrPortDependent,
+				PortPreservation:  true,
+			},
+		})
+		ctrlNet, _ := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"192.168.68.50"}})
+		_ = ctrlInner.AddNet(ctrlNet)
+		_ = ctrlOuter.AddRouter(ctrlInner)
+		_ = wan.AddRouter(ctrlOuter)
+
+		// Host behind 2-layer NAT: Outer Company NAT (EIM, PortPreservation, APDF) -> Inner Router (EIM, PortPreservation, APDF; UPnP only opens inner layer)
+		hostPubIP := fmt.Sprintf("1.2.%s.30", baseOctet)
+		hostOuter, _ := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR:          "100.64.50.0/24",
+			StaticIPs:     []string{hostPubIP},
+			LoggerFactory: lf,
+			NATType: &vnet.NATType{
+				Mode:              vnet.NATModeNormal,
+				MappingBehavior:   vnet.EndpointIndependent,
+				FilteringBehavior: vnet.EndpointAddrPortDependent,
+				PortPreservation:  true,
+			},
+		})
+		hostInner, _ := vnet.NewRouter(&vnet.RouterConfig{
+			CIDR:          "10.50.0.0/24",
+			StaticIPs:     []string{"100.64.50.2"},
+			LoggerFactory: lf,
+			NATType: &vnet.NATType{
+				Mode:              vnet.NATModeNormal,
+				MappingBehavior:   vnet.EndpointIndependent,
+				FilteringBehavior: vnet.EndpointAddrPortDependent,
+				PortPreservation:  true,
+			},
+		})
+		hostNet, _ := vnet.NewNet(&vnet.NetConfig{StaticIPs: []string{"10.50.0.50"}})
+		_ = hostInner.AddNet(hostNet)
+		_ = hostOuter.AddRouter(hostInner)
+		_ = wan.AddRouter(hostOuter)
+
+		if err := wan.Start(); err != nil {
+			t.Fatalf("wan.Start: %v", err)
+		}
+		defer wan.Stop()
+
+		stunURL, stopSTUN := startVNetSTUNServer(t, stunNet, stunIP)
+		defer stopSTUN()
+
+		ok, hostCands, _ := runVNetWebRTCPairWithDelay(t, ctrlNet, hostNet, []string{stunURL}, hostPort, "", firstPacketDelay, 15*time.Second)
+		if !ok {
+			t.Fatalf("Double-NAT both sides (delay=%v) MUST connect! hostCands=%+v", firstPacketDelay, hostCands)
+		}
+		hasLAN := false
+		hasPub := false
+		for _, c := range hostCands {
+			if c.Typ == webrtc.ICECandidateTypeSrflx {
+				t.Fatalf("expected ZERO ephemeral srflx sockets when UniversalUDPMux mapped public IPv4, got %s:%d", c.Address, c.Port)
+			}
+			if c.Address == "10.50.0.50" {
+				hasLAN = true
+			}
+			if c.Address == hostPubIP {
+				hasPub = true
+			}
+		}
+		if !hasPub {
+			t.Fatalf("expected public %s via fixed UDPMux, got %+v", hostPubIP, hostCands)
+		}
+		if firstPacketDelay == 0 && !hasLAN {
+			t.Fatalf("expected LAN 10.50.0.50 via fixed UDPMux, got %+v", hostCands)
+		}
+	}
+
+	t.Run("E1_DoubleNAT_BothSides_DecoModem_To_Company", func(t *testing.T) {
+		runDoubleNATBothSides(t, "7", 56655, 0)
+	})
+
+	t.Run("E2_DoubleNAT_BothSides_DelayedSignaling_3s", func(t *testing.T) {
+		runDoubleNATBothSides(t, "8", 56656, 3*time.Second)
 	})
 }

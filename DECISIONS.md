@@ -302,3 +302,17 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Pion mặc định cần ~30s (`5s disconnected + 25s failed`) mới chuyển `ICEConnectionStateFailed`, trong khi Controller timeout sau 20s và bỏ phiên trước khi Host kịp gửi chẩn đoán. Đã giảm ICE timeout Host xuống `5s + 12s` (~17s) kèm watchdog 15s (và gửi khi `Close()` nếu chưa từng kết nối), đồng thời Controller in rõ `"Host không gửi chẩn đoán"` nếu không nhận được.
 3. **Đồng bộ phiên bản Host tức thì qua presence đã ký (`web/src/features/presence.ts`, `app.tsx`, `session.ts`):**
    - Host gắn phiên bản trực tiếp vào trường `to` được ký Ed25519 (`presence:online:v1.2.1`, `presence:paused:v1.2.1`, `presence:offline:v1.2.1`, tương thích ngược với bản cũ) và trong mọi bản tin `welcome`. Controller cập nhật ngay UI + IndexedDB khi nhận presence hoặc `welcome`, và `formatDiagLog` ưu tiên phiên bản live từ `welcome` thay vì cache cũ.
+
+---
+
+## 2026-11-30 — Quyết định Phase 11.4 (Nhúng `host` candidate vào SDP Answer, `UniversalUDPMuxDefault` 1 cổng cố định không còn `srflx` ephemeral, lọc IPv6 privacy & timeout Host 40s / Controller 30s, v1.2.2)
+
+1. **Nguyên nhân Controller mất toàn bộ `host` candidate của Host (`session.go`, `web/src/rtc/session.ts`):**
+   - `SetLocalDescription(answer)` phát toàn bộ `host` candidate ngay lập tức **trước** khi `SendAnswer` gửi đi; phía Controller, các candidate đến trước `answer` nằm trong `pendingRemoteCandidates`, nơi vòng `for` trong `handleAnswer` gọi `addIceCandidate` **không bọc `try/catch` từng phần tử** (một lỗi làm huỷ cả hàng đợi) hoặc bị mất burst trên relay công cộng.
+   - **Cách sửa:** Host đợi ngắn tối đa 90ms sau `SetLocalDescription` để nhúng toàn bộ `host` candidate cổng cố định trực tiếp vào `LocalDescription().SDP` gửi nguyên khối cùng `answer` (và chỉ trickle các candidate còn lại sau khi `answerSent = true`); Controller bọc `try/catch` riêng từng candidate khi xả hàng đợi.
+2. **Loại bỏ hoàn toàn socket `srflx` cổng ngẫu nhiên trong `pion/webrtc/v4@v4.2.29` (`host/internal/peer/ice_mux.go`, `service_windows.go`):**
+   - Mã nguồn `pion/webrtc/v4@v4.2.29/icegatherer.go:270` chỉ hỗ trợ `ice.WithUDPMux`, **không** hỗ trợ `ice.WithUDPMuxSrflx`, nên truyền `STUNServers` vào `PeerConnection` luôn khiến Pion mở thêm các socket `:0` ngẫu nhiên.
+   - **Cách sửa:** bọc socket IPv4 cố định của `DualStackUDPMux` bằng `ice.NewUniversalUDPMuxDefault`, dùng `GetXORMappedAddr` dò trực tiếp `(pubIP, extPort)` **từ đúng socket cổng cố định `icePort`** (cache 25s, giữ NAT mapping nóng qua các lần thử lại), gắn `(pubIP, extPort)` vào `UDPMux` qua `SetICEAddressRewriteRules(Host, Append, UDP4, OriginalPort, NewPort)` và bỏ `STUNServers` khỏi `PeerConnection` khi đã dò thành công — 100% lưu lượng & candidate đi chung đúng 1 socket cổng cố định, 0 socket ephemeral ngẫu nhiên.
+3. **Lọc IPv6 privacy (`host/internal/peer/ice_ipv6_windows.go`) & thứ tự timeout Host > Controller:**
+   - Dùng `windows.GetAdaptersAddresses` lọc bỏ địa chỉ RFC 4941 temporary/privacy (`SuffixOrigin == IpSuffixOriginRandom = 5`), giữ tối đa **1 địa chỉ IPv6 global ổn định** + IPv4 (và gắn `se.SetIPFilter`).
+   - Đặt Host ICE timeout `15s + 25s` (~40s) + watchdog `32s` + gửi ngay `host_ice_diag` khi nhận `bye`; Controller chờ lần thử 1 là `30s`, các lần sau `25s`, và gửi `bye` khi kết thúc lần thử thất bại. Không tạo lại socket/port trên Host giữa các lần thử.

@@ -382,9 +382,9 @@ test.describe('MiniRemote Real-Browser E2E', () => {
       { stdio: ['ignore', 'pipe', 'pipe'] },
     );
     try {
-      // Wait for embedded controller HTTP server on 127.0.0.1:48769/app/
+      // Wait for embedded controller HTTP server on 127.0.0.1:48769/app/ (allow up to 18s for UPnP probe)
       let ready = false;
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 60; i++) {
         try {
           const r = await fetch(`http://127.0.0.1:${embeddedPort}/app/api/self-host`);
           if (r.ok) {
@@ -413,7 +413,16 @@ test.describe('MiniRemote Real-Browser E2E', () => {
 
       await page.getByRole('button', { name: /^Kết nối$/i }).click();
       await expect(page.getByText('P2P', { exact: true })).toBeVisible({ timeout: 30_000 });
-      console.log('[e2e:chromium] embedded Windows Controller (Host A) -> Host B P2P verified!');
+      // Wait 1.5s for pollStats() to populate __mrLastIceDiag and verify Host's fixed-port host candidate
+      // is actually present in Controller's RTCPeerConnection remoteCandidates!
+      await page.waitForTimeout(1500);
+      const remoteCands = await page.evaluate(() => {
+        const d = (window as unknown as { __mrLastIceDiag?: { remoteCandidates?: Array<{ candidateType: string; address: string; port: number }> } }).__mrLastIceDiag;
+        return d?.remoteCandidates ?? [];
+      });
+      const hostRemoteCands = remoteCands.filter((c) => c.candidateType === 'host' && c.port > 0);
+      expect(hostRemoteCands.length, `expected Host fixed-port host candidates in Controller remoteCandidates, got: ${JSON.stringify(remoteCands)}`).toBeGreaterThan(0);
+      console.log(`[e2e:chromium] embedded Windows Controller (Host A) -> Host B P2P verified! remote host candidates=${hostRemoteCands.length} (ports: ${[...new Set(hostRemoteCands.map((c) => c.port))].join(',')})`);
       await page.getByTitle('Ngắt kết nối').click();
 
       // Verify Host version change propagates via signed presence and updates the Host card in <= 10s

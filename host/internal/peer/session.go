@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -78,12 +79,15 @@ func notifyBWE(bps int) {
 
 // APIOptions configures a Pion WebRTC API for both production Host and virtual-network (vnet) tests.
 type APIOptions struct {
-	Config         *config.Config
-	UDPMux         ice.UDPMux
-	MappedPublicIP string
-	RegisterH264   bool
-	Net            transport.Net
-	Logger         *slog.Logger
+	Config             *config.Config
+	UDPMux             ice.UDPMux
+	MappedPublicIP     string
+	MappedExternalPort int
+	LocalFixedPort     int
+	AllowedIPs         map[string]bool
+	RegisterH264       bool
+	Net                transport.Net
+	Logger             *slog.Logger
 }
 
 // NewAPIWithOptions creates a Pion WebRTC API configured with:
@@ -112,9 +116,9 @@ func NewAPIWithConfig(optsCfg APIOptions) *webrtc.API {
 		webrtc.NetworkTypeUDP4,
 		webrtc.NetworkTypeUDP6,
 	})
-	// Fail ICE after 5s disconnected + 12s failed (~17s) so Host sends host_ice_diag BEFORE
-	// the Controller's 20s per-attempt timeout expires.
-	se.SetICETimeouts(5*time.Second, 12*time.Second, 2*time.Second)
+	// Host must NEVER give up before Controller (Controller waits 30s on attempt 1):
+	// 15s disconnected + 25s failed (~40s) keeps ICE alive until Controller nominates or sends bye.
+	se.SetICETimeouts(15*time.Second, 25*time.Second, 2*time.Second)
 
 	if optsCfg.Net != nil {
 		se.SetNet(optsCfg.Net)
@@ -124,19 +128,35 @@ func NewAPIWithConfig(optsCfg APIOptions) *webrtc.API {
 			return !optsCfg.Config.ShouldIgnoreInterface(iface)
 		})
 	}
+	if len(optsCfg.AllowedIPs) > 0 {
+		allowed := optsCfg.AllowedIPs
+		mapped := optsCfg.MappedPublicIP
+		se.SetIPFilter(func(ip net.IP) bool {
+			if ip == nil {
+				return false
+			}
+			s := ip.String()
+			return allowed[s] || (mapped != "" && s == mapped)
+		})
+	}
 	if optsCfg.UDPMux != nil {
 		se.SetICEUDPMux(optsCfg.UDPMux)
 	}
-	// When UPnP/NAT-PMP mapped our fixed UDPMux port to a verified public IPv4, append that
-	// public IPv4 as an additional host candidate directly on the UDPMux socket (fixed port across
-	// all attempts!) without replacing LAN IPv4, IPv6 global, or STUN srflx gathering.
+	// When UPnP/NAT-PMP or STUN-on-UDPMux discovered a public IPv4 mapped to our fixed UDPMux port,
+	// append it directly on the UDPMux socket (exact same fixed port across all attempts!) without
+	// replacing LAN IPv4 or our 1 stable global IPv6 candidate.
 	if optsCfg.MappedPublicIP != "" && optsCfg.UDPMux != nil {
-		_ = se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{
+		rule := webrtc.ICEAddressRewriteRule{
 			External:        []string{optsCfg.MappedPublicIP},
 			AsCandidateType: webrtc.ICECandidateTypeHost,
 			Mode:            webrtc.ICEAddressRewriteAppend,
 			Networks:        []webrtc.NetworkType{webrtc.NetworkTypeUDP4},
-		})
+		}
+		if optsCfg.LocalFixedPort > 0 && optsCfg.MappedExternalPort > 0 && optsCfg.MappedExternalPort != optsCfg.LocalFixedPort {
+			rule.OriginalPort = optsCfg.LocalFixedPort
+			rule.NewPort = optsCfg.MappedExternalPort
+		}
+		_ = se.SetICEAddressRewriteRules(rule)
 	}
 	se.SetICEBindingRequestHandler(func(_ *stun.Message, local, remote ice.Candidate, _ *ice.CandidatePair) bool {
 		if IsICEDebugEnabled() && optsCfg.Logger != nil {
@@ -225,9 +245,13 @@ type Session struct {
 	mu                sync.Mutex
 	ctlDC             *webrtc.DataChannel
 	mouseDC           *webrtc.DataChannel
-	remoteDescSet     bool
-	pendingCandidates []webrtc.ICECandidateInit
-	lastOfferSDP      string
+	remoteDescSet      bool
+	pendingCandidates  []webrtc.ICECandidateInit
+	answerSent         bool
+	bufferedLocalCands []webrtc.ICECandidateInit
+	localHostReady     chan struct{}
+	localHostOnce      sync.Once
+	lastOfferSDP       string
 	lastAnswerSDP     string
 	expectedFPs       map[string]bool
 	dtlsVerified      bool
@@ -306,6 +330,7 @@ func NewSession(
 		fileDownPending:  make(map[string]string),
 		sendtoAllowed:    make(map[string]bool),
 		stopStats:        make(chan struct{}),
+		localHostReady:   make(chan struct{}),
 		baseChecksSent:   cSent,
 		baseBindingsRecv: bRecv,
 		baseRespsRecv:    rRecv,
@@ -332,16 +357,24 @@ func (s *Session) wireHandlers() {
 			return
 		}
 		summary := fmt.Sprintf("%s/%s %s:%d", c.Typ.String(), c.Protocol.String(), maskCandidateIP(c.Address), c.Port)
+		candJSON := c.ToJSON()
 		s.mu.Lock()
 		s.localCandSummary = append(s.localCandSummary, summary)
 		if c.Typ == webrtc.ICECandidateTypeSrflx {
 			s.hasSrflxCand = true
 		}
+		if c.Typ == webrtc.ICECandidateTypeHost {
+			s.localHostOnce.Do(func() { close(s.localHostReady) })
+		}
+		alreadySentAnswer := s.answerSent
+		if !alreadySentAnswer {
+			s.bufferedLocalCands = append(s.bufferedLocalCands, candJSON)
+		}
 		s.mu.Unlock()
 		s.logger.Info("gathered local ICE candidate", "session", s.ID, "type", c.Typ.String(),
 			"proto", c.Protocol.String(), "addr", fmt.Sprintf("%s:%d", maskCandidateIP(c.Address), c.Port))
-		if s.cb.SendCandidate != nil {
-			if err := s.cb.SendCandidate(s.ID, c.ToJSON()); err != nil {
+		if alreadySentAnswer && s.cb.SendCandidate != nil {
+			if err := s.cb.SendCandidate(s.ID, candJSON); err != nil {
 				s.logger.Debug("send ice candidate failed", "session", s.ID, "err", err)
 			}
 		}
@@ -852,14 +885,15 @@ func (s *Session) sendICEFailedDiagOnce(reason string) {
 }
 
 func (s *Session) iceDiagWatchdog() {
-	timer := time.NewTimer(15 * time.Second)
+	// Wait 32s (> Controller's 30s attempt timeout) so Host NEVER abandons ICE before Controller.
+	timer := time.NewTimer(32 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-s.stopStats:
 		return
 	case <-timer.C:
 		if !s.iceConnected.Load() && !s.closed.Load() {
-			s.sendICEFailedDiagOnce("ice_timeout_15s")
+			s.sendICEFailedDiagOnce("ice_timeout_32s")
 		}
 	}
 }
@@ -936,14 +970,44 @@ func (s *Session) HandleOffer(sdp string) error {
 		return fmt.Errorf("set local answer: %w", err)
 	}
 
+	// Wait briefly (up to 90ms) so all fast local UDPMux host candidates (IPv4 LAN,
+	// 1 stable IPv6 global, and UPnP/STUN mapped public IPv4) are gathered and embedded
+	// directly inside LocalDescription().SDP — guaranteeing they arrive atomically with
+	// the Answer instead of racing ahead of Answer over Nostr/MQTT relays.
+	select {
+	case <-s.localHostReady:
+		time.Sleep(35 * time.Millisecond)
+	case <-time.After(90 * time.Millisecond):
+	}
+	finalSDP := answer.SDP
+	if ld := s.pc.LocalDescription(); ld != nil && ld.SDP != "" {
+		finalSDP = ld.SDP
+	}
+
 	s.mu.Lock()
 	s.lastOfferSDP = sdp
-	s.lastAnswerSDP = answer.SDP
+	s.lastAnswerSDP = finalSDP
 	s.mu.Unlock()
 
 	if s.cb.SendAnswer != nil {
-		if err := s.cb.SendAnswer(s.ID, answer.SDP); err != nil {
+		if err := s.cb.SendAnswer(s.ID, finalSDP); err != nil {
 			return fmt.Errorf("send answer: %w", err)
+		}
+	}
+
+	// Mark answerSent and trickle any candidates not already embedded in finalSDP.
+	s.mu.Lock()
+	s.answerSent = true
+	buffered := s.bufferedLocalCands
+	s.bufferedLocalCands = nil
+	s.mu.Unlock()
+
+	if s.cb.SendCandidate != nil {
+		for _, c := range buffered {
+			if c.Candidate == "" || strings.Contains(finalSDP, c.Candidate) {
+				continue
+			}
+			_ = s.cb.SendCandidate(s.ID, c)
 		}
 	}
 	return nil
@@ -1080,6 +1144,9 @@ func (s *Session) checkSelectedPairAndNotify() {
 func (s *Session) Close() {
 	if !s.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if !s.iceConnected.Load() {
+		s.sendICEFailedDiagOnce("session_closed_before_ice_connected")
 	}
 	if s.cb.OnRemoteInput != nil {
 		s.cb.OnRemoteInput("release_all", nil)

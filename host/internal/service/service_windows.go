@@ -396,13 +396,30 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		}
 	}
 
-	rtcAPI := peer.NewAPIWithConfig(peer.APIOptions{
-		Config:         cfg,
-		UDPMux:         udpMux,
-		MappedPublicIP: mappedPublicIP,
-		RegisterH264:   true,
-		Logger:         r.logger,
-	})
+	var allowedIPs map[string]bool
+	mappedExtPort := icePort
+	if dualMux != nil {
+		allowedIPs = dualMux.AllowedIPMap
+		if stIP, stPort := dualMux.DiscoverPublicIPv4(ctx, cfg.Network.STUNServers); stIP != "" && stPort > 0 {
+			mappedPublicIP = stIP
+			mappedExtPort = stPort
+			r.logger.Info("STUN via fixed UDPMux port verified", "localPort", icePort, "extPort", stPort)
+		}
+	}
+
+	buildSessionAPI := func(pubIP string, extPort int) *webrtc.API {
+		return peer.NewAPIWithConfig(peer.APIOptions{
+			Config:             cfg,
+			UDPMux:             udpMux,
+			MappedPublicIP:     pubIP,
+			MappedExternalPort: extPort,
+			LocalFixedPort:     icePort,
+			AllowedIPs:         allowedIPs,
+			RegisterH264:       true,
+			Logger:             r.logger,
+		})
+	}
+	rtcAPI := buildSessionAPI(mappedPublicIP, mappedExtPort)
 	hostTopic := id.Topic()
 	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
 	invalidLimiter := mrsig.NewInvalidRateLimiter(30)
@@ -562,12 +579,35 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 					videoTrack, _ = webrtc.NewTrackLocalStaticSample(peer.H264CodecCapability, "video", "miniremote")
 				}
 
+				// Refresh public IPv4 mapping directly from our fixed-port UniversalUDPMux (25s cache,
+				// keeps NAT pinhole warm on icePort and avoids spawning random ephemeral srflx ports).
+				sessAPI := rtcAPI
+				sessSTUN := cfg.Network.STUNServers
+				if dualMux != nil && icePort > 0 {
+					pubIP, extPort := dualMux.DiscoverPublicIPv4(ctx, cfg.Network.STUNServers)
+					if pubIP == "" && mappedPublicIP != "" {
+						pubIP, extPort = mappedPublicIP, mappedExtPort
+					}
+					if pubIP != "" && extPort > 0 {
+						if pubIP != mappedPublicIP || extPort != mappedExtPort {
+							mappedPublicIP = pubIP
+							mappedExtPort = extPort
+							rtcAPI = buildSessionAPI(pubIP, extPort)
+						}
+						sessAPI = rtcAPI
+						// Fixed UDPMux already advertises LAN IPv4 + 1 stable IPv6 + STUN/UPnP-verified public IPv4
+						// directly on the fixed UDPMux socket: omit per-session STUN servers so Pion does not
+						// open random ephemeral sockets.
+						sessSTUN = nil
+					}
+				}
+
 				sess, err := peer.NewSession(
-					rtcAPI,
+					sessAPI,
 					cfg,
 					msg.SessionID,
 					d.Envelope.From,
-					cfg.Network.STUNServers,
+					sessSTUN,
 					peer.Callbacks{
 						SendAnswer: func(sid, sdp string) error {
 							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
@@ -801,6 +841,20 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				r.sessMu.Unlock()
 				if sess != nil && sess.PeerPub == d.Envelope.From {
 					_ = sess.AddICECandidate(msg.Candidate)
+				}
+
+			case "bye":
+				if !isTrusted || msg.SessionID == "" {
+					return
+				}
+				r.sessMu.Lock()
+				sess := r.sessions[msg.SessionID]
+				delete(r.sessions, msg.SessionID)
+				delete(r.tracks, msg.SessionID)
+				r.sessMu.Unlock()
+				if sess != nil && sess.PeerPub == d.Envelope.From {
+					sess.Close()
+					r.logger.Info("session closed by remote bye", "session", msg.SessionID)
 				}
 			}
 		},

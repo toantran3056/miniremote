@@ -122,7 +122,8 @@ export interface RtcClientOptions {
   onLog: (line: string) => void;
 }
 
-const ATTEMPT_TIMEOUT_MS = 20_000;
+const ATTEMPT_1_TIMEOUT_MS = 30_000;
+const ATTEMPT_RETRY_TIMEOUT_MS = 25_000;
 const HANDSHAKE_RESEND_MS = 3_000;
 const MAX_ATTEMPTS = 3; // 1 initial + 2 automatic retries
 
@@ -571,11 +572,12 @@ export class RtcClient {
       }
     }, HANDSHAKE_RESEND_MS);
 
-    // 20s timeout per attempt -> auto-retry up to MAX_ATTEMPTS
+    // Attempt 1 waits 30s (Host stays alive ~40s), retries wait 25s -> auto-retry up to MAX_ATTEMPTS
+    const timeoutMs = attemptNum === 1 ? ATTEMPT_1_TIMEOUT_MS : ATTEMPT_RETRY_TIMEOUT_MS;
     this.attemptTimer = setTimeout(() => {
       if (this.stopped || this.ctlDC?.readyState === 'open') return;
-      this.handleAttemptFailure('hết thời gian chờ kết nối trực tiếp (20s)');
-    }, ATTEMPT_TIMEOUT_MS);
+      this.handleAttemptFailure(`hết thời gian chờ kết nối trực tiếp (${Math.round(timeoutMs / 1000)}s)`);
+    }, timeoutMs);
   }
 
   private async captureAttemptSnapshot(reason: string): Promise<void> {
@@ -606,6 +608,11 @@ export class RtcClient {
   private handleAttemptFailure(reason: string): void {
     if (this.stopped || this.ctlDC?.readyState === 'open') return;
     this.log(`Lần thử ${this.attempt}/${MAX_ATTEMPTS} thất bại: ${reason}`);
+    const failedSessionId = this.sessionId;
+    if (failedSessionId) {
+      // Notify Host to close the failed session and immediately return host_ice_diag.
+      void this.sendSignal({ type: 'bye', sessionId: failedSessionId });
+    }
     void this.captureAttemptSnapshot(reason).then(() => {
       if (this.stopped || this.ctlDC?.readyState === 'open') return;
       if (this.attempt < MAX_ATTEMPTS) {
@@ -876,11 +883,18 @@ export class RtcClient {
     try {
       await this.pc.setRemoteDescription({ type: 'answer', sdp });
       this.remoteDescSet = true;
-      for (const c of this.pendingRemoteCandidates) {
-        await this.pc.addIceCandidate(c);
+      const sdpCandCount = (sdp.match(/^a=candidate:/gm) ?? []).length;
+      const queued = this.pendingRemoteCandidates.splice(0);
+      let addedQueued = 0;
+      for (const c of queued) {
+        try {
+          await this.pc.addIceCandidate(c);
+          addedQueued++;
+        } catch (ce) {
+          this.log(`Bỏ qua remote candidate lỗi: ${ce instanceof Error ? ce.message : String(ce)}`);
+        }
       }
-      this.pendingRemoteCandidates = [];
-      this.log('Đã áp dụng SDP answer.');
+      this.log(`Đã áp dụng SDP answer (có ${sdpCandCount} candidate trong SDP, thêm ${addedQueued}/${queued.length} candidate chờ).`);
     } catch (e) {
       this.log(`Áp dụng answer lỗi: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -924,6 +938,9 @@ export class RtcClient {
     if (!this.pc || this.stopped) return;
     try {
       const diag = await collectIceDiagnostics(this.pc, this.state.videoStats);
+      if (typeof window !== 'undefined') {
+        (window as unknown as Record<string, unknown>).__mrLastIceDiag = diag;
+      }
       this.state.localCandidates = diag.localCandidates;
       this.state.remoteCandidates = diag.remoteCandidates;
       this.state.candidatePairs = diag.candidatePairs;

@@ -40,8 +40,8 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.1".
-var appVersion = "1.2.1"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.2".
+var appVersion = "1.2.2"
 
 func main() {
 	service.SetAppVersion(appVersion)
@@ -950,12 +950,25 @@ func runConsole(args []string) {
 		}
 	}()
 
+	var allowedIPs map[string]bool
+	if dualMux != nil {
+		allowedIPs = dualMux.AllowedIPMap
+		if !*e2eIsolated {
+			if stIP, stPort := dualMux.DiscoverPublicIPv4(ctx, cfg.Network.STUNServers); stIP != "" && stPort == icePort {
+				mappedPublicIP = stIP
+			}
+		}
+	}
+
 	rtcAPI := peer.NewAPIWithConfig(peer.APIOptions{
-		Config:         cfg,
-		UDPMux:         udpMux,
-		MappedPublicIP: mappedPublicIP,
-		RegisterH264:   true,
-		Logger:         logger,
+		Config:             cfg,
+		UDPMux:             udpMux,
+		MappedPublicIP:     mappedPublicIP,
+		MappedExternalPort: icePort,
+		LocalFixedPort:     icePort,
+		AllowedIPs:         allowedIPs,
+		RegisterH264:       true,
+		Logger:             logger,
 	})
 	hostTopic := id.Topic()
 

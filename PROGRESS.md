@@ -253,3 +253,14 @@
     - (d) Định tuyến trực tiếp có tường lửa stateful 2 phía + UPnP mapped port: PASS (0.75s), xác nhận candidate public gắn đúng cổng cố định `46654`.
   - **Đồng bộ phiên bản Host tức thì (Mục A):** Host ký phiên bản vào trường `to` của presence (`presence:online:v1.2.1`) và mọi `welcome`; Controller cập nhật ngay UI + IndexedDB + `formatDiagLog`. *Xác minh:* Playwright E2E Test 3 đổi phiên bản Host sang `9.8.7` → thẻ máy cập nhật `v9.8.7` trong ≤ 10s (PASS).
   - **CI, E2E & Defender:** `tools/check-ci.ps1` **PASS 100%** (35/35 Web tests, 12/12 Go packages gồm 4 kịch bản `vnet`, `npm audit signatures` 440/440, `govulncheck` 0 lỗ hổng), Playwright `npm run e2e` **3/3 PASS** cả Chromium và WebKit (28.3s), `dist\MiniRemote-Setup-1.2.1.exe` (`8,293,947` bytes) quét `MpCmdRun`: **0 threats**.
+- **Phase 11.4 — Nhúng `host` candidate vào SDP Answer, `UniversalUDPMuxDefault` 1 cổng cố định (0 socket ephemeral), lọc 1 IPv6 global ổn định, timeout 30s/40s & test Double-NAT 2 phía (`v1.2.2`):**
+  - **Xác nhận thực tế từ người dùng (v1.2.1):** iPhone 5G → máy công ty **OK**; nhà (Wi-Fi modem 1 lớp NAT) → máy công ty **OK**.
+  - **Sửa mất `host` candidate & loại bỏ cổng `srflx` ngẫu nhiên:**
+    - Host đợi ≤ 90ms sau `SetLocalDescription` để nhúng toàn bộ `host` candidate cổng cố định thẳng vào SDP Answer; Controller bọc `try/catch` từng candidate khi xả hàng đợi.
+    - Bọc socket IPv4 của `DualStackUDPMux` bằng `ice.NewUniversalUDPMuxDefault` để dò `(pubIP, extPort)` bằng STUN trực tiếp từ đúng cổng cố định `icePort` và gắn bằng `SetICEAddressRewriteRules(Host, Append, UDP4)` → không còn socket ephemeral ngẫu nhiên.
+    - Lọc bỏ IPv6 temporary/privacy (`GetAdaptersAddresses` `SuffixOrigin == 5`), giữ tối đa 1 IPv6 global ổn định + IPv4.
+    - Host giữ ICE ~40s (`15s + 25s`, watchdog 32s, xử lý `bye` trả `host_ice_diag` ngay); Controller chờ lần thử 1 là 30s, lần sau 25s, gửi `bye` khi thất bại; Host không tạo lại socket/port giữa các lần thử.
+  - **Kiểm chứng thực tế:**
+    - `go test -v ./internal/peer -run TestVNet`: **6/6 PASS** — gồm 4 kịch bản cũ (A–D) + **(E1)** 2 lớp NAT cả 2 phía (Deco+Modem ↔ Công ty, 0.85s, xác nhận 0 socket ephemeral) + **(E2)** như E1 có trễ signaling 3 giây (0.85s).
+    - Playwright E2E Chromium Test 3 xác nhận tự động `remote host candidates=2 (ports: 44615)` xuất hiện thực tế trong `RTCPeerConnection.getStats()` phía Controller + đồng bộ `v9.8.7` ≤ 10s + `Offline` ≤ 10s (**PASS**).
+    - `tools/check-ci.ps1` **PASS 100%** (35/35 Web tests, 12/12 Go packages, `npm audit signatures` 440/440, `govulncheck` 0 lỗ hổng), `dist\MiniRemote-Setup-1.2.2.exe` quét Windows Defender **0 threats**.
