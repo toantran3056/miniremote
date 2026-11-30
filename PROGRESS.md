@@ -209,3 +209,14 @@
 - **Quét Windows Defender & Tài liệu:**
   - `MpCmdRun -Scan -ScanType 3` trên `bin\mrhost.exe` và `dist\MiniRemote-Setup-1.0.0.exe`: **0 threats** (cả hai đạt `ExitCode=0`).
   - Viết lại `README.md` tiếng Việt thân thiện cho người dùng phổ thông (kèm hướng dẫn SmartScreen và cảnh báo sao lưu khoá phát hành) và tạo `TESTREPORT.md` cho Phase 11.
+- **Phase 10.1 — Sửa lỗi cài đè Service, ghi log đầy đủ & cải thiện UX (`v1.0.1`):**
+  - **Sửa lỗi gốc:** bỏ `DeleteService` khi cài đè, chuyển sang `UpdateConfig` tại chỗ (`StartType = Automatic`, `ErrorControl = Normal`), thêm kiểm tra `mrhost.exe wait-running --timeout 20` trong `CurStepChanged(ssPostInstall)` của `installer/mrhost.iss` (kèm rollback `.old` & hộp thoại lỗi nếu không đạt `RUNNING`).
+  - **Ghi log đầy đủ:** luôn lưu `C:\ProgramData\MiniRemote\logs\setup.log` (`SetupLogging=yes`) và `C:\ProgramData\MiniRemote\logs\install.log`.
+  - **Sửa `status`:** dùng `WTSQuerySessionInformationW(WTSUserName + WTSConnectState)` → báo đúng `Console session : 1 (đăng nhập: true)` từ cả PowerShell Admin và user thường.
+  - **Cải thiện UX:** double-click `mrhost.exe` mở trang quản lý hoặc hiện hộp thoại khởi động lại dịch vụ (tự UAC); thêm lối tắt Start Menu `"MiniRemote"` + tuỳ chọn Desktop; double-click tray icon mở trang quản lý; `open-ui --pair --wait 15` với `runasoriginaluser`.
+  - **Kết quả kiểm thử trực tiếp trên máy dev (`MiniRemote-Setup-1.0.1.exe`, Defender 0 threats, CI PASS 100%):**
+    - **(a) Bản cũ/lỗi → Setup 1.0.1:** phát hiện chính xác PID 5600 (`mrhost.exe update` cũ) giữ handle `MARKED_FOR_DELETE` nhờ `install.log`/`setup.log`; sau khi giải phóng handle, cài mới + cài đè chạy trơn tru.
+    - **(b) Cài mới sạch `MiniRemote-Setup-1.0.1.exe /VERYSILENT`:** `ExitCode=0`, `START_TYPE=2 AUTO_START`, `ServiceStatus=Running`, đủ 3 tiến trình (`service` Session 0, `agent` Session 1, `tray` Session 1), `Host ID 306 627 466` & 7 thiết bị tin cậy giữ nguyên, `selftest files` PASS, `selftest clipboard` PASS, Start Menu shortcut tồn tại.
+    - **(c) Cài đè `1.0.1` lên `1.0.1` đang chạy (cả cài lại thường và `/UPGRADE`):** cả hai `ExitCode=0`, `START_TYPE=2 AUTO_START`, `ServiceStatus=Running`, đủ 3 tiến trình mới (`service` + `agent` + `tray`) tự khởi động lại sạch.
+    - **(d) Khởi động lại Windows:** cấu hình SCM đã xác nhận `START_TYPE = 2 AUTO_START` + recovery `5s/10s/30s`; chờ người dùng xác nhận sau lần reboot tiếp theo.
+  - **Release artifacts `v1.0.1` đã ký sẵn bằng Ed25519 trong `dist\`:** `MiniRemote-Setup-1.0.1.exe` (`7,999,188` bytes, SHA-256 `5d58a902...`), `manifest.json`, `manifest.sig`.

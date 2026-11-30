@@ -36,15 +36,17 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.0.0".
-var appVersion = "1.0.0"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.0.1".
+var appVersion = "1.0.1"
 
 func main() {
 	service.SetAppVersion(appVersion)
 	capture.EnablePerMonitorDPIAwareness()
 	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+		if err := service.HandleDoubleClick(); err != nil {
+			os.Exit(1)
+		}
+		return
 	}
 
 	switch os.Args[1] {
@@ -80,10 +82,14 @@ func main() {
 			os.Exit(1)
 		}
 	case "open-ui":
-		if err := service.OpenLocalUI(); err != nil {
-			fmt.Fprintf(os.Stderr, "open-ui error: %v\n", err)
+		runOpenUICmd(os.Args[2:])
+	case "start-service":
+		if err := service.StartServiceAndOpenUI(); err != nil {
+			fmt.Fprintf(os.Stderr, "start-service error: %v\n", err)
 			os.Exit(1)
 		}
+	case "wait-running":
+		runWaitRunningCmd(os.Args[2:])
 	case "release-keygen":
 		runReleaseKeygenCmd(os.Args[2:])
 	case "sign-manifest":
@@ -177,6 +183,27 @@ func runInstallCmd(args []string) {
 	}
 	if err := service.Install(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "Lỗi cài đặt: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runOpenUICmd(args []string) {
+	fs := flag.NewFlagSet("open-ui", flag.ExitOnError)
+	waitSec := fs.Int("wait", 15, "seconds to wait for MiniRemote Service tray pipe")
+	pair := fs.Bool("pair", false, "automatically display QR pairing code")
+	_ = fs.Parse(args)
+	if err := service.OpenLocalUI(time.Duration(*waitSec)*time.Second, *pair); err != nil {
+		fmt.Fprintf(os.Stderr, "open-ui error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runWaitRunningCmd(args []string) {
+	fs := flag.NewFlagSet("wait-running", flag.ExitOnError)
+	timeoutSec := fs.Int("timeout", 20, "seconds to wait for MiniRemote Service to reach Running")
+	_ = fs.Parse(args)
+	if err := service.WaitServiceRunning(time.Duration(*timeoutSec) * time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 }

@@ -145,105 +145,165 @@ func Install(opts InstallOptions) error {
 		return errors.New("cần chạy từ PowerShell với quyền Administrator (Run as Administrator)")
 	}
 
+	// Prepare install.log in %ProgramData%\MiniRemote\logs\install.log
+	_ = os.MkdirAll(filepath.Join(opts.DataDir, "logs"), 0o700)
+	installLogPath := filepath.Join(opts.DataDir, "logs", "install.log")
+	logF, _ := os.OpenFile(installLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if logF != nil {
+		defer logF.Close()
+	}
+	ilog := func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		fmt.Println(line)
+		if logF != nil {
+			_, _ = fmt.Fprintf(logF, "[%s] %s\n", time.Now().Format(time.RFC3339), line)
+		}
+	}
+
+	ilog("=== Bắt đầu cài đặt MiniRemote v%s (fromSetup=%v upgrade=%v src=%s) ===",
+		currentAppVersion, opts.FromSetup, opts.Upgrade, srcExe)
+
 	// If upgrading an existing service, stop it first and terminate tray/agent processes.
 	if m, err := mgr.Connect(); err == nil {
 		if existing, err := m.OpenService(ServiceName); err == nil {
-			_ = stopServiceAndWait(existing, 20*time.Second)
+			ilog("[1/7] Đang dừng service %s hiện có...", ServiceName)
+			if sErr := stopServiceAndWait(existing, 20*time.Second); sErr != nil {
+				ilog("[CẢNH BÁO] Dừng service %s quá thời gian: %v", ServiceName, sErr)
+			} else {
+				ilog("[OK]   Service %s đã dừng.", ServiceName)
+			}
 			_ = existing.Close()
 		}
 		_ = m.Disconnect()
 	}
-	terminateInstalledProcesses(InstallDir)
+	killed := terminateInstalledProcesses(InstallDir)
+	ilog("[2/7] Đã dừng %d tiến trình mrhost.exe đang chạy trong %s.", killed, InstallDir)
 	time.Sleep(250 * time.Millisecond)
 
 	// 1. Copy mrhost.exe (with .old backup if replacing) + ensure Cisco OpenH264 DLL
 	if err := os.MkdirAll(InstallDir, 0755); err != nil {
+		ilog("[LỖI] Tạo %s thất bại: %v", InstallDir, err)
 		return fmt.Errorf("tạo %s: %w", InstallDir, err)
 	}
 	dstExe := filepath.Join(InstallDir, "mrhost.exe")
 	oldExe := dstExe + ".old"
-	_ = os.Remove(oldExe)
-	renamedOld := false
+	hasBackup := false
+	if _, stErr := os.Stat(oldExe); stErr == nil {
+		hasBackup = true
+	}
 	if !strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(dstExe)) {
+		_ = os.Remove(oldExe)
+		hasBackup = false
 		if _, stErr := os.Stat(dstExe); stErr == nil {
 			if rErr := os.Rename(dstExe, oldExe); rErr == nil {
-				renamedOld = true
+				hasBackup = true
 			}
 		}
 		if err := copyFile(srcExe, dstExe); err != nil {
-			if renamedOld {
+			if hasBackup {
 				_ = os.Rename(oldExe, dstExe)
 			}
+			ilog("[LỖI] Sao chép mrhost.exe thất bại: %v", err)
 			return fmt.Errorf("sao chép mrhost.exe: %w", err)
 		}
+		ilog("[OK]   Đã sao chép %s -> %s", srcExe, dstExe)
+	} else {
+		ilog("[OK]   Đang chạy trực tiếp từ %s (hasBackup=%v).", dstExe, hasBackup)
 	}
 	copyOpenH264DLLs(filepath.Dir(srcExe), InstallDir)
 	// Download Cisco OpenH264 DLL directly from Cisco + verify SHA-256 (non-fatal if offline).
 	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 35*time.Second)
-	if _, fErr := encode.EnsureOpenH264DLL(fetchCtx, InstallDir); fErr != nil {
-		fmt.Fprintf(os.Stderr, "Cảnh báo: không tải được OpenH264 từ Cisco (%v) — dịch vụ sẽ tự thử lại sau và tạm dùng MF HW encoder.\n", fErr)
+	if dllPath, fErr := encode.EnsureOpenH264DLL(fetchCtx, InstallDir); fErr != nil {
+		ilog("[CẢNH BÁO] Không tải được OpenH264 từ Cisco (%v) — dịch vụ sẽ tự thử lại sau và tạm dùng MF HW encoder.", fErr)
+	} else {
+		ilog("[OK]   OpenH264 DLL sẵn sàng & xác minh SHA-256: %s", dllPath)
 	}
 	fetchCancel()
 
 	// 2. Ensure dataDir + logs dir exist & tighten ACL to SYSTEM + Administrators
 	if err := os.MkdirAll(filepath.Join(opts.DataDir, "logs"), 0700); err != nil {
+		ilog("[LỖI] Tạo %s thất bại: %v", opts.DataDir, err)
 		return fmt.Errorf("tạo %s: %w", opts.DataDir, err)
 	}
 	if err := winutil.ApplyServiceOnlyACL(opts.DataDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Cảnh báo: không áp dụng được ACL lên %s: %v\n", opts.DataDir, err)
+		ilog("[CẢNH BÁO] Không áp dụng được ACL lên %s: %v", opts.DataDir, err)
 	}
 
 	// Save install preferences (hostName, autoUpdate, noSleepOnAC) while preserving existing identity/config.
 	if opts.HostName != "" || opts.SetAutoUpdate || opts.SetNoSleep {
 		if err := config.SaveInstallPreferences(opts.DataDir, opts.HostName, opts.SetAutoUpdate, opts.AutoUpdate, opts.SetNoSleep, opts.NoSleepOnAC); err != nil {
-			fmt.Fprintf(os.Stderr, "Cảnh báo: không lưu được cấu hình cài đặt: %v\n", err)
+			ilog("[CẢNH BÁO] Không lưu được cấu hình cài đặt: %v", err)
 		}
 	}
 	if opts.NoSleepOnAC {
 		if err := applyNoSleepOnAC(opts.DataDir); err != nil {
-			fmt.Fprintf(os.Stderr, "Cảnh báo: không đặt được chế độ không ngủ khi cắm sạc: %v\n", err)
+			ilog("[CẢNH BÁO] Không đặt được chế độ không ngủ khi cắm sạc: %v", err)
+		} else {
+			ilog("[OK]   Đã đặt không ngủ khi đang cắm sạc (standby-timeout-ac = 0).")
 		}
 	}
 
 	// 3. Enable SoftwareSASGeneration = 3 (with marker for clean uninstall)
 	if err := enableSoftwareSAS(opts.DataDir); err != nil {
-		fmt.Fprintf(os.Stderr, "Cảnh báo: không bật được SoftwareSASGeneration: %v\n", err)
+		ilog("[CẢNH BÁO] Không bật được SoftwareSASGeneration: %v", err)
 	}
 
 	// 4. Add Windows Firewall inbound UDP rule
 	_ = removeFirewallRule()
 	if err := addFirewallRule(dstExe); err != nil {
-		fmt.Fprintf(os.Stderr, "Cảnh báo: không thêm được luật Windows Firewall: %v\n", err)
+		ilog("[CẢNH BÁO] Không thêm được luật Windows Firewall: %v", err)
+	} else {
+		ilog("[OK]   Đã cấu hình Windows Firewall UDP cho %s.", dstExe)
 	}
 
-	// 5. Register & configure Windows Service
+	// 5. Register or update Windows Service IN-PLACE (NEVER Delete+Create on upgrade,
+	//    because DeleteService marks the service DISABLED / MARKED_FOR_DELETE if any handle is open!)
+	ilog("[5/7] Đang đăng ký / cập nhật cấu hình Windows Service %q...", ServiceName)
 	m, err := mgr.Connect()
 	if err != nil {
+		ilog("[LỖI] Kết nối Service Control Manager thất bại: %v", err)
 		return fmt.Errorf("kết nối Service Control Manager: %w", err)
 	}
 	defer m.Disconnect()
 
-	if existing, err := m.OpenService(ServiceName); err == nil {
-		_ = stopServiceAndWait(existing, 10*time.Second)
-		_ = existing.Delete()
-		_ = existing.Close()
-		time.Sleep(500 * time.Millisecond)
+	svcCfg := mgr.Config{
+		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
+		StartType:        mgr.StartAutomatic,
+		ErrorControl:     mgr.ErrorNormal,
+		BinaryPathName:   fmt.Sprintf(`"%s" service --data-dir "%s"`, dstExe, opts.DataDir),
+		DisplayName:      ServiceDisplayName,
+		Description:      ServiceDescription,
+		ServiceStartName: "LocalSystem",
 	}
 
-	s, err := m.CreateService(
-		ServiceName,
-		dstExe,
-		mgr.Config{
-			DisplayName:      ServiceDisplayName,
-			Description:      ServiceDescription,
-			StartType:        mgr.StartAutomatic,
-			ServiceStartName: "LocalSystem",
-		},
-		"service",
-		"--data-dir", opts.DataDir,
-	)
-	if err != nil {
-		return fmt.Errorf("đăng ký service %s: %w", ServiceName, err)
+	var s *mgr.Service
+	if existing, openErr := m.OpenService(ServiceName); openErr == nil {
+		_ = stopServiceAndWait(existing, 15*time.Second)
+		if updErr := existing.UpdateConfig(svcCfg); updErr != nil {
+			_ = existing.Close()
+			if errors.Is(updErr, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+				ilog("[CẢNH BÁO] Service cũ đang ở trạng thái marked-for-delete, chờ SCM hoàn tất xoá...")
+				waitServiceDeleted(m, ServiceName, 10*time.Second)
+				s, err = m.CreateService(ServiceName, dstExe, svcCfg, "service", "--data-dir", opts.DataDir)
+				if err != nil {
+					ilog("[LỖI] Tạo lại service sau khi xoá thất bại: %v", err)
+					return fmt.Errorf("đăng ký service %s: %w", ServiceName, err)
+				}
+			} else {
+				ilog("[LỖI] UpdateConfig service %s thất bại: %v", ServiceName, updErr)
+				return fmt.Errorf("cập nhật cấu hình service %s: %w", ServiceName, updErr)
+			}
+		} else {
+			s = existing
+			ilog("[OK]   Đã cập nhật cấu hình service %s tại chỗ (StartType=Automatic).", ServiceName)
+		}
+	} else {
+		s, err = m.CreateService(ServiceName, dstExe, svcCfg, "service", "--data-dir", opts.DataDir)
+		if err != nil {
+			ilog("[LỖI] CreateService %s thất bại: %v", ServiceName, err)
+			return fmt.Errorf("đăng ký service %s: %w", ServiceName, err)
+		}
+		ilog("[OK]   Đã đăng ký mới Windows Service %s (StartType=Automatic).", ServiceName)
 	}
 	defer s.Close()
 
@@ -257,35 +317,54 @@ func Install(opts InstallOptions) error {
 
 	// 6. Create "Send to -> MiniRemote (gửi tới điện thoại)" shortcut for current user
 	if err := createSendToShortcut(dstExe); err != nil {
-		fmt.Fprintf(os.Stderr, "Cảnh báo: không tạo được lối tắt SendTo: %v\n", err)
+		ilog("[CẢNH BÁO] Không tạo được lối tắt SendTo: %v", err)
 	}
 
-	// 7. Start service (rollback to .old if start fails on upgrade)
-	if err := s.Start(); err != nil {
-		if renamedOld {
-			_ = os.Remove(dstExe)
-			_ = os.Rename(oldExe, dstExe)
-			_ = s.Start()
-		}
-		return fmt.Errorf("khởi động service %s: %w", ServiceName, err)
-	}
-	if err := waitServiceState(s, svc.Running, 15*time.Second); err != nil {
-		if renamedOld {
+	// 7. Start service and verify RUNNING (rollback to .old if start fails)
+	ilog("[7/7] Đang khởi động service %s...", ServiceName)
+	rollbackOld := func(cause error) error {
+		ilog("[LỖI] Khởi động service thất bại (%v)!", cause)
+		if hasBackup {
+			ilog("[ROLLBACK] Đang khôi phục bản cũ từ %s...", oldExe)
 			_ = stopServiceAndWait(s, 10*time.Second)
+			terminateInstalledProcesses(InstallDir)
 			_ = os.Remove(dstExe)
-			_ = os.Rename(oldExe, dstExe)
-			_ = s.Start()
+			if rErr := os.Rename(oldExe, dstExe); rErr == nil {
+				if sErr := s.Start(); sErr == nil {
+					_ = waitServiceState(s, svc.Running, 15*time.Second)
+					ilog("[ROLLBACK] Đã khôi phục và khởi động lại bản cũ.")
+				}
+			}
 		}
-		return fmt.Errorf("service chưa đạt trạng thái Running: %w", err)
+		return cause
+	}
+
+	if err := s.Start(); err != nil {
+		return rollbackOld(fmt.Errorf("khởi động service %s: %w", ServiceName, err))
+	}
+	if err := waitServiceState(s, svc.Running, 20*time.Second); err != nil {
+		return rollbackOld(fmt.Errorf("service chưa đạt trạng thái Running: %w", err))
 	}
 	_ = os.Remove(oldExe)
 
-	fmt.Printf("Đã cài đặt và khởi động Windows Service %q thành công!\n", ServiceName)
+	ilog("=== Cài đặt & khởi động Windows Service %q THÀNH CÔNG! (Log: %s) ===", ServiceName, installLogPath)
 	fmt.Printf("  Chương trình : %s\n", dstExe)
 	fmt.Printf("  Dữ liệu      : %s\n", opts.DataDir)
 	fmt.Printf("  Kiểm tra     : mrhost.exe status\n")
 	fmt.Printf("  Xem log      : mrhost.exe logs\n")
 	return nil
+}
+
+func waitServiceDeleted(m *mgr.Mgr, name string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		s, err := m.OpenService(name)
+		if err != nil {
+			return
+		}
+		_ = s.Close()
+		time.Sleep(300 * time.Millisecond)
+	}
 }
 
 // Uninstall stops and removes the MiniRemote Windows Service.
@@ -973,10 +1052,129 @@ func showMessageBox(title, text string) {
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x40)
 }
 
+func showYesNoBox(title, text string) bool {
+	tPtr, _ := syscall.UTF16PtrFromString(title)
+	mPtr, _ := syscall.UTF16PtrFromString(text)
+	// MB_YESNO (0x04) | MB_ICONINFORMATION (0x40) | MB_DEFBUTTON1 (0x00)
+	r, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x44)
+	return r == 6 // IDYES
+}
+
+// IsServiceRunning queries SCM to check whether MiniRemote is installed and currently RUNNING.
+func IsServiceRunning() (installed bool, running bool) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return false, false
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		return false, false
+	}
+	defer s.Close()
+	st, err := s.Query()
+	if err != nil {
+		return true, false
+	}
+	return true, st.State == svc.Running
+}
+
+// WaitServiceRunning polls SCM until MiniRemote reaches Running or timeout expires.
+func WaitServiceRunning(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		_, running := IsServiceRunning()
+		if running {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("dịch vụ %s không ở trạng thái Running sau %v", ServiceName, timeout)
+}
+
+// StartServiceAndOpenUI ensures the MiniRemote service is Automatic & Running (self-elevating if needed),
+// then opens the Local Management UI.
+func StartServiceAndOpenUI() error {
+	if !winutil.IsAdmin() {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		verb, _ := syscall.UTF16PtrFromString("runas")
+		file, _ := syscall.UTF16PtrFromString(exe)
+		params, _ := syscall.UTF16PtrFromString("start-service")
+		procShellExec := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW")
+		r, _, callErr := procShellExec.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(file)), uintptr(unsafe.Pointer(params)), 0, 0)
+		if r <= 32 {
+			return fmt.Errorf("ShellExecuteW(runas) code=%d: %w", r, callErr)
+		}
+		return nil
+	}
+
+	m, err := mgr.Connect()
+	if err != nil {
+		showMessageBox("MiniRemote", fmt.Sprintf("Không kết nối được Service Control Manager: %v", err))
+		return err
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		showMessageBox("MiniRemote", "Dịch vụ MiniRemote chưa được cài đặt. Hãy chạy lại MiniRemote-Setup.exe để cài đặt.")
+		return err
+	}
+	defer s.Close()
+
+	// Ensure StartType is Automatic in case it was previously Disabled.
+	if cfg, cErr := s.Config(); cErr == nil && cfg.StartType != mgr.StartAutomatic {
+		cfg.StartType = mgr.StartAutomatic
+		_ = s.UpdateConfig(cfg)
+	}
+
+	st, _ := s.Query()
+	if st.State != svc.Running {
+		if err := s.Start(); err != nil {
+			showMessageBox("MiniRemote", fmt.Sprintf("Không khởi động được dịch vụ MiniRemote: %v\n\nXem log tại: %s", err, filepath.Join(config.DefaultDataDir(), "logs", "service.log")))
+			return err
+		}
+		if err := waitServiceState(s, svc.Running, 20*time.Second); err != nil {
+			showMessageBox("MiniRemote", fmt.Sprintf("Dịch vụ MiniRemote chưa khởi động kịp: %v", err))
+			return err
+		}
+	}
+	return OpenLocalUI(15*time.Second, false)
+}
+
+// HandleDoubleClick is invoked when the user double-clicks mrhost.exe with no arguments.
+// If the service is running, it opens the Local Management UI; otherwise it offers to restart the service.
+func HandleDoubleClick() error {
+	installed, running := IsServiceRunning()
+	if running {
+		return OpenLocalUI(10*time.Second, false)
+	}
+	if !installed {
+		showMessageBox("MiniRemote", "Dịch vụ MiniRemote chưa được cài đặt trên máy này.\n\nHãy chạy bộ cài đặt MiniRemote-Setup.exe để cài đặt.")
+		return errors.New("service not installed")
+	}
+	if showYesNoBox(
+		"MiniRemote — Dịch vụ đang dừng",
+		"Dịch vụ nền MiniRemote hiện đang dừng, nên điện thoại chưa thể kết nối tới máy này.\n\nBạn có muốn khởi động lại MiniRemote ngay bây giờ không? (Sẽ hỏi quyền Administrator)",
+	) {
+		return StartServiceAndOpenUI()
+	}
+	return nil
+}
+
 // OpenLocalUI asks the running MiniRemote Service for its local management URL
-// and opens it in the user's default browser with QR pairing automatically displayed.
-func OpenLocalUI() error {
-	deadline := time.Now().Add(6 * time.Second)
+// and opens it in the user's default browser. Waits up to waitTimeout for the service pipe to become ready.
+func OpenLocalUI(waitTimeout time.Duration, autoPair bool) error {
+	if waitTimeout <= 0 {
+		waitTimeout = 15 * time.Second
+	}
+	deadline := time.Now().Add(waitTimeout)
 	var conn *ipc.PipeConn
 	var err error
 	for time.Now().Before(deadline) {
@@ -984,10 +1182,10 @@ func OpenLocalUI() error {
 		if err == nil {
 			break
 		}
-		time.Sleep(400 * time.Millisecond)
+		time.Sleep(350 * time.Millisecond)
 	}
 	if err != nil {
-		return fmt.Errorf("không kết nối được tới MiniRemote Service: %w", err)
+		return fmt.Errorf("không kết nối được tới MiniRemote Service sau %v: %w", waitTimeout, err)
 	}
 	defer conn.Close()
 	fc := ipc.NewFrameConn(conn)
@@ -1010,10 +1208,12 @@ func OpenLocalUI() error {
 			return errors.New("local UI chưa sẵn sàng")
 		}
 		url := resp.URL
-		if strings.Contains(url, "?") {
-			url += "&pair=1"
-		} else {
-			url += "?pair=1"
+		if autoPair {
+			if strings.Contains(url, "?") {
+				url += "&pair=1"
+			} else {
+				url += "?pair=1"
+			}
 		}
 		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	}

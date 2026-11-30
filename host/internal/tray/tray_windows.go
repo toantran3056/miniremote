@@ -16,9 +16,10 @@ const (
 	wmDestroy     = 0x0002
 	wmCommand     = 0x0111
 	wmUser        = 0x0400
-	wmTrayIcon    = wmUser + 1
-	wmLButtonUp   = 0x0202
-	wmRButtonUp   = 0x0205
+	wmTrayIcon      = wmUser + 1
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
 	wmNull        = 0x0000
 
 	nimAdd    = 0x00000000
@@ -313,6 +314,14 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	switch msg {
 	case wmTrayIcon:
+		if lParam == wmLButtonDblClk {
+			if t != nil && t.cb.LocalUIURL != nil {
+				if u := t.cb.LocalUIURL(); u != "" {
+					openURL(u)
+				}
+			}
+			return 0
+		}
 		if lParam == wmRButtonUp || lParam == wmLButtonUp {
 			if t != nil {
 				t.showMenu(hwnd)

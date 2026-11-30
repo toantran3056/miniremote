@@ -49,6 +49,7 @@ var (
 	procGetUserObjectInformationW    = modUser32.NewProc("GetUserObjectInformationW")
 	procWTSQueryUserToken            = modWtsapi32.NewProc("WTSQueryUserToken")
 	procWTSEnumerateSessionsW        = modWtsapi32.NewProc("WTSEnumerateSessionsW")
+	procWTSQuerySessionInformationW  = modWtsapi32.NewProc("WTSQuerySessionInformationW")
 	procWTSFreeMemory                = modWtsapi32.NewProc("WTSFreeMemory")
 	procImpersonateLoggedOnUser      = modAdvapi32.NewProc("ImpersonateLoggedOnUser")
 	procRevertToSelf                 = modAdvapi32.NewProc("RevertToSelf")
@@ -176,14 +177,54 @@ func findActiveEnumeratedSession() (uint32, bool) {
 	return 0xFFFFFFFF, false
 }
 
-// HasLoggedInUser returns true if sessionID currently has an interactive logged-in user token.
+const (
+	wtsInfoUserName     = 5
+	wtsInfoConnectState = 8
+)
+
+// HasLoggedInUser returns true if sessionID currently has a logged-in user.
+// Uses WTSQuerySessionInformationW(WTSUserName + WTSConnectState), which works from
+// both LocalSystem (Service) and Administrator/regular user processes (unlike WTSQueryUserToken).
 func HasLoggedInUser(sessionID uint32) bool {
 	if sessionID == 0xFFFFFFFF || sessionID == 0 {
 		return false
 	}
+	var pBuf uintptr
+	var bytesReturned uint32
+	r, _, _ := procWTSQuerySessionInformationW.Call(
+		0, // WTS_CURRENT_SERVER_HANDLE
+		uintptr(sessionID),
+		uintptr(wtsInfoUserName),
+		uintptr(unsafe.Pointer(&pBuf)),
+		uintptr(unsafe.Pointer(&bytesReturned)),
+	)
+	if r != 0 && pBuf != 0 {
+		user := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(pBuf)))
+		procWTSFreeMemory.Call(pBuf)
+		if user != "" {
+			// Also confirm the session is Active or Connected (not a stale disconnected/logged-off slot).
+			var pState uintptr
+			var stBytes uint32
+			r2, _, _ := procWTSQuerySessionInformationW.Call(
+				0,
+				uintptr(sessionID),
+				uintptr(wtsInfoConnectState),
+				uintptr(unsafe.Pointer(&pState)),
+				uintptr(unsafe.Pointer(&stBytes)),
+			)
+			if r2 != 0 && pState != 0 {
+				state := *(*uint32)(unsafe.Pointer(pState))
+				procWTSFreeMemory.Call(pState)
+				return state == wtsActive || state == 1 // WTSActive(0) or WTSConnected(1)
+			}
+			return true
+		}
+		return false
+	}
+	// Fallback to WTSQueryUserToken when running as SYSTEM if WTSQuerySessionInformationW fails.
 	var tok windows.Token
-	r, _, _ := procWTSQueryUserToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&tok)))
-	if r == 0 || tok == 0 {
+	r3, _, _ := procWTSQueryUserToken.Call(uintptr(sessionID), uintptr(unsafe.Pointer(&tok)))
+	if r3 == 0 || tok == 0 {
 		return false
 	}
 	_ = tok.Close()

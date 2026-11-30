@@ -1,8 +1,8 @@
 ; MiniRemote Host Installer (Inno Setup 6)
-; Build via: ISCC.exe /DAppVersion=1.0.0 installer\mrhost.iss
+; Build via: ISCC.exe /DAppVersion=1.0.1 installer\mrhost.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 
 [Setup]
@@ -28,6 +28,7 @@ PrivilegesRequired=admin
 WizardStyle=modern
 CloseApplications=no
 RestartApplications=no
+SetupLogging=yes
 VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany=MiniRemote (personal)
 VersionInfoProductName=MiniRemote
@@ -45,9 +46,12 @@ vietnamese.PageOptsTitle=Tuỳ chọn hoạt động
 vietnamese.PageOptsSub=Bạn có thể giữ nguyên thiết lập mặc định khuyến nghị bên dưới.
 vietnamese.OptNoSleep=Không cho máy ngủ khi đang cắm sạc (để luôn điều khiển được)
 vietnamese.OptAutoUpdate=Tự động cập nhật khi có phiên bản mới (đã ký xác thực)
+vietnamese.TaskDesktop=Tạo biểu tượng MiniRemote ngoài màn hình Desktop
 vietnamese.InstallSvcMsg=Đang cài đặt dịch vụ MiniRemote, tường lửa và tải codec video...
 vietnamese.OpenQRDesc=Mở trang quản lý MiniRemote để quét mã QR ghép nối điện thoại
 vietnamese.KeepDataPrompt=Bạn có muốn GIỮ LẠI dữ liệu ghép nối và danh sách thiết bị tin cậy không?%n%n• Chọn CÓ (khuyến nghị): cài lại sau này không cần ghép nối lại điện thoại.%n• Chọn KHÔNG: xoá sạch toàn bộ cấu hình và khoá tại %ProgramData%\MiniRemote.
+vietnamese.SvcFailedTitle=Cài đặt dịch vụ MiniRemote thất bại
+vietnamese.SvcFailedBody=Không thể khởi động dịch vụ MiniRemote (mã lỗi %1). Trình cài đặt đã cố khôi phục bản cũ (nếu có).%n%nVui lòng kiểm tra nhật ký tại:%n• C:\ProgramData\MiniRemote\logs\install.log%n• C:\ProgramData\MiniRemote\logs\setup.log
 
 english.PageNameTitle=Computer Name
 english.PageNameSub=This name will appear on your phone when selecting which computer to control.
@@ -56,18 +60,27 @@ english.PageOptsTitle=Installation Options
 english.PageOptsSub=Recommended defaults are pre-selected below.
 english.OptNoSleep=Prevent sleep while plugged in (keeps PC reachable remotely)
 english.OptAutoUpdate=Automatic signed updates
+english.TaskDesktop=Create a MiniRemote Desktop icon
 english.InstallSvcMsg=Installing MiniRemote service, firewall rule, and video codec...
 english.OpenQRDesc=Open MiniRemote local management page to scan QR pairing code
 english.KeepDataPrompt=Keep your pairing data and trusted devices?%n%n• YES (recommended): reinstalling later will not require re-pairing.%n• NO: permanently delete all configuration and keys in %ProgramData%\MiniRemote.
+english.SvcFailedTitle=MiniRemote service installation failed
+english.SvcFailedBody=Could not start the MiniRemote service (exit code %1). Setup attempted to restore the previous version if present.%n%nPlease check the logs at:%n• C:\ProgramData\MiniRemote\logs\install.log%n• C:\ProgramData\MiniRemote\logs\setup.log
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:TaskDesktop}"; Flags: unchecked
 
 [Files]
 ; IMPORTANT: Do NOT bundle OpenH264 DLL here (Cisco binary license).
 ; mrhost.exe install downloads and SHA-256 verifies it directly from ciscobinary.openh264.org.
 Source: "..\bin\mrhost.exe"; DestDir: "{app}"; Flags: ignoreversion
 
+[Icons]
+Name: "{commonprograms}\MiniRemote"; Filename: "{app}\mrhost.exe"; IconFilename: "{app}\mrhost.exe"
+Name: "{commondesktop}\MiniRemote"; Filename: "{app}\mrhost.exe"; IconFilename: "{app}\mrhost.exe"; Tasks: desktopicon
+
 [Run]
-Filename: "{app}\mrhost.exe"; Parameters: "{code:GetInstallArgs}"; StatusMsg: "{cm:InstallSvcMsg}"; Flags: runhidden waituntilterminated
-Filename: "{app}\mrhost.exe"; Parameters: "open-ui"; Description: "{cm:OpenQRDesc}"; Flags: runhidden nowait postinstall; Check: ShouldOpenLocalUI
+Filename: "{app}\mrhost.exe"; Parameters: "open-ui --pair --wait 15"; Description: "{cm:OpenQRDesc}"; Flags: runhidden nowait postinstall runasoriginaluser; Check: ShouldOpenLocalUI
 
 [UninstallRun]
 Filename: "{app}\mrhost.exe"; Parameters: "{code:GetUninstallArgs}"; RunOnceId: "MiniRemoteUninstallSvc"; Flags: runhidden waituntilterminated
@@ -77,6 +90,8 @@ var
   NamePage: TInputQueryWizardPage;
   OptsPage: TInputOptionWizardPage;
   PurgeOnUninstall: Boolean;
+  InstallFailed: Boolean;
+  InstallFailCode: Integer;
 
 function HasCmdSwitch(const SwitchName: String): Boolean;
 var
@@ -117,13 +132,15 @@ end;
 
 function ShouldOpenLocalUI(): Boolean;
 begin
-  Result := (not WizardSilent) and (not IsUpgradeMode);
+  Result := (not WizardSilent) and (not IsUpgradeMode) and (not InstallFailed);
 end;
 
 procedure InitializeWizard();
 var
   DefaultName: String;
 begin
+  InstallFailed := False;
+  InstallFailCode := 0;
   DefaultName := GetCmdParamValue('/NAME=', GetComputerNameString());
 
   NamePage := CreateInputQueryPage(
@@ -166,16 +183,19 @@ begin
   OldExe := CurExe + '.old';
   if FileExists(CurExe) then
   begin
-    // Stop existing MiniRemote Windows Service before replacing mrhost.exe
+    Log('Stopping existing MiniRemote service before replacing mrhost.exe...');
     Exec(ExpandConstant('{sys}\sc.exe'), 'stop MiniRemote', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(1500);
     // Rename old binary as rollback backup (Windows allows renaming even if a tray handle just closed)
     DeleteFile(OldExe);
-    RenameFile(CurExe, OldExe);
+    if RenameFile(CurExe, OldExe) then
+      Log('Backed up previous mrhost.exe to mrhost.exe.old')
+    else
+      Log('Warning: could not rename existing mrhost.exe to .old');
   end;
 end;
 
-function GetInstallArgs(Param: String): String;
+function GetInstallArgs(): String;
 var
   HostName: String;
 begin
@@ -200,6 +220,98 @@ begin
     Result := Result + ' --autoupdate'
   else
     Result := Result + ' --no-autoupdate';
+end;
+
+procedure CopySetupLogToProgramData();
+var
+  SrcLog, DstDir, DstLog: String;
+begin
+  SrcLog := ExpandConstant('{log}');
+  if (SrcLog <> '') and FileExists(SrcLog) then
+  begin
+    DstDir := ExpandConstant('{commonappdata}\MiniRemote\logs');
+    ForceDirectories(DstDir);
+    DstLog := DstDir + '\setup.log';
+    FileCopy(SrcLog, DstLog, False);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ExePath, Args, OldExe, Msg: String;
+  ResultCode, VerifyCode, DummyCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    ExePath := ExpandConstant('{app}\mrhost.exe');
+    OldExe := ExePath + '.old';
+    Args := GetInstallArgs();
+    WizardForm.StatusLabel.Caption := ExpandConstant('{cm:InstallSvcMsg}');
+    Log('Running: ' + ExePath + ' ' + Args);
+
+    if not Exec(ExePath, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      ResultCode := -1;
+    end;
+    Log('mrhost.exe install exited with code: ' + IntToStr(ResultCode));
+
+    VerifyCode := -1;
+    if ResultCode = 0 then
+    begin
+      Log('Verifying MiniRemote service is RUNNING...');
+      if not Exec(ExePath, 'wait-running --timeout 20', '', SW_HIDE, ewWaitUntilTerminated, VerifyCode) then
+        VerifyCode := -1;
+      Log('mrhost.exe wait-running exited with code: ' + IntToStr(VerifyCode));
+    end;
+
+    if (ResultCode <> 0) or (VerifyCode <> 0) then
+    begin
+      InstallFailed := True;
+      if ResultCode <> 0 then
+        InstallFailCode := ResultCode
+      else
+        InstallFailCode := VerifyCode;
+
+      // Attempt rollback to previous mrhost.exe.old if install did not already restore it
+      if FileExists(OldExe) then
+      begin
+        Log('Attempting rollback to ' + OldExe);
+        Exec(ExpandConstant('{sys}\sc.exe'), 'stop MiniRemote', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+        Sleep(1000);
+        DeleteFile(ExePath);
+        if RenameFile(OldExe, ExePath) then
+        begin
+          Exec(ExpandConstant('{sys}\sc.exe'), 'config MiniRemote start= auto', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+          Exec(ExpandConstant('{sys}\sc.exe'), 'start MiniRemote', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+        end;
+      end;
+
+      CopySetupLogToProgramData();
+      Msg := FmtMessage(ExpandConstant('{cm:SvcFailedBody}'), [IntToStr(InstallFailCode)]);
+      Log('ERROR: ' + Msg);
+      if not WizardSilent then
+        MsgBox(Msg, mbCriticalError, MB_OK);
+    end
+    else
+    begin
+      Log('MiniRemote service verified RUNNING.');
+      CopySetupLogToProgramData();
+    end;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and InstallFailed then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := ExpandConstant('{cm:SvcFailedTitle}');
+    WizardForm.FinishedLabel.Caption := FmtMessage(ExpandConstant('{cm:SvcFailedBody}'), [IntToStr(InstallFailCode)]);
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  CopySetupLogToProgramData();
 end;
 
 function InitializeUninstall(): Boolean;

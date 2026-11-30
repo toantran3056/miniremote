@@ -230,3 +230,15 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
      - `bin\mrhost.exe` (`19,849,728` bytes, v1.0.0, có icon & VersionInfo): **0 threats** (`ExitCode=0`).
      - `dist\MiniRemote-Setup-1.0.0.exe` (`7,989,153` bytes / ~7.6 MB): **0 threats** (`ExitCode=0`).
    - Do binary cá nhân chưa ký chứng chỉ thương mại (EV/OV code signing), Windows SmartScreen có thể hiện cảnh báo `"Windows protected your PC"` — đã hướng dẫn rõ từng bước `"More info → Run anyway"` trong `README.md`.
+
+---
+
+## 2026-11-30 — Quyết định Phase 10.1 (Sửa lỗi `MARKED_FOR_DELETE` / `DISABLED` khi cài đè, v1.0.1)
+
+1. **Nguyên nhân gốc khiến Setup 1.0.0 không khởi động lại được service khi cài đè:**
+   - `host/internal/service/installer_windows.go` gọi `existing.Delete()` rồi `m.CreateService()` khi service đã tồn tại. Khi có tiến trình giữ handle SCM (cụ thể trên máy dev có cửa sổ `mrhost.exe update` cũ PID 5600 còn mở), Windows SCM chuyển service sang trạng thái `ERROR_SERVICE_MARKED_FOR_DELETE (1072)` kèm `START_TYPE = 4 (DISABLED)`, khiến `CreateService` thất bại và `Start-Service` cũng không chạy được; trong khi Inno Setup `[Run]` cũ không kiểm tra mã thoát của `install --from-setup`.
+   - **Cách sửa dứt điểm:** không bao giờ xoá-tạo-lại service khi cài đè! Nếu `m.OpenService(ServiceName)` thành công, dùng `existing.UpdateConfig(...)` tại chỗ (`StartType = mgr.StartAutomatic`, `ErrorControl = mgr.ErrorNormal`, `BinaryPathName`, `LocalSystem`). Trong `installer/mrhost.iss`, chạy `mrhost.exe install --from-setup` và `mrhost.exe wait-running --timeout 20` trong `CurStepChanged(ssPostInstall)`, kiểm tra mã thoát `0`, tự rollback `.old` và báo lỗi kèm đường dẫn `install.log`/`setup.log` nếu thất bại.
+2. **Xác định user đăng nhập không cần quyền `SE_TCB_NAME` (`host/internal/winutil/winutil_windows.go`):**
+   - Chuyển `HasLoggedInUser` sang `WTSQuerySessionInformationW(WTSUserName + WTSConnectState)` để `mrhost.exe status` từ PowerShell Admin/user thường báo đúng `đăng nhập: true` (thay vì `WTSQueryUserToken` chỉ gọi được từ `LocalSystem`).
+3. **Trải nghiệm mở trực tiếp & lối tắt:**
+   - Chạy `mrhost.exe` không tham số (double-click hoặc từ Start Menu/Desktop) sẽ mở trang quản lý local nếu service đang chạy, hoặc hiện hộp thoại hỏi khởi động lại dịch vụ (tự nâng quyền UAC). Bấm đúp icon khay hệ thống mở ngay trang quản lý. `[Run]` sau Setup dùng `postinstall runasoriginaluser nowait` gọi `open-ui --pair --wait 15`.
