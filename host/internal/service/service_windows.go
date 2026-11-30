@@ -344,18 +344,34 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		r.logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
 	}
 
-	// Fixed UDP port (dual-stack IPv4 + IPv6 MultiUDPMux) + UPnP/NAT-PMP mapping
+	// Sync dynamic ICE debug flag (<dataDir>/debug_ice.flag) without requiring service restart.
+	peer.SyncICEDebugFlagFile(r.dataDir)
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				peer.SyncICEDebugFlagFile(r.dataDir)
+			}
+		}
+	}()
+
+	// Fixed UDP port: first run UPnP/NAT-PMP + STUN verification on a temporary udp4 socket,
+	// close it cleanly, then bind per-interface dual-stack IPv4 + IPv6 MultiUDPMux on icePort
+	// (avoids Pion's unspecified [::] UDPMux clobbering IPv4 addresses on Windows IPV6_V6ONLY).
 	icePort, _ := config.EnsureICEPort(r.dataDir, cfg)
 	var udpMux ice.UDPMux
+	var dualMux *peer.DualStackUDPMux
 	var mappedPublicIP string
 	upnpSummary := "unavailable"
 	if icePort > 0 {
-		var muxes []ice.UDPMux
-		if c4, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
-			r.udpConn = c4
-			defer c4.Close()
-			stunVerify := netmap.MakeSTUNVerifier(c4, cfg.Network.STUNServers)
+		if probeConn, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
+			stunVerify := netmap.MakeSTUNVerifier(probeConn, cfg.Network.STUNServers)
 			pm := netmap.MapUDP(ctx, icePort, stunVerify, r.logger)
+			_ = probeConn.Close()
 			r.portMapping = pm
 			if pm != nil {
 				defer pm.Close()
@@ -363,26 +379,30 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 					mappedPublicIP = pm.Res.ExternalIP
 					upnpSummary = fmt.Sprintf("OK (%s, port %d)", pm.Res.Method, icePort)
 					pm.StartRenew(ctx)
-					r.logger.Info("UPnP/NAT-PMP mapped", "public", fmt.Sprintf("%s:%d", mappedPublicIP, icePort))
+					r.logger.Info("UPnP/NAT-PMP mapped", "port", icePort)
 				} else if pm.Res.Note != "" {
 					upnpSummary = pm.Res.Note
 				}
 			}
-			muxes = append(muxes, webrtc.NewICEUDPMux(nil, c4))
 		}
-		if c6, lErr6 := net.ListenPacket("udp6", fmt.Sprintf(":%d", icePort)); lErr6 == nil {
-			defer c6.Close()
-			muxes = append(muxes, webrtc.NewICEUDPMux(nil, c6))
-			r.logger.Info("IPv6 ICE UDPMux listening", "port", icePort)
-		}
-		if len(muxes) == 1 {
-			udpMux = muxes[0]
-		} else if len(muxes) > 1 {
-			udpMux = ice.NewMultiUDPMuxDefault(muxes...)
+		dm, dmErr := peer.NewDualStackUDPMux(icePort, cfg, nil, r.logger)
+		if dmErr != nil {
+			r.logger.Warn("dual-stack ICE UDPMux failed; falling back to ephemeral ports", "port", icePort, "err", dmErr)
+		} else {
+			dualMux = dm
+			udpMux = dm.Mux
+			defer dualMux.Close()
+			r.logger.Info("dual-stack ICE UDPMux ready", "port", icePort, "ipv4Sockets", len(dm.IPv4Conns), "ipv6Sockets", len(dm.IPv6Conns))
 		}
 	}
 
-	rtcAPI := peer.NewAPIWithOptions(cfg, udpMux, mappedPublicIP, true)
+	rtcAPI := peer.NewAPIWithConfig(peer.APIOptions{
+		Config:         cfg,
+		UDPMux:         udpMux,
+		MappedPublicIP: mappedPublicIP,
+		RegisterH264:   true,
+		Logger:         r.logger,
+	})
 	hostTopic := id.Topic()
 	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
 	invalidLimiter := mrsig.NewInvalidRateLimiter(30)
@@ -526,10 +546,11 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				if existing, exists := r.sessions[msg.SessionID]; exists && existing.PeerPub == d.Envelope.From {
 					r.sessMu.Unlock()
 					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
-						"type":       "welcome",
-						"sessionId":  msg.SessionID,
-						"iceServers": iceServers,
-						"screen":     map[string]int{"w": 0, "h": 0},
+						"type":        "welcome",
+						"sessionId":   msg.SessionID,
+						"iceServers":  iceServers,
+						"hostVersion": currentAppVersion,
+						"screen":      map[string]int{"w": 0, "h": 0},
 					})
 					return
 				}
@@ -797,15 +818,15 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		mux.Stop()
 	}()
 
-	// Presence heartbeat every 30s (signed; to="" for online, "presence:paused", "presence:offline")
+	// Presence heartbeat every 30s (Ed25519-signed; includes Host version in `to` field)
 	publishPresenceState := func(state string) {
-		toField := ""
+		toField := "presence:online:v" + currentAppVersion
 		if state == "offline" {
-			toField = "presence:offline"
+			toField = "presence:offline:v" + currentAppVersion
 		} else if state == "paused" {
-			toField = "presence:paused"
+			toField = "presence:paused:v" + currentAppVersion
 		}
-		presEnv, err := mrsig.SealEnvelope(id, toField, id.BoxPub, []byte(`{"type":"presence","state":"`+state+`"}`), nil)
+		presEnv, err := mrsig.SealEnvelope(id, toField, id.BoxPub, []byte(`{"type":"presence","state":"`+state+`","version":"`+currentAppVersion+`"}`), nil)
 		if err != nil {
 			return
 		}

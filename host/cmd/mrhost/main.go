@@ -40,8 +40,8 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.0".
-var appVersion = "1.2.0"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.1".
+var appVersion = "1.2.1"
 
 func main() {
 	service.SetAppVersion(appVersion)
@@ -92,6 +92,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "open-controller error: %v\n", err)
 			os.Exit(1)
 		}
+	case "debug-ice":
+		runDebugICECmd(os.Args[2:])
 	case "start-service":
 		if err := service.StartServiceAndOpenUI(); err != nil {
 			fmt.Fprintf(os.Stderr, "start-service error: %v\n", err)
@@ -113,7 +115,45 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("Usage: mrhost <install|uninstall|update|status|logs|selftest|service|agent|tray|pair|run-console|diag|version> [flags]")
+	fmt.Println("Usage: mrhost <install|uninstall|update|status|logs|debug-ice|selftest|service|agent|tray|pair|run-console|diag|version> [flags]")
+}
+
+func runDebugICECmd(args []string) {
+	fs := flag.NewFlagSet("debug-ice", flag.ExitOnError)
+	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
+	_ = fs.Parse(args)
+	flagPath := peer.ICEDebugFlagPath(*dataDir)
+	mode := "status"
+	if fs.NArg() > 0 {
+		mode = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+	switch mode {
+	case "on", "enable", "1", "true":
+		if err := os.MkdirAll(*dataDir, 0700); err != nil {
+			fmt.Fprintf(os.Stderr, "Không tạo được thư mục %s: %v\n", *dataDir, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(flagPath, []byte("on\n"), 0600); err != nil {
+			fmt.Fprintf(os.Stderr, "Không bật được debug-ice (%s): %v\n", flagPath, err)
+			os.Exit(1)
+		}
+		fmt.Println("Đã BẬT log chẩn đoán ICE chi tiết (có hiệu lực ngay trong ≤ 2 giây, không cần khởi động lại dịch vụ).")
+	case "off", "disable", "0", "false":
+		if err := os.Remove(flagPath); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "Không tắt được debug-ice (%s): %v\n", flagPath, err)
+			os.Exit(1)
+		}
+		fmt.Println("Đã TẮT log chẩn đoán ICE chi tiết (có hiệu lực ngay trong ≤ 2 giây).")
+	case "status":
+		if _, err := os.Stat(flagPath); err == nil {
+			fmt.Println("debug-ice: ĐANG BẬT")
+		} else {
+			fmt.Println("debug-ice: ĐANG TẮT")
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "Cách dùng: mrhost.exe debug-ice <on|off|status>")
+		os.Exit(1)
+	}
 }
 
 func runSelftestCmd(args []string) {
@@ -878,40 +918,45 @@ func runConsole(args []string) {
 	}
 
 	var (
-		udpConn        net.PacketConn
+		dualMux        *peer.DualStackUDPMux
 		udpMux         ice.UDPMux
 		portMapping    *netmap.Mapping
 		mappedPublicIP string
 	)
 	if !*signalOnly && icePort > 0 {
-		if c, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
-			udpConn = c
-			stunVerify := netmap.MakeSTUNVerifier(udpConn, cfg.Network.STUNServers)
+		if probeConn, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
+			stunVerify := netmap.MakeSTUNVerifier(probeConn, cfg.Network.STUNServers)
 			portMapping = netmap.MapUDP(ctx, icePort, stunVerify, logger)
+			_ = probeConn.Close()
 			if portMapping.Res.OK {
 				mappedPublicIP = portMapping.Res.ExternalIP
 				portMapping.StartRenew(ctx)
-				logger.Info("ICE UDPMux bound with mapped srflx candidate", "localPort", icePort, "srflx", fmt.Sprintf("%s:%d", mappedPublicIP, icePort))
+				logger.Info("UPnP/NAT-PMP mapped for ICE UDPMux", "localPort", icePort)
 			}
-			var muxConn net.PacketConn = udpConn
-			if *verbose {
-				muxConn = netmap.NewTracingPacketConn(udpConn, icePort, logger)
-			}
-			udpMux = webrtc.NewICEUDPMux(nil, muxConn)
+		}
+		if dm, dmErr := peer.NewDualStackUDPMux(icePort, cfg, nil, logger); dmErr == nil {
+			dualMux = dm
+			udpMux = dm.Mux
 		} else {
-			logger.Warn("failed to bind fixed ICE UDP port; falling back to ephemeral ports", "port", icePort, "err", err)
+			logger.Warn("failed to bind dual-stack ICE UDPMux; falling back to ephemeral ports", "port", icePort, "err", dmErr)
 		}
 	}
 	defer func() {
 		if portMapping != nil {
 			portMapping.Close()
 		}
-		if udpConn != nil {
-			_ = udpConn.Close()
+		if dualMux != nil {
+			_ = dualMux.Close()
 		}
 	}()
 
-	rtcAPI := peer.NewAPIWithOptions(cfg, udpMux, mappedPublicIP, true)
+	rtcAPI := peer.NewAPIWithConfig(peer.APIOptions{
+		Config:         cfg,
+		UDPMux:         udpMux,
+		MappedPublicIP: mappedPublicIP,
+		RegisterH264:   true,
+		Logger:         logger,
+	})
 	hostTopic := id.Topic()
 
 	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
@@ -1324,11 +1369,19 @@ func runConsole(args []string) {
 	}()
 
 	publishPresenceState := func(state string) {
-		toField := ""
-		if state == "offline" {
-			toField = "presence:offline"
+		ver := appVersion
+		if *e2eIsolated {
+			if b, rErr := os.ReadFile(*dataDir + string(os.PathSeparator) + "e2e_version.txt"); rErr == nil {
+				if v := strings.TrimSpace(string(b)); v != "" {
+					ver = v
+				}
+			}
 		}
-		presEnv, err := mrsig.SealEnvelope(id, toField, id.BoxPub, []byte(`{"type":"presence","state":"`+state+`"}`), nil)
+		toField := "presence:online:v" + ver
+		if state == "offline" {
+			toField = "presence:offline:v" + ver
+		}
+		presEnv, err := mrsig.SealEnvelope(id, toField, id.BoxPub, []byte(`{"type":"presence","state":"`+state+`","version":"`+ver+`"}`), nil)
 		if err != nil {
 			return
 		}
@@ -1337,7 +1390,7 @@ func runConsole(args []string) {
 		_, _ = mux.Publish(pubCtx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
 	}
 
-	// Presence heartbeat: send once shortly after startup, then max once per 30 seconds.
+	// Presence heartbeat: send once shortly after startup, then every 30s (or every 2s in --e2e-isolated).
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -1345,7 +1398,11 @@ func runConsole(args []string) {
 		case <-time.After(1 * time.Second):
 			publishPresenceState("online")
 		}
-		ticker := time.NewTicker(30 * time.Second)
+		interval := 30 * time.Second
+		if *e2eIsolated {
+			interval = 2 * time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {

@@ -416,8 +416,13 @@ test.describe('MiniRemote Real-Browser E2E', () => {
       console.log('[e2e:chromium] embedded Windows Controller (Host A) -> Host B P2P verified!');
       await page.getByTitle('Ngắt kết nối').click();
 
-      // Verify clean Host B shutdown publishes presence:offline and Controller shows "○ Offline" within 10s
+      // Verify Host version change propagates via signed presence and updates the Host card in <= 10s
       await expect(page.getByText('● Đang online')).toBeVisible({ timeout: 10_000 });
+      fs.writeFileSync(path.join(hostDataDir, 'e2e_version.txt'), '9.8.7\n', 'utf8');
+      await expect(page.getByText(/v9\.8\.7/)).toBeVisible({ timeout: 10_000 });
+      console.log('[e2e:chromium] live Host version update (v9.8.7) via signed presence <= 10s verified!');
+
+      // Verify clean Host B shutdown publishes presence:offline and Controller shows "○ Offline" within 10s
       hostProc?.stdin?.write('quit\n');
       hostProc?.stdin?.end();
       await expect(page.getByText('○ Offline')).toBeVisible({ timeout: 10_000 });

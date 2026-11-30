@@ -173,6 +173,7 @@ export class RtcClient {
     candidatePairs: CandidatePairRow[];
   }> = [];
   private hostIceDiag: Record<string, unknown> | null = null;
+  private liveHostVersion: string | null = null;
   private logLines: string[] = [];
 
   // Bandwidth test hooks (for debug-rtc)
@@ -403,7 +404,7 @@ export class RtcClient {
     const lines: string[] = [
       `=== MiniRemote P2P Diagnostics ===`,
       `Controller: v${APP_VERSION} (${typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown'})`,
-      `Host: ${this.opts.host.name} (${this.opts.host.hostId}, v${this.opts.host.hostVersion ?? '?'})`,
+      `Host: ${this.opts.host.name} (${this.opts.host.hostId}, v${this.liveHostVersion ?? this.opts.host.hostVersion ?? '?'})`,
       `Attempt: ${this.state.attempt}/${this.state.maxAttempts} | Phase: ${this.state.connectPhase}`,
       `States: sig=${this.state.signalingState} ice=${this.state.iceState} dtls=${this.state.dtlsState} ctl=${this.state.ctlState}`,
       `Active Pair: ${JSON.stringify(this.state.candidatePair ?? null)}`,
@@ -450,6 +451,11 @@ export class RtcClient {
 
     if (this.hostIceDiag) {
       lines.push(`--- Host ICE Diagnostics ---`, JSON.stringify(this.hostIceDiag, null, 2));
+    } else if (this.state.connectPhase === 'failed') {
+      lines.push(
+        `--- Host ICE Diagnostics ---`,
+        `Host không gửi chẩn đoán (có thể Host đang chạy bản cũ hoặc signaling bị gián đoạn)`,
+      );
     }
     if (combinedLogs.length > 0) {
       lines.push('--- Logs ---', ...combinedLogs);
@@ -654,6 +660,7 @@ export class RtcClient {
         this.state.connectPhase = 'connecting';
         this.emitState();
         if (typeof msg.hostVersion === 'string' && msg.hostVersion) {
+          this.liveHostVersion = msg.hostVersion;
           this.opts.onHostVersion?.(msg.hostVersion);
         }
         const rawServers = (msg.iceServers as RTCIceServer[] | undefined) ?? [];

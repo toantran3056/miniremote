@@ -22,6 +22,8 @@ import (
 	"github.com/pion/interceptor/pkg/gcc"
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
+	"github.com/pion/stun/v4"
+	"github.com/pion/transport/v5"
 	"github.com/pion/webrtc/v4"
 
 	"miniremote/host/internal/capture"
@@ -74,39 +76,84 @@ func notifyBWE(bps int) {
 	}
 }
 
+// APIOptions configures a Pion WebRTC API for both production Host and virtual-network (vnet) tests.
+type APIOptions struct {
+	Config         *config.Config
+	UDPMux         ice.UDPMux
+	MappedPublicIP string
+	RegisterH264   bool
+	Net            transport.Net
+	Logger         *slog.Logger
+}
+
 // NewAPIWithOptions creates a Pion WebRTC API configured with:
-// - mDNS query & gather (for Chrome .local LAN candidates)
+// - mDNS query-only (resolves browser .local mDNS candidates while keeping real LAN host IPs)
 // - UDP4 + UDP6 enabled
 // - Virtual network interface filter from config
-// - Optional fixed UDP port ICEUDPMux and UPnP/NAT-PMP mapped public IP (srflx)
+// - Optional fixed UDP port dual-stack ICEUDPMux and UPnP/NAT-PMP mapped public IP
 // - H.264 Constrained Baseline (profile-level-id=42e01f) codec registration
 // - TWCC + GCC send-side bandwidth estimation (pion/interceptor)
 func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP string, registerH264 bool) *webrtc.API {
+	return NewAPIWithConfig(APIOptions{
+		Config:         cfg,
+		UDPMux:         udpMux,
+		MappedPublicIP: mappedPublicIP,
+		RegisterH264:   registerH264,
+	})
+}
+
+// NewAPIWithConfig creates a Pion WebRTC API from full APIOptions (shared between real Host and vnet tests).
+func NewAPIWithConfig(optsCfg APIOptions) *webrtc.API {
 	var se webrtc.SettingEngine
 	// QueryOnly: still resolves browser .local mDNS candidates, while advertising Host's real LAN IPv4
-	// so Controllers on child subnets (e.g. behind a secondary router/mesh) can connect directly via prflx.
+	// and global IPv6 host candidates so LAN/mesh/IPv6 peers can connect directly.
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
 	se.SetNetworkTypes([]webrtc.NetworkType{
 		webrtc.NetworkTypeUDP4,
 		webrtc.NetworkTypeUDP6,
 	})
-	if cfg != nil {
+	// Fail ICE after 5s disconnected + 12s failed (~17s) so Host sends host_ice_diag BEFORE
+	// the Controller's 20s per-attempt timeout expires.
+	se.SetICETimeouts(5*time.Second, 12*time.Second, 2*time.Second)
+
+	if optsCfg.Net != nil {
+		se.SetNet(optsCfg.Net)
+	}
+	if optsCfg.Config != nil {
 		se.SetInterfaceFilter(func(iface string) bool {
-			return !cfg.ShouldIgnoreInterface(iface)
+			return !optsCfg.Config.ShouldIgnoreInterface(iface)
 		})
 	}
-	if udpMux != nil {
-		se.SetICEUDPMux(udpMux)
+	if optsCfg.UDPMux != nil {
+		se.SetICEUDPMux(optsCfg.UDPMux)
 	}
-	// Note: Do NOT call se.SetNAT1To1IPs(..., Srflx) when STUN ICEServers are also configured:
-	// Pion explicitly forbids combining SetNAT1To1IPs(Srflx) with STUN URLs (causes candidate
-	// gathering/hole-punching failure on hosts where UPnP succeeded!). With ICEUDPMux bound on
-	// the UPnP-mapped port, Pion's real STUN queries automatically discover the exact mapped
-	// public IP:port AND punch NAT pinholes on both IPv4 and IPv6.
-	_ = mappedPublicIP
+	// When UPnP/NAT-PMP mapped our fixed UDPMux port to a verified public IPv4, append that
+	// public IPv4 as an additional host candidate directly on the UDPMux socket (fixed port across
+	// all attempts!) without replacing LAN IPv4, IPv6 global, or STUN srflx gathering.
+	if optsCfg.MappedPublicIP != "" && optsCfg.UDPMux != nil {
+		_ = se.SetICEAddressRewriteRules(webrtc.ICEAddressRewriteRule{
+			External:        []string{optsCfg.MappedPublicIP},
+			AsCandidateType: webrtc.ICECandidateTypeHost,
+			Mode:            webrtc.ICEAddressRewriteAppend,
+			Networks:        []webrtc.NetworkType{webrtc.NetworkTypeUDP4},
+		})
+	}
+	se.SetICEBindingRequestHandler(func(_ *stun.Message, local, remote ice.Candidate, _ *ice.CandidatePair) bool {
+		if IsICEDebugEnabled() && optsCfg.Logger != nil {
+			lStr, rStr := "-", "-"
+			if local != nil {
+				lStr = fmt.Sprintf("%s:%d", maskCandidateIP(local.Address()), local.Port())
+			}
+			if remote != nil {
+				rStr = fmt.Sprintf("%s:%d", maskCandidateIP(remote.Address()), remote.Port())
+			}
+			optsCfg.Logger.Info("ICE agent received STUN binding request", "local", lStr, "remote", rStr)
+		}
+		return false // Let Pion handle the Binding Response normally.
+	})
 
 	opts := []func(*webrtc.API){webrtc.WithSettingEngine(se)}
-	if registerH264 {
+	if optsCfg.RegisterH264 {
 		me := &webrtc.MediaEngine{}
 		_ = me.RegisterCodec(webrtc.RTPCodecParameters{
 			RTPCodecCapability: H264CodecCapability,
@@ -190,6 +237,11 @@ type Session struct {
 	hasSrflxCand      bool
 	remoteCandCount   int
 	receivedBinding   bool
+	iceConnected      atomic.Bool
+	diagSent          atomic.Bool
+	baseChecksSent    int64
+	baseBindingsRecv  int64
+	baseRespsRecv     int64
 
 	// Bandwidth test state (upload from Controller -> Host)
 	bwUpID       string
@@ -237,25 +289,30 @@ func NewSession(
 		return nil, fmt.Errorf("new peer connection: %w", err)
 	}
 
+	cSent, bRecv, rRecv := ICEPacketCounters()
 	s := &Session{
-		ID:          sessionID,
-		PeerPub:     peerPub,
-		pc:          pc,
-		cfg:         cfg,
-		inputCtrl:   input.NewController(nil),
-		cb:          cb,
-		logger:      logger,
-		expectedFPs:     make(map[string]bool),
-		bufLowCh:        make(chan struct{}, 1),
-		fileReceivers:   make(map[string]*files.Receiver),
-		fileCancels:     make(map[string]context.CancelFunc),
-		fileDownChans:   make(map[string]*webrtc.DataChannel),
-		fileDownPending: make(map[string]string),
-		sendtoAllowed:   make(map[string]bool),
-		stopStats:       make(chan struct{}),
+		ID:               sessionID,
+		PeerPub:          peerPub,
+		pc:               pc,
+		cfg:              cfg,
+		inputCtrl:        input.NewController(nil),
+		cb:               cb,
+		logger:           logger,
+		expectedFPs:      make(map[string]bool),
+		bufLowCh:         make(chan struct{}, 1),
+		fileReceivers:    make(map[string]*files.Receiver),
+		fileCancels:      make(map[string]context.CancelFunc),
+		fileDownChans:    make(map[string]*webrtc.DataChannel),
+		fileDownPending:  make(map[string]string),
+		sendtoAllowed:    make(map[string]bool),
+		stopStats:        make(chan struct{}),
+		baseChecksSent:   cSent,
+		baseBindingsRecv: bRecv,
+		baseRespsRecv:    rRecv,
 	}
 
 	s.wireHandlers()
+	go s.iceDiagWatchdog()
 	if cb.OnBitrateEstimate != nil {
 		s.unsubBWE = subscribeBWE(func(bps int) {
 			if !s.closed.Load() {
@@ -293,14 +350,13 @@ func (s *Session) wireHandlers() {
 	s.pc.OnICEConnectionStateChange(func(st webrtc.ICEConnectionState) {
 		s.logger.Info("ICE state changed", "session", s.ID, "state", st.String())
 		if st == webrtc.ICEConnectionStateConnected || st == webrtc.ICEConnectionStateCompleted {
+			s.iceConnected.Store(true)
 			s.mu.Lock()
 			s.receivedBinding = true
 			s.mu.Unlock()
 			s.checkSelectedPairAndNotify()
 		} else if st == webrtc.ICEConnectionStateFailed {
-			if s.cb.OnICEFailed != nil {
-				go s.cb.OnICEFailed(s.ID, s.BuildHostDiag())
-			}
+			s.sendICEFailedDiagOnce("ice_state_failed")
 		}
 	})
 
@@ -772,11 +828,39 @@ func (s *Session) BuildHostDiag() map[string]any {
 			}
 		}
 	}
+	cSent, bRecv, rRecv := ICEPacketCounters()
 	return map[string]any{
 		"localCandidates":     cands,
 		"hasSrflx":            hasSrflx,
 		"remoteCandCount":     remCnt,
 		"receivedStunBinding": gotBind,
+		"checksSent":          cSent - s.baseChecksSent,
+		"bindingsRecv":        bRecv - s.baseBindingsRecv,
+		"responsesRecv":       rRecv - s.baseRespsRecv,
+	}
+}
+
+func (s *Session) sendICEFailedDiagOnce(reason string) {
+	if s.iceConnected.Load() || !s.diagSent.CompareAndSwap(false, true) {
+		return
+	}
+	if s.cb.OnICEFailed != nil {
+		diag := s.BuildHostDiag()
+		diag["reason"] = reason
+		go s.cb.OnICEFailed(s.ID, diag)
+	}
+}
+
+func (s *Session) iceDiagWatchdog() {
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-s.stopStats:
+		return
+	case <-timer.C:
+		if !s.iceConnected.Load() && !s.closed.Load() {
+			s.sendICEFailedDiagOnce("ice_timeout_15s")
+		}
 	}
 }
 
@@ -871,13 +955,39 @@ func (s *Session) AddICECandidate(cand webrtc.ICECandidateInit) error {
 	if cand.Candidate != "" {
 		s.remoteCandCount++
 	}
-	if !s.remoteDescSet {
+	cnt := s.remoteCandCount
+	queued := !s.remoteDescSet
+	if queued {
 		s.pendingCandidates = append(s.pendingCandidates, cand)
 		s.mu.Unlock()
+		if IsICEDebugEnabled() && cand.Candidate != "" {
+			s.logger.Info("remote ICE candidate queued (before remote SDP)", "session", s.ID, "count", cnt, "cand", maskCandidateLine(cand.Candidate))
+		}
 		return nil
 	}
 	s.mu.Unlock()
-	return s.pc.AddICECandidate(cand)
+	err := s.pc.AddICECandidate(cand)
+	if IsICEDebugEnabled() && cand.Candidate != "" {
+		if err != nil {
+			s.logger.Warn("remote ICE candidate add failed", "session", s.ID, "count", cnt, "cand", maskCandidateLine(cand.Candidate), "err", err)
+		} else {
+			s.logger.Info("remote ICE candidate added", "session", s.ID, "count", cnt, "cand", maskCandidateLine(cand.Candidate))
+		}
+	}
+	return err
+}
+
+func maskCandidateLine(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) >= 6 {
+		// Standard SDP candidate format: candidate:<foundation> <comp> <proto> <prio> <ip> <port> typ <type> ...
+		fields[4] = maskCandidateIP(fields[4])
+		if len(fields) > 8 {
+			return strings.Join(fields[:8], " ")
+		}
+		return strings.Join(fields, " ")
+	}
+	return line
 }
 
 func (s *Session) verifyDTLSFingerprint() {

@@ -7,6 +7,7 @@ import {
   loadOrCreateDeviceIdentity,
   renameHost,
   type SavedHost,
+  saveHost,
 } from './crypto/store';
 import { t } from './features/i18n';
 import { PresenceTracker, verifyPresenceEvent } from './features/presence';
@@ -156,6 +157,16 @@ export function App() {
           if (presenceRef.current.recordEvent(presEv, d.receivedAt)) {
             setPresenceTick((n) => n + 1);
           }
+          if (presEv.hostVersion) {
+            const nextVer = presEv.hostVersion;
+            setHosts((prev) => {
+              const target = prev.find((x) => x.hostSignPub === presEv.hostSignPub);
+              if (!target || target.hostVersion === nextVer) return prev;
+              const updated = { ...target, hostVersion: nextVer };
+              void saveHost(updated);
+              return prev.map((x) => (x.hostSignPub === presEv.hostSignPub ? updated : x));
+            });
+          }
           return;
         }
         if (alertVerifier && identity && d.envelope.to === identity.signPubB64) {
@@ -240,6 +251,11 @@ export function App() {
         settings={settings}
         onChangeQuality={(preset: QualityPreset) => updateSettings({ ...settings, qualityPreset: preset })}
         onChangeSensitivity={(val: number) => updateSettings({ ...settings, trackpadSensitivity: val })}
+        onHostVersionUpdate={(ver: string) => {
+          setHosts((prev) =>
+            prev.map((x) => (x.hostSignPub === activeHost.hostSignPub ? { ...x, hostVersion: ver } : x)),
+          );
+        }}
         onBack={() => {
           setActiveHost(null);
           void refreshHosts();

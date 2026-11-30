@@ -13,13 +13,13 @@ export interface PresenceEvent {
   status: PresenceStatus;
   ts: number; // Host epoch seconds
   id: string;
+  hostVersion?: string;
 }
 
 /**
  * Verifies a signed presence envelope from a known Host.
- * - `to === ""` -> online
- * - `to === "presence:paused"` -> paused
- * - `to === "presence:offline"` -> offline
+ * Supports both legacy `to` ("", "presence:paused", "presence:offline")
+ * and signed versioned `to` ("presence:online:v1.2.1", "presence:paused:v1.2.1", "presence:offline:v1.2.1").
  * Rejects any envelope older/newer than DEFAULT_MAX_SKEW_SEC (120s).
  */
 export function verifyPresenceEvent(
@@ -29,12 +29,22 @@ export function verifyPresenceEvent(
 ): PresenceEvent | null {
   if (!env || env.v !== PROTOCOL_VERSION) return null;
   let status: PresenceStatus;
-  if (env.to === '') {
+  let hostVersion: string | undefined;
+  if (env.to === '' || env.to === 'presence:online') {
     status = 'online';
+  } else if (env.to.startsWith('presence:online:v')) {
+    status = 'online';
+    hostVersion = env.to.slice('presence:online:v'.length).trim() || undefined;
   } else if (env.to === 'presence:offline') {
     status = 'offline';
+  } else if (env.to.startsWith('presence:offline:v')) {
+    status = 'offline';
+    hostVersion = env.to.slice('presence:offline:v'.length).trim() || undefined;
   } else if (env.to === 'presence:paused') {
     status = 'paused';
+  } else if (env.to.startsWith('presence:paused:v')) {
+    status = 'paused';
+    hostVersion = env.to.slice('presence:paused:v'.length).trim() || undefined;
   } else {
     return null;
   }
@@ -54,6 +64,7 @@ export function verifyPresenceEvent(
       status,
       ts: env.ts,
       id: env.id,
+      hostVersion,
     };
   } catch {
     return null;

@@ -123,6 +123,7 @@ export interface ViewerScreenProps {
   settings: AppSettings;
   onChangeQuality: (preset: QualityPreset) => void;
   onChangeSensitivity?: (val: number) => void;
+  onHostVersionUpdate?: (ver: string) => void;
   onBack: () => void;
 }
 
@@ -132,6 +133,7 @@ export function ViewerScreen({
   settings,
   onChangeQuality,
   onChangeSensitivity,
+  onHostVersionUpdate,
   onBack,
 }: ViewerScreenProps) {
   const [rtcState, setRtcState] = useState<RtcStateSnapshot | null>(null);
@@ -303,8 +305,9 @@ export function ViewerScreen({
       },
       onNotice: (msg) => showToast(msg),
       onHostVersion: (ver) => {
-        if (ver && ver !== host.hostVersion) {
+        if (ver) {
           void saveHost({ ...host, hostVersion: ver });
+          onHostVersionUpdate?.(ver);
         }
       },
       onClipboard: (text) => {
