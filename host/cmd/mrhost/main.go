@@ -39,8 +39,8 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.1.0".
-var appVersion = "1.1.0"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.1.1".
+var appVersion = "1.1.1"
 
 func main() {
 	service.SetAppVersion(appVersion)
@@ -512,6 +512,18 @@ func runRTCDiag(dataDir string) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.Network, r.Server, addr, rtt, errStr)
 	}
 	_ = tw.Flush()
+	anySTUNOK := false
+	for _, r := range append(nat.IPv4Results, nat.IPv6Results...) {
+		if r.Error == "" && r.PublicIP != "" {
+			anySTUNOK = true
+			break
+		}
+	}
+	if !anySTUNOK {
+		fmt.Printf("UDP ra Internet   : BỊ CHẶN (không máy chủ STUN nào phản hồi — tường lửa mạng có thể chặn UDP)\n")
+	} else {
+		fmt.Printf("UDP ra Internet   : OK\n")
+	}
 	fmt.Printf("IPv4 NAT Estimate : %s\n", nat.IPv4NATType)
 	fmt.Printf("IPv6 Status       : %s\n", nat.IPv6Status)
 

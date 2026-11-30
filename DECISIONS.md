@@ -259,3 +259,17 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Nâng `github.com/gorilla/websocket` từ `v1.5.3` lên `v1.5.4-0.20240701034025-d67f41855da4` để vá triệt để `GO-2026-6278` (`govulncheck` sạch 0 lỗ hổng).
 4. **Khoá phát hành mã hoá mật khẩu & chuyển giao khẩn cấp (`host/internal/updater/keyenc.go`, `manifest.go`):**
    - Mã hoá `%USERPROFILE%\.miniremote\release-key` bằng `scrypt (N=32768,r=8,p=1)` + `AES-256-GCM`; hỗ trợ nhiều khoá công khai và trường `handover` ký bởi khoá cũ để xoay khoá khẩn cấp không làm đứt auto-update. Ghi đầy đủ mô hình mối đe doạ và quy trình trong `SECURITY.md`.
+
+---
+
+## 2026-11-30 — Quyết định Phase 11.1 (Sửa lỗi ICE khi UPnP bật + Dual-Stack IPv6, Chẩn đoán 3 lần thử & Presence ổn định, v1.1.1)
+
+1. **Nguyên nhân thật gây lỗi ICE thất bại trên máy ở mạng có UPnP + IPv6 (`host/internal/peer/session.go`, `service_windows.go`):**
+   - Trong Pion WebRTC v4, gọi `se.SetNAT1To1IPs(..., webrtc.ICECandidateTypeSrflx)` **đồng thời** với `ICEServers: STUNServers` vi phạm quy định của Pion (gây xung đột thu thập STUN `srflx` và bỏ qua hole-punching thực trên máy có UPnP thành công, trong khi máy không có UPnP vẫn kết nối bình thường). Đồng thời `ICEUDPMux` trước đây chỉ bind `udp4`, vô hiệu hoá hoàn toàn IPv6 công khai dù máy có dual-stack IPv6 (RTT ~22–25 ms).
+   - **Cách sửa:** bỏ `SetNAT1To1IPs` (Pion tự thu thập STUN `srflx` ngay trên socket `ICEUDPMux` cố định nên vừa dùng đúng cổng UPnP vừa đục lỗ NAT chuẩn), và nâng `ICEUDPMux` lên **dual-stack IPv4 + IPv6** (`ice.NewMultiUDPMuxDefault(mux4, mux6)`).
+2. **Chẩn đoán đầy đủ 2 phía & không mất candidate khi thất bại:**
+   - Controller chụp `collectIceDiagnostics(pc)` vào `attemptSnapshots` **trước** khi đóng `PeerConnection` ở mỗi lần thử (1/2/3) để "Copy log chẩn đoán" luôn đầy đủ candidate/pair của cả 3 lần thử.
+   - Khi ICE thất bại hoặc lỗi tạo phiên/answer, Host gửi `host_ice_diag` (candidate đã che một phần IP public, UPnP, STUN, `receivedStunBinding`, `udpBlocked`) hoặc `session_error` qua signaling đã mã hoá; `diag --rtc` báo rõ `"UDP ra Internet: BỊ CHẶN"` nếu 0 STUN phản hồi.
+3. **Trạng thái Online ổn định, Presence Offline tức thì & Tray Tạm ngưng:**
+   - Presence dùng trường `to` được ký Ed25519: `""` (`online`), `"presence:paused"` (`paused`), `"presence:offline"` (`offline`, gửi trước khi dừng service/tắt máy). Controller kiểm tra chữ ký, cửa sổ 2 phút, chống trùng `id` và đơn điệu tăng `ts`; hiển thị ổn định `"● Đang online"` (< 90s, không đếm giây) và `"○ Offline · lần cuối X phút/giờ trước"`.
+   - Tray thêm mục `"Tạm ngưng nhận kết nối"` / `"Tiếp tục nhận kết nối"` và đổi tooltip thành `"MiniRemote chạy ngầm – tắt icon không tắt dịch vụ"`.

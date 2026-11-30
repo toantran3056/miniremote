@@ -98,9 +98,12 @@ func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP str
 	if udpMux != nil {
 		se.SetICEUDPMux(udpMux)
 	}
-	if mappedPublicIP != "" {
-		se.SetNAT1To1IPs([]string{mappedPublicIP}, webrtc.ICECandidateTypeSrflx)
-	}
+	// Note: Do NOT call se.SetNAT1To1IPs(..., Srflx) when STUN ICEServers are also configured:
+	// Pion explicitly forbids combining SetNAT1To1IPs(Srflx) with STUN URLs (causes candidate
+	// gathering/hole-punching failure on hosts where UPnP succeeded!). With ICEUDPMux bound on
+	// the UPnP-mapped port, Pion's real STUN queries automatically discover the exact mapped
+	// public IP:port AND punch NAT pinholes on both IPv4 and IPv6.
+	_ = mappedPublicIP
 
 	opts := []func(*webrtc.API){webrtc.WithSettingEngine(se)}
 	if registerH264 {
@@ -158,6 +161,7 @@ type Callbacks struct {
 	FileOpWrapper func(fn func(profileDir string) error) error
 	OnUpdateNow   func() (msg string, err error)
 	OnKeyRotate   func(oldSignPub, newSignPub, newBoxPub string) error
+	OnICEFailed   func(sessionID string, diag map[string]any)
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -182,6 +186,10 @@ type Session struct {
 	dtlsVerified      bool
 	connectedNotified bool
 	closed            atomic.Bool
+	localCandSummary  []string
+	hasSrflxCand      bool
+	remoteCandCount   int
+	receivedBinding   bool
 
 	// Bandwidth test state (upload from Controller -> Host)
 	bwUpID       string
@@ -266,6 +274,13 @@ func (s *Session) wireHandlers() {
 		if c == nil || s.closed.Load() {
 			return
 		}
+		summary := fmt.Sprintf("%s/%s %s:%d", c.Typ.String(), c.Protocol.String(), maskCandidateIP(c.Address), c.Port)
+		s.mu.Lock()
+		s.localCandSummary = append(s.localCandSummary, summary)
+		if c.Typ == webrtc.ICECandidateTypeSrflx {
+			s.hasSrflxCand = true
+		}
+		s.mu.Unlock()
 		s.logger.Debug("gathered local ICE candidate", "session", s.ID, "type", c.Typ.String(),
 			"proto", c.Protocol.String(), "addr", fmt.Sprintf("%s:%d", c.Address, c.Port))
 		if s.cb.SendCandidate != nil {
@@ -278,7 +293,14 @@ func (s *Session) wireHandlers() {
 	s.pc.OnICEConnectionStateChange(func(st webrtc.ICEConnectionState) {
 		s.logger.Info("ICE state changed", "session", s.ID, "state", st.String())
 		if st == webrtc.ICEConnectionStateConnected || st == webrtc.ICEConnectionStateCompleted {
+			s.mu.Lock()
+			s.receivedBinding = true
+			s.mu.Unlock()
 			s.checkSelectedPairAndNotify()
+		} else if st == webrtc.ICEConnectionStateFailed {
+			if s.cb.OnICEFailed != nil {
+				go s.cb.OnICEFailed(s.ID, s.BuildHostDiag())
+			}
 		}
 	})
 
@@ -731,6 +753,52 @@ func (s *Session) RemoteIP() string {
 	return pair.Remote.Address
 }
 
+// BuildHostDiag builds a privacy-safe diagnostic summary of Host-side ICE gathering for failed sessions.
+func (s *Session) BuildHostDiag() map[string]any {
+	s.mu.Lock()
+	cands := append([]string(nil), s.localCandSummary...)
+	hasSrflx := s.hasSrflxCand
+	remCnt := s.remoteCandCount
+	gotBind := s.receivedBinding
+	s.mu.Unlock()
+
+	if !gotBind && s.pc != nil {
+		for _, stat := range s.pc.GetStats() {
+			if cp, ok := stat.(webrtc.ICECandidatePairStats); ok {
+				if cp.RequestsReceived > 0 || cp.ResponsesReceived > 0 {
+					gotBind = true
+					break
+				}
+			}
+		}
+	}
+	return map[string]any{
+		"localCandidates":     cands,
+		"hasSrflx":            hasSrflx,
+		"remoteCandCount":     remCnt,
+		"receivedStunBinding": gotBind,
+	}
+}
+
+func maskCandidateIP(ip string) string {
+	if strings.Contains(ip, ":") {
+		parts := strings.Split(ip, ":")
+		if len(parts) >= 2 {
+			return parts[0] + ":" + parts[1] + "::xxxx"
+		}
+		return "ipv6:xxxx"
+	}
+	parts := strings.Split(ip, ".")
+	if len(parts) == 4 {
+		// Keep RFC1918 LAN prefixes readable; mask public IPv4 first two octets.
+		if parts[0] == "10" || parts[0] == "192" || parts[0] == "172" {
+			return ip
+		}
+		return "xxx.xxx." + parts[2] + "." + parts[3]
+	}
+	return ip
+}
+
 // HandleOffer processes an incoming WebRTC SDP Offer (initial or ICE restart) and sends Answer.
 // If the exact same offer SDP is retransmitted (e.g. after 3s timeout on a slow relay),
 // the cached Answer is re-sent idempotently without re-applying SetRemoteDescription.
@@ -800,6 +868,9 @@ func (s *Session) HandleOffer(sdp string) error {
 // AddICECandidate adds a trickle ICE candidate, queueing it if RemoteDescription is not set yet.
 func (s *Session) AddICECandidate(cand webrtc.ICECandidateInit) error {
 	s.mu.Lock()
+	if cand.Candidate != "" {
+		s.remoteCandCount++
+	}
 	if !s.remoteDescSet {
 		s.pendingCandidates = append(s.pendingCandidates, cand)
 		s.mu.Unlock()

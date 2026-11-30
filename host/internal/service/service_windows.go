@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -182,7 +183,9 @@ type serviceRuntime struct {
 	udpConn     net.PacketConn
 	mux         *mrsig.Multiplexer
 
-	eventCh chan func()
+	paused         atomic.Bool
+	publishPresFn  func(state string)
+	eventCh        chan func()
 }
 
 type sessionMeta struct {
@@ -332,26 +335,41 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		r.logger.Info("local management UI listening")
 	}
 
-	// Fixed UDP port + UPnP/NAT-PMP mapping
+	// Fixed UDP port (dual-stack IPv4 + IPv6 MultiUDPMux) + UPnP/NAT-PMP mapping
 	icePort, _ := config.EnsureICEPort(r.dataDir, cfg)
 	var udpMux ice.UDPMux
 	var mappedPublicIP string
+	upnpSummary := "unavailable"
 	if icePort > 0 {
-		if c, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
-			r.udpConn = c
-			defer c.Close()
-			stunVerify := netmap.MakeSTUNVerifier(c, cfg.Network.STUNServers)
+		var muxes []ice.UDPMux
+		if c4, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
+			r.udpConn = c4
+			defer c4.Close()
+			stunVerify := netmap.MakeSTUNVerifier(c4, cfg.Network.STUNServers)
 			pm := netmap.MapUDP(ctx, icePort, stunVerify, r.logger)
 			r.portMapping = pm
 			if pm != nil {
 				defer pm.Close()
 				if pm.Res.OK {
 					mappedPublicIP = pm.Res.ExternalIP
+					upnpSummary = fmt.Sprintf("OK (%s, port %d)", pm.Res.Method, icePort)
 					pm.StartRenew(ctx)
 					r.logger.Info("UPnP/NAT-PMP mapped", "public", fmt.Sprintf("%s:%d", mappedPublicIP, icePort))
+				} else if pm.Res.Note != "" {
+					upnpSummary = pm.Res.Note
 				}
 			}
-			udpMux = webrtc.NewICEUDPMux(nil, c)
+			muxes = append(muxes, webrtc.NewICEUDPMux(nil, c4))
+		}
+		if c6, lErr6 := net.ListenPacket("udp6", fmt.Sprintf(":%d", icePort)); lErr6 == nil {
+			defer c6.Close()
+			muxes = append(muxes, webrtc.NewICEUDPMux(nil, c6))
+			r.logger.Info("IPv6 ICE UDPMux listening", "port", icePort)
+		}
+		if len(muxes) == 1 {
+			udpMux = muxes[0]
+		} else if len(muxes) > 1 {
+			udpMux = ice.NewMultiUDPMuxDefault(muxes...)
 		}
 	}
 
@@ -483,6 +501,14 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				}
 				peerBox, ok := trustedStore.Lookup(d.Envelope.From)
 				if !ok {
+					return
+				}
+				if r.paused.Load() {
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":      "session_error",
+						"sessionId": msg.SessionID,
+						"error":     fmt.Sprintf("Máy %s đang tạm ngưng nhận kết nối.", r.getHostName()),
+					})
 					return
 				}
 				iceServers := buildSTUNList()
@@ -648,6 +674,18 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							config.LogSessionEvent(r.dataDir, "key_rotated", devName, "webcrypto-non-extractable", 0)
 							return nil
 						},
+						OnICEFailed: func(sid string, diag map[string]any) {
+							diag["upnp"] = upnpSummary
+							diag["stunServers"] = cfg.Network.STUNServers
+							hasSrflx, _ := diag["hasSrflx"].(bool)
+							diag["udpBlocked"] = !hasSrflx
+							r.logger.Warn("ICE failed; sending host diagnostics to controller", "session", sid, "diag", diag)
+							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+								"type":      "host_ice_diag",
+								"sessionId": sid,
+								"diag":      diag,
+							})
+						},
 						OnClosed: func(sid string) {
 							r.sessMu.Lock()
 							delete(r.sessions, sid)
@@ -676,6 +714,11 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				)
 				if err != nil {
 					r.logger.Error("create session failed", "err", err)
+					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+						"type":      "session_error",
+						"sessionId": msg.SessionID,
+						"error":     fmt.Sprintf("Host không tạo được phiên WebRTC: %v", err),
+					})
 					return
 				}
 				if videoTrack != nil {
@@ -708,6 +751,13 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 					go func() {
 						if err := sess.HandleOffer(msg.SDP); err != nil {
 							r.logger.Error("handle offer failed", "session", msg.SessionID, "err", err)
+							if pBox, ok := trustedStore.Lookup(d.Envelope.From); ok {
+								sendEncrypted(d.Envelope.From, pBox, map[string]any{
+									"type":      "session_error",
+									"sessionId": msg.SessionID,
+									"error":     fmt.Sprintf("Host không tạo được SDP answer: %v", err),
+								})
+							}
 						}
 					}()
 				}
@@ -732,13 +782,29 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	mux.Start(ctx)
 	defer mux.Stop()
 
-	// Presence heartbeat every 30s (matches run-console)
-	publishPresence := func() {
-		presEnv, err := mrsig.SealEnvelope(id, "", id.BoxPub, []byte(`{"type":"presence"}`), nil)
+	// Presence heartbeat every 30s (signed; to="" for online, "presence:paused", "presence:offline")
+	publishPresenceState := func(state string) {
+		toField := ""
+		if state == "offline" {
+			toField = "presence:offline"
+		} else if state == "paused" {
+			toField = "presence:paused"
+		}
+		presEnv, err := mrsig.SealEnvelope(id, toField, id.BoxPub, []byte(`{"type":"presence","state":"`+state+`"}`), nil)
 		if err != nil {
 			return
 		}
-		_, _ = mux.Publish(ctx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
+		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = mux.Publish(pubCtx, hostTopic, mrsig.MQTTTopicPresence(hostTopic), presEnv)
+	}
+	r.publishPresFn = publishPresenceState
+	publishCurrentPresence := func() {
+		if r.paused.Load() {
+			publishPresenceState("paused")
+		} else {
+			publishPresenceState("online")
+		}
 	}
 	go func() {
 		select {
@@ -746,7 +812,7 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 			return
 		case <-time.After(2 * time.Second):
 		}
-		publishPresence()
+		publishCurrentPresence()
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -754,7 +820,7 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				publishPresence()
+				publishCurrentPresence()
 			}
 		}
 	}()
@@ -794,6 +860,7 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			r.logger.Info("MiniRemote Windows Service stopping")
+			publishPresenceState("offline")
 			r.disconnectAll()
 			r.stopAgent()
 			r.stopTray()
@@ -1176,8 +1243,22 @@ func (r *serviceRuntime) handleTrayClient(conn *ipc.PipeConn) {
 		case "get_status":
 			dev := r.activeDeviceName()
 			resp.Connected = dev != ""
+			resp.Paused = r.paused.Load()
 			resp.PeerName = dev
 			resp.HostName = r.getHostName()
+		case "toggle_pause":
+			next := !r.paused.Load()
+			r.paused.Store(next)
+			resp.Paused = next
+			if next {
+				r.disconnectAll()
+				if r.publishPresFn != nil {
+					go r.publishPresFn("paused")
+				}
+			} else if r.publishPresFn != nil {
+				go r.publishPresFn("online")
+			}
+			r.broadcastTrayEvent(ipc.TrayEvent{Event: "paused", Paused: next})
 		case "get_localui_url":
 			if r.uiSrv != nil {
 				resp.URL = r.uiSrv.URL()

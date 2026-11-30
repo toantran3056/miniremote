@@ -75,6 +75,7 @@ type TrayResponse struct {
 	OK        bool   `json:"ok"`
 	URL       string `json:"url,omitempty"`
 	Connected bool   `json:"connected,omitempty"`
+	Paused    bool   `json:"paused,omitempty"`
 	PeerName  string `json:"peer_name,omitempty"`
 	HostName  string `json:"host_name,omitempty"`
 	Detail    string `json:"detail,omitempty"`
@@ -83,10 +84,11 @@ type TrayResponse struct {
 
 // TrayEvent is pushed from `mrhost.exe service` to connected tray clients.
 type TrayEvent struct {
-	Event    string `json:"event"` // "status", "connected", "disconnected", "file_received"
+	Event    string `json:"event"` // "status", "connected", "disconnected", "file_received", "paused"
 	PeerName string `json:"peer_name,omitempty"`
 	FileName string `json:"file_name,omitempty"`
 	HostName string `json:"host_name,omitempty"`
+	Paused   bool   `json:"paused,omitempty"`
 }
 
 // WriteFrame writes a single framed message: [1B type][4B u32 BE len][payload].

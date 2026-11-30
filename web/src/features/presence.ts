@@ -6,17 +6,38 @@ import type { Lang } from './i18n';
 
 export const PRESENCE_OFFLINE_MS = 90_000;
 
+export type PresenceStatus = 'online' | 'offline' | 'paused';
+
+export interface PresenceEvent {
+  hostSignPub: string;
+  status: PresenceStatus;
+  ts: number; // Host epoch seconds
+  id: string;
+}
+
 /**
- * Verifies an unencrypted presence heartbeat envelope signed by a known Host.
- * Host publishes presence with `to === ""` and Ed25519 signature over canonicalString.
- * Returns the authenticated hostSignPub if valid and in knownHostPubs, else null.
+ * Verifies a signed presence envelope from a known Host.
+ * - `to === ""` -> online
+ * - `to === "presence:paused"` -> paused
+ * - `to === "presence:offline"` -> offline
+ * Rejects any envelope older/newer than DEFAULT_MAX_SKEW_SEC (120s).
  */
-export function verifyPresenceEnvelope(
+export function verifyPresenceEvent(
   env: Envelope,
   knownHostPubs: Set<string>,
   nowMs = Date.now(),
-): string | null {
-  if (!env || env.v !== PROTOCOL_VERSION || env.to !== '') return null;
+): PresenceEvent | null {
+  if (!env || env.v !== PROTOCOL_VERSION) return null;
+  let status: PresenceStatus;
+  if (env.to === '') {
+    status = 'online';
+  } else if (env.to === 'presence:offline') {
+    status = 'offline';
+  } else if (env.to === 'presence:paused') {
+    status = 'paused';
+  } else {
+    return null;
+  }
   if (!knownHostPubs.has(env.from)) return null;
 
   const nowSec = Math.floor(nowMs / 1000);
@@ -27,53 +48,121 @@ export function verifyPresenceEnvelope(
     const sig = fromBase64Url(env.sig);
     if (sig.length !== 64) return null;
     const ok = nacl.sign.detached.verify(utf8ToBytes(canonicalString(env)), sig, pub);
-    return ok ? env.from : null;
+    if (!ok) return null;
+    return {
+      hostSignPub: env.from,
+      status,
+      ts: env.ts,
+      id: env.id,
+    };
   } catch {
     return null;
   }
 }
 
+/** Backwards-compatible wrapper returning hostSignPub for online presence. */
+export function verifyPresenceEnvelope(
+  env: Envelope,
+  knownHostPubs: Set<string>,
+  nowMs = Date.now(),
+): string | null {
+  const ev = verifyPresenceEvent(env, knownHostPubs, nowMs);
+  return ev && ev.status === 'online' ? ev.hostSignPub : null;
+}
+
+interface HostPresenceState {
+  seenAtMs: number;
+  lastTs: number;
+  status: PresenceStatus;
+}
+
 export class PresenceTracker {
-  private readonly seenAt = new Map<string, number>();
+  private readonly hosts = new Map<string, HostPresenceState>();
+  private readonly seenIds = new Map<string, number>(); // env.id -> expiresAtMs
   private readonly offlineThresholdMs: number;
 
   constructor(offlineThresholdMs = PRESENCE_OFFLINE_MS) {
     this.offlineThresholdMs = offlineThresholdMs;
   }
 
+  /** Records a verified presence event with id deduplication and monotonic timestamp check. */
+  recordEvent(ev: PresenceEvent, receivedAtMs = Date.now()): boolean {
+    // Prune expired dedupe entries
+    for (const [k, exp] of this.seenIds.entries()) {
+      if (receivedAtMs > exp) this.seenIds.delete(k);
+    }
+    if (ev.id && this.seenIds.has(ev.id)) {
+      return false;
+    }
+    const prev = this.hosts.get(ev.hostSignPub);
+    if (prev && ev.ts < prev.lastTs) {
+      // Reject stale replayed presence from a relay
+      return false;
+    }
+    if (ev.id) {
+      this.seenIds.set(ev.id, receivedAtMs + 5 * 60_000);
+    }
+    this.hosts.set(ev.hostSignPub, {
+      seenAtMs: receivedAtMs,
+      lastTs: ev.ts,
+      status: ev.status,
+    });
+    return true;
+  }
+
+  /** Legacy helper for tests. */
   markSeen(hostSignPub: string, atMs = Date.now()): void {
-    const prev = this.seenAt.get(hostSignPub) ?? 0;
-    if (atMs >= prev) {
-      this.seenAt.set(hostSignPub, atMs);
+    const prev = this.hosts.get(hostSignPub);
+    if (!prev || atMs >= prev.seenAtMs) {
+      this.hosts.set(hostSignPub, {
+        seenAtMs: atMs,
+        lastTs: Math.floor(atMs / 1000),
+        status: 'online',
+      });
     }
   }
 
   getLastSeen(hostSignPub: string): number | null {
-    return this.seenAt.get(hostSignPub) ?? null;
+    return this.hosts.get(hostSignPub)?.seenAtMs ?? null;
+  }
+
+  getStatus(hostSignPub: string, nowMs = Date.now()): PresenceStatus {
+    const st = this.hosts.get(hostSignPub);
+    if (!st) return 'offline';
+    if (st.status === 'offline') return 'offline';
+    if (nowMs - st.seenAtMs > this.offlineThresholdMs) return 'offline';
+    return st.status;
   }
 
   isOnline(hostSignPub: string, nowMs = Date.now()): boolean {
-    const last = this.seenAt.get(hostSignPub);
-    if (last === undefined) return false;
-    return nowMs - last <= this.offlineThresholdMs;
+    return this.getStatus(hostSignPub, nowMs) === 'online';
+  }
+
+  isPaused(hostSignPub: string, nowMs = Date.now()): boolean {
+    return this.getStatus(hostSignPub, nowMs) === 'paused';
   }
 
   formatLastSeen(hostSignPub: string, nowMs = Date.now(), lang: Lang = 'vi'): string {
-    const last = this.seenAt.get(hostSignPub);
-    if (last === undefined) {
-      return lang === 'en' ? 'Never seen' : 'Chưa thấy tín hiệu';
+    const st = this.hosts.get(hostSignPub);
+    if (!st) {
+      return lang === 'en' ? '○ Offline' : '○ Offline';
     }
-    const diffMs = Math.max(0, nowMs - last);
-    if (diffMs <= this.offlineThresholdMs) {
-      const sec = Math.floor(diffMs / 1000);
-      if (sec < 10) return lang === 'en' ? 'Online · just now' : 'Online · vừa xong';
-      return lang === 'en' ? `Online · ${sec}s ago` : `Online · ${sec} giây trước`;
+    const effective = this.getStatus(hostSignPub, nowMs);
+    if (effective === 'online') {
+      return lang === 'en' ? '● Online' : '● Đang online';
+    }
+    if (effective === 'paused') {
+      return lang === 'en' ? '⏸ Paused' : '⏸ Tạm ngưng nhận kết nối';
+    }
+    const diffMs = Math.max(0, nowMs - st.seenAtMs);
+    if (diffMs < 60_000) {
+      return lang === 'en' ? '○ Offline · just now' : '○ Offline · vừa tắt';
     }
     const mins = Math.max(1, Math.floor(diffMs / 60_000));
     if (mins < 60) {
-      return lang === 'en' ? `Last seen: ${mins}m ago` : `Lần cuối thấy: ${mins} phút trước`;
+      return lang === 'en' ? `○ Offline · last seen ${mins}m ago` : `○ Offline · lần cuối ${mins} phút trước`;
     }
     const hrs = Math.floor(mins / 60);
-    return lang === 'en' ? `Last seen: ${hrs}h ago` : `Lần cuối thấy: ${hrs} giờ trước`;
+    return lang === 'en' ? `○ Offline · last seen ${hrs}h ago` : `○ Offline · lần cuối ${hrs} giờ trước`;
   }
 }

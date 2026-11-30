@@ -26,6 +26,7 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 	var (
 		stateMu    sync.RWMutex
 		activePeer string
+		isPaused   bool
 
 		connMu  sync.Mutex
 		curConn *ipc.FrameConn
@@ -88,6 +89,22 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 			defer stateMu.RUnlock()
 			return activePeer
 		},
+		IsPaused: func() bool {
+			stateMu.RLock()
+			defer stateMu.RUnlock()
+			return isPaused
+		},
+		OnTogglePause: func() bool {
+			if resp, ok := sendReq("toggle_pause"); ok && resp.OK {
+				stateMu.Lock()
+				isPaused = resp.Paused
+				stateMu.Unlock()
+				return resp.Paused
+			}
+			stateMu.RLock()
+			defer stateMu.RUnlock()
+			return isPaused
+		},
 		OnDisconnect: func() {
 			_, _ = sendReq("disconnect")
 		},
@@ -133,6 +150,7 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 			go func() {
 				if resp, ok := sendReq("get_status"); ok && resp.OK {
 					stateMu.Lock()
+					isPaused = resp.Paused
 					if resp.Connected {
 						activePeer = resp.PeerName
 					} else {
@@ -191,6 +209,11 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 						if ev.FileName != "" {
 							tr.NotifyFileReceived(ev.FileName)
 						}
+					case "paused":
+						stateMu.Lock()
+						isPaused = ev.Paused
+						stateMu.Unlock()
+						tr.SetIdle("")
 					}
 				}
 			}

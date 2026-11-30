@@ -48,6 +48,7 @@ const (
 	cmdOpenDownloads = 1004
 	cmdOpenLogs      = 1005
 	cmdCheckUpdate   = 1007
+	cmdTogglePause   = 1008
 	cmdQuit          = 1006
 )
 
@@ -127,6 +128,8 @@ type Callbacks struct {
 	DownloadsDir  func() string
 	LogsDir       func() string
 	ActiveDevice  func() string
+	IsPaused      func() bool
+	OnTogglePause func() bool
 	OnDisconnect  func()
 	OnCheckUpdate func() string
 	OnQuit        func()
@@ -199,7 +202,7 @@ func (t *Tray) runLoop(ready chan struct{}) {
 	if hwnd != 0 {
 		nid := t.baseNID()
 		nid.uFlags = nifMessage | nifIcon | nifTip
-		copyUTF16(nid.szTip[:], "MiniRemote – Sẵn sàng")
+		copyUTF16(nid.szTip[:], "MiniRemote chạy ngầm – tắt icon không tắt dịch vụ")
 		procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	}
 	close(ready)
@@ -263,7 +266,11 @@ func (t *Tray) SetIdle(disconnectedDevice string) {
 		return
 	}
 	nid.uFlags = nifTip
-	copyUTF16(nid.szTip[:], "MiniRemote – Sẵn sàng")
+	if t.cb.IsPaused != nil && t.cb.IsPaused() {
+		copyUTF16(nid.szTip[:], "MiniRemote – Tạm ngưng nhận kết nối")
+	} else {
+		copyUTF16(nid.szTip[:], "MiniRemote chạy ngầm – tắt icon không tắt dịch vụ")
+	}
 	if disconnectedDevice != "" {
 		nid.uFlags |= nifInfo
 		copyUTF16(nid.szInfoTitle[:], "MiniRemote — Đã ngắt kết nối")
@@ -361,6 +368,13 @@ func (t *Tray) showMenu(hwnd uintptr) {
 		discFlags |= mfGrayed
 	}
 	appendItem(discFlags, cmdDisconnect, "Ngắt kết nối ngay")
+	if t.cb.OnTogglePause != nil {
+		pauseLabel := "Tạm ngưng nhận kết nối"
+		if t.cb.IsPaused != nil && t.cb.IsPaused() {
+			pauseLabel = "Tiếp tục nhận kết nối"
+		}
+		appendItem(mfString, cmdTogglePause, pauseLabel)
+	}
 	appendItem(mfString, cmdOpenDownloads, "Mở thư mục tải về")
 	appendItem(mfString, cmdOpenLogs, "Mở thư mục log")
 	appendItem(mfString, cmdCheckUpdate, "Kiểm tra cập nhật")
@@ -387,6 +401,19 @@ func (t *Tray) handleCommand(id uint32) {
 	case cmdDisconnect:
 		if t.cb.OnDisconnect != nil {
 			go t.cb.OnDisconnect()
+		}
+	case cmdTogglePause:
+		if t.cb.OnTogglePause != nil {
+			go func() {
+				paused := t.cb.OnTogglePause()
+				if paused {
+					t.SetIdle("")
+					t.NotifyInfo("MiniRemote — Tạm ngưng", "Đã tạm ngưng nhận kết nối từ xa (dịch vụ vẫn chạy ngầm).")
+				} else {
+					t.SetIdle("")
+					t.NotifyInfo("MiniRemote — Sẵn sàng", "Đã tiếp tục nhận kết nối từ xa.")
+				}
+			}()
 		}
 	case cmdOpenDownloads:
 		if t.cb.DownloadsDir != nil {

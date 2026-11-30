@@ -9,7 +9,7 @@ import {
   type SavedHost,
 } from './crypto/store';
 import { t } from './features/i18n';
-import { PresenceTracker, verifyPresenceEnvelope } from './features/presence';
+import { PresenceTracker, verifyPresenceEvent } from './features/presence';
 import {
   type BeforeInstallPromptEvent,
   initServiceWorker,
@@ -109,10 +109,11 @@ export function App() {
       nostrSubTopics: nostrTopics,
       mqttSubTopics: mqttTopics,
       onMessage: (d) => {
-        const verifiedHost = verifyPresenceEnvelope(d.envelope, knownPubs, d.receivedAt);
-        if (verifiedHost) {
-          presenceRef.current.markSeen(verifiedHost, d.receivedAt);
-          setPresenceTick((n) => n + 1);
+        const presEv = verifyPresenceEvent(d.envelope, knownPubs, d.receivedAt);
+        if (presEv) {
+          if (presenceRef.current.recordEvent(presEv, d.receivedAt)) {
+            setPresenceTick((n) => n + 1);
+          }
           return;
         }
         if (alertVerifier && identity && d.envelope.to === identity.signPubB64) {
@@ -313,7 +314,10 @@ export function App() {
             ) : (
               hosts.map((h) => {
                 const online = presenceRef.current.isOnline(h.hostSignPub, nowMs);
+                const paused = presenceRef.current.isPaused(h.hostSignPub, nowMs);
                 const statusText = presenceRef.current.formatLastSeen(h.hostSignPub, nowMs, settings.lang);
+                const dotColor = online ? '#22c55e' : paused ? '#f59e0b' : '#64748b';
+                const statusColor = online ? '#86efac' : paused ? '#fde68a' : '#94a3b8';
                 const menuOpen = menuHostPub === h.hostSignPub;
                 return (
                   <div key={h.hostSignPub} style={styles.hostCard}>
@@ -325,7 +329,7 @@ export function App() {
                               width: 10,
                               height: 10,
                               borderRadius: '50%',
-                              background: online ? '#22c55e' : '#64748b',
+                              background: dotColor,
                               boxShadow: online ? '0 0 8px rgba(34,197,94,0.7)' : 'none',
                               flexShrink: 0,
                             }}
@@ -341,7 +345,7 @@ export function App() {
                         <div
                           style={{
                             fontSize: '0.78rem',
-                            color: online ? '#86efac' : '#94a3b8',
+                            color: statusColor,
                             marginTop: 2,
                           }}
                         >

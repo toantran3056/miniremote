@@ -5,7 +5,7 @@ import { deleteHost, listSavedHosts, renameHost, type SavedHost, saveHost } from
 import { sealEnvelope } from '../signal/envelope';
 import { formatUnixTimestamp, suggestDeviceName } from './device-name';
 import { clampFabPosition } from './layout';
-import { PRESENCE_OFFLINE_MS, PresenceTracker, verifyPresenceEnvelope } from './presence';
+import { PRESENCE_OFFLINE_MS, PresenceTracker, verifyPresenceEnvelope, verifyPresenceEvent } from './presence';
 import { buildQualityCommand, isQualityPreset, QUALITY_OPTIONS, resolveEffectiveQuality } from './quality';
 
 // Minimal in-memory IndexedDB mock so store.ts CRUD can be tested in Node Vitest.
@@ -127,7 +127,35 @@ describe('Presence verification & Online/Offline threshold', () => {
     expect(tracker.isOnline(host.signPubB64, nowMs + 30_000)).toBe(true);
     expect(tracker.isOnline(host.signPubB64, nowMs + 90_000)).toBe(true);
     expect(tracker.isOnline(host.signPubB64, nowMs + 90_001)).toBe(false);
+    expect(tracker.formatLastSeen(host.signPubB64, nowMs + 30_000, 'vi')).toBe('● Đang online');
     expect(tracker.formatLastSeen(host.signPubB64, nowMs + 180_000, 'vi')).toContain('3 phút trước');
+
+    // Offline presence transitions immediately and rejects older replayed online presence
+    const t2 = new PresenceTracker(PRESENCE_OFFLINE_MS);
+    const evOn = verifyPresenceEvent(validEnv, known, nowMs)!;
+    expect(t2.recordEvent(evOn, nowMs)).toBe(true);
+    expect(t2.isOnline(host.signPubB64, nowMs)).toBe(true);
+    // Duplicate id rejected
+    expect(t2.recordEvent(evOn, nowMs + 1000)).toBe(false);
+    // Offline event with newer ts transitions immediately
+    const offEnv = sealEnvelope(host, 'presence:offline', host.boxPub, utf8ToBytes('{"type":"presence"}'), {
+      ts: nowSec + 5,
+    });
+    const evOff = verifyPresenceEvent(offEnv, known, nowMs + 5000)!;
+    expect(evOff.status).toBe('offline');
+    expect(t2.recordEvent(evOff, nowMs + 5000)).toBe(true);
+    expect(t2.isOnline(host.signPubB64, nowMs + 5000)).toBe(false);
+    // Older replayed online presence (ts < lastTs) must be rejected
+    const staleOn = sealEnvelope(host, '', host.boxPub, utf8ToBytes('{"type":"presence"}'), { ts: nowSec + 1 });
+    expect(t2.recordEvent(verifyPresenceEvent(staleOn, known, nowMs + 6000)!, nowMs + 6000)).toBe(false);
+    expect(t2.isOnline(host.signPubB64, nowMs + 6000)).toBe(false);
+    // Paused presence
+    const pauseEnv = sealEnvelope(host, 'presence:paused', host.boxPub, utf8ToBytes('{"type":"presence"}'), {
+      ts: nowSec + 10,
+    });
+    expect(t2.recordEvent(verifyPresenceEvent(pauseEnv, known, nowMs + 10_000)!, nowMs + 10_000)).toBe(true);
+    expect(t2.isPaused(host.signPubB64, nowMs + 10_000)).toBe(true);
+    expect(t2.formatLastSeen(host.signPubB64, nowMs + 10_000, 'vi')).toContain('Tạm ngưng');
   });
 });
 

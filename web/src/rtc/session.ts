@@ -160,6 +160,18 @@ export class RtcClient {
   private pingSentAt = new Map<number, number>();
   private videoReceiver: RTCRtpReceiver | null = null;
   private highJbConsecutiveSec = 0;
+  private attemptSnapshots: Array<{
+    attempt: number;
+    reason: string;
+    iceState: string;
+    dtlsState: string;
+    timings: SetupTimings;
+    activePair: CandidatePairStats | null;
+    localCandidates: CandidateInfo[];
+    remoteCandidates: CandidateInfo[];
+    candidatePairs: CandidatePairRow[];
+  }> = [];
+  private hostIceDiag: Record<string, unknown> | null = null;
 
   // Bandwidth test hooks (for debug-rtc)
   private bwUpReadyResolve: (() => void) | null = null;
@@ -379,28 +391,60 @@ export class RtcClient {
   }
 
   formatDiagLog(extraLogs: string[] = []): string {
-    return [
+    const lines: string[] = [
       `=== MiniRemote P2P Diagnostics ===`,
       `Host: ${this.opts.host.name} (${this.opts.host.hostId})`,
       `Attempt: ${this.state.attempt}/${this.state.maxAttempts} | Phase: ${this.state.connectPhase}`,
       `States: sig=${this.state.signalingState} ice=${this.state.iceState} dtls=${this.state.dtlsState} ctl=${this.state.ctlState}`,
       `Active Pair: ${JSON.stringify(this.state.candidatePair ?? null)}`,
       `Timings(ms): ${JSON.stringify(this.state.timings)}`,
-      `--- Local Candidates (${this.state.localCandidates.length}) ---`,
-      ...this.state.localCandidates.map(
-        (c) => `  [local] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
-      ),
-      `--- Remote Candidates (${this.state.remoteCandidates.length}) ---`,
-      ...this.state.remoteCandidates.map(
-        (c) => `  [remote] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
-      ),
-      `--- Candidate Pairs (${this.state.candidatePairs.length}) ---`,
-      ...this.state.candidatePairs.map(
-        (p) =>
-          `  ${p.selected ? '*' : ' '} ${p.localLabel} <-> ${p.remoteLabel} | state=${p.state} nom=${p.nominated} req=${p.requestsSent} resp=${p.responsesReceived} rtt=${p.rttMs ?? '-'}ms`,
-      ),
-      ...(extraLogs.length > 0 ? ['--- Logs ---', ...extraLogs] : []),
-    ].join('\n');
+    ];
+
+    if (this.attemptSnapshots.length > 0) {
+      for (const snap of this.attemptSnapshots) {
+        lines.push(
+          `=== Attempt ${snap.attempt}/${this.state.maxAttempts} Snapshot (${snap.reason}) ===`,
+          `  ice=${snap.iceState} dtls=${snap.dtlsState} timings=${JSON.stringify(snap.timings)}`,
+          `  Local Candidates (${snap.localCandidates.length}):`,
+          ...snap.localCandidates.map(
+            (c) => `    [local] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+          ),
+          `  Remote Candidates (${snap.remoteCandidates.length}):`,
+          ...snap.remoteCandidates.map(
+            (c) => `    [remote] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+          ),
+          `  Candidate Pairs (${snap.candidatePairs.length}):`,
+          ...snap.candidatePairs.map(
+            (p) =>
+              `    ${p.selected ? '*' : ' '} ${p.localLabel} <-> ${p.remoteLabel} | state=${p.state} nom=${p.nominated} req=${p.requestsSent} resp=${p.responsesReceived} rtt=${p.rttMs ?? '-'}ms`,
+          ),
+        );
+      }
+    } else {
+      lines.push(
+        `--- Local Candidates (${this.state.localCandidates.length}) ---`,
+        ...this.state.localCandidates.map(
+          (c) => `  [local] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+        ),
+        `--- Remote Candidates (${this.state.remoteCandidates.length}) ---`,
+        ...this.state.remoteCandidates.map(
+          (c) => `  [remote] ${c.candidateType} ${c.protocol} ${c.address}:${c.port} (${c.ipVersion})`,
+        ),
+        `--- Candidate Pairs (${this.state.candidatePairs.length}) ---`,
+        ...this.state.candidatePairs.map(
+          (p) =>
+            `  ${p.selected ? '*' : ' '} ${p.localLabel} <-> ${p.remoteLabel} | state=${p.state} nom=${p.nominated} req=${p.requestsSent} resp=${p.responsesReceived} rtt=${p.rttMs ?? '-'}ms`,
+        ),
+      );
+    }
+
+    if (this.hostIceDiag) {
+      lines.push(`--- Host ICE Diagnostics ---`, JSON.stringify(this.hostIceDiag, null, 2));
+    }
+    if (extraLogs.length > 0) {
+      lines.push('--- Logs ---', ...extraLogs);
+    }
+    return lines.join('\n');
   }
 
   private clearTimers(): void {
@@ -518,17 +562,50 @@ export class RtcClient {
     }, ATTEMPT_TIMEOUT_MS);
   }
 
+  private async captureAttemptSnapshot(reason: string): Promise<void> {
+    if (this.pc) {
+      try {
+        const diag = await collectIceDiagnostics(this.pc);
+        this.state.candidatePair = diag.activePair;
+        this.state.localCandidates = diag.localCandidates;
+        this.state.remoteCandidates = diag.remoteCandidates;
+        this.state.candidatePairs = diag.candidatePairs;
+      } catch {
+        // ignore stats collection error on closing pc
+      }
+    }
+    this.attemptSnapshots.push({
+      attempt: this.attempt,
+      reason,
+      iceState: this.state.iceState,
+      dtlsState: this.state.dtlsState,
+      timings: { ...this.state.timings },
+      activePair: this.state.candidatePair,
+      localCandidates: [...this.state.localCandidates],
+      remoteCandidates: [...this.state.remoteCandidates],
+      candidatePairs: [...this.state.candidatePairs],
+    });
+  }
+
   private handleAttemptFailure(reason: string): void {
     if (this.stopped || this.ctlDC?.readyState === 'open') return;
     this.log(`Lần thử ${this.attempt}/${MAX_ATTEMPTS} thất bại: ${reason}`);
-    if (this.attempt < MAX_ATTEMPTS) {
-      void this.beginAttempt(this.attempt + 1);
-      return;
-    }
-    this.clearTimers();
-    this.state.connectPhase = 'failed';
-    this.state.errorMessage = `Không kết nối trực tiếp được tới ${this.opts.host.name}. Kiểm tra máy đang bật và có Internet.`;
-    this.emitState();
+    void this.captureAttemptSnapshot(reason).then(() => {
+      if (this.stopped || this.ctlDC?.readyState === 'open') return;
+      if (this.attempt < MAX_ATTEMPTS) {
+        void this.beginAttempt(this.attempt + 1);
+        return;
+      }
+      this.clearTimers();
+      this.state.connectPhase = 'failed';
+      const hostUdpBlocked = this.hostIceDiag?.udpBlocked === true;
+      if (hostUdpBlocked) {
+        this.state.errorMessage = `Mạng của máy ${this.opts.host.name} đang chặn kết nối trực tiếp (UDP). MiniRemote cần UDP để kết nối.`;
+      } else {
+        this.state.errorMessage = `Không kết nối trực tiếp được tới ${this.opts.host.name}. Kiểm tra máy đang bật và có Internet.`;
+      }
+      this.emitState();
+    });
   }
 
   private async sendHello(): Promise<void> {
@@ -589,6 +666,26 @@ export class RtcClient {
       case 'ice': {
         const cand = msg.candidate as RTCIceCandidateInit | undefined;
         if (cand) await this.handleRemoteIce(cand);
+        break;
+      }
+      case 'session_error': {
+        const errText = String(msg.error ?? 'Host từ chối hoặc không tạo được phiên.');
+        this.log(`Host báo lỗi phiên: ${errText}`);
+        this.clearTimers();
+        this.state.connectPhase = 'failed';
+        this.state.errorMessage = errText;
+        this.emitState();
+        break;
+      }
+      case 'host_ice_diag': {
+        if (msg.diag && typeof msg.diag === 'object') {
+          this.hostIceDiag = msg.diag as Record<string, unknown>;
+          this.log(`Nhận chẩn đoán ICE từ Host: ${JSON.stringify(this.hostIceDiag)}`);
+          if (this.hostIceDiag.udpBlocked === true && this.state.connectPhase === 'failed') {
+            this.state.errorMessage = `Mạng của máy ${this.opts.host.name} đang chặn kết nối trực tiếp (UDP). MiniRemote cần UDP để kết nối.`;
+            this.emitState();
+          }
+        }
         break;
       }
     }
