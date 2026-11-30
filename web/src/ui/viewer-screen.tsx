@@ -13,9 +13,18 @@ import { FileTransferController } from '../features/transfer-controller';
 import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
 import { attachMobileIme } from '../input/ime';
 import { type SimpleTouch, TouchGestureController, type TouchMode } from '../input/touch';
+import {
+  computeKeyboardLayout,
+  type KeyboardMode,
+  type KeyboardViewportLayout,
+  type ModifierCode,
+  StickyModManager,
+  splitTextToActions,
+} from '../input/virtual-keyboard';
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
 import { ClipboardPanel } from './clipboard-panel';
 import { FilesPanel } from './files-panel';
+import { PcKeyboard } from './pc-keyboard';
 
 interface LatencyStats {
   current: number | null;
@@ -197,7 +206,40 @@ export function ViewerScreen({
     y: 32768,
     visible: false,
   });
+  const [hostCursor, setHostCursor] = useState<{
+    x: number;
+    y: number;
+    vis: boolean;
+    url: string;
+    w: number;
+    h: number;
+    hx: number;
+    hy: number;
+  } | null>(null);
+  const cursorShapeCacheRef = useRef(new Map<string, { url: string; w: number; h: number; hx: number; hy: number }>());
+  const lastLocalPadMoveRef = useRef<number>(0);
   const [imeOpen, setImeOpen] = useState(false);
+  const [kbMode, setKbMode] = useState<KeyboardMode>(() => {
+    try {
+      return localStorage.getItem('miniremote.kbMode.v1') === 'pc' ? 'pc' : 'mobile';
+    } catch {
+      return 'mobile';
+    }
+  });
+  const [kbMenuOpen, setKbMenuOpen] = useState(false);
+  const [pcKbHeight, setPcKbHeight] = useState(0);
+  const [kbViewport, setKbViewport] = useState<KeyboardViewportLayout>(() => {
+    const h = typeof window !== 'undefined' ? window.visualViewport?.height ?? window.innerHeight : 800;
+    const ot = typeof window !== 'undefined' ? window.visualViewport?.offsetTop ?? 0 : 0;
+    const ih = typeof window !== 'undefined' ? window.innerHeight : 800;
+    return computeKeyboardLayout(h, ot, ih, 44);
+  });
+  const imeOpenRef = useRef(imeOpen);
+  imeOpenRef.current = imeOpen;
+  const kbModeRef = useRef(kbMode);
+  kbModeRef.current = kbMode;
+  const pcStickyMgrRef = useRef(new StickyModManager());
+  const [pcMods, setPcMods] = useState(() => pcStickyMgrRef.current.snapshot());
   const [stickyMods, setStickyMods] = useState<Record<string, boolean>>({});
   const stickyModsRef = useRef<Record<string, boolean>>({});
   stickyModsRef.current = stickyMods;
@@ -293,6 +335,47 @@ export function ViewerScreen({
       onFilePush: (files) => {
         if (files.length > 0) {
           setPushedFiles(files);
+        }
+      },
+      onCursorPos: (x, y) => {
+        setHostCursor((prev) =>
+          prev
+            ? { ...prev, x, y }
+            : { x, y, vis: true, url: '', w: 32, h: 32, hx: 0, hy: 0 },
+        );
+        // Reconcile Pad virtual cursor with Host position when user isn't actively dragging (>200ms idle)
+        if (performance.now() - lastLocalPadMoveRef.current > 200) {
+          setVirtualCursor((v) => (v.visible ? { ...v, x, y } : v));
+        }
+      },
+      onCursorShape: (sh) => {
+        if (!sh.vis) {
+          setHostCursor((prev) => (prev ? { ...prev, vis: false } : null));
+          return;
+        }
+        let cached = cursorShapeCacheRef.current.get(sh.id);
+        if (!cached && sh.png) {
+          cached = {
+            url: `data:image/png;base64,${sh.png}`,
+            w: sh.w || 32,
+            h: sh.h || 32,
+            hx: sh.hx || 0,
+            hy: sh.hy || 0,
+          };
+          cursorShapeCacheRef.current.set(sh.id, cached);
+        }
+        if (cached) {
+          const c = cached;
+          setHostCursor((prev) => ({
+            x: prev?.x ?? 32768,
+            y: prev?.y ?? 32768,
+            vis: true,
+            url: c.url,
+            w: c.w,
+            h: c.h,
+            hx: c.hx,
+            hy: c.hy,
+          }));
         }
       },
       onStateChange: (st) => {
@@ -439,6 +522,7 @@ export function ViewerScreen({
   useEffect(() => {
     const ctrl = new TouchGestureController({
       onMove: (normX, normY) => {
+        lastLocalPadMoveRef.current = performance.now();
         setVirtualCursor({ x: normX, y: normY, visible: true });
         rtcRef.current?.sendMouseMove(normX, normY);
       },
@@ -652,12 +736,78 @@ export function ViewerScreen({
     };
   }, []);
 
-  // Mobile hidden textarea IME attachment
+  // Track visualViewport for mobile system keyboard bar positioning & video stage resize
   useEffect(() => {
-    if (!imeOpen || !imeInputRef.current) return;
+    const updateVV = () => {
+      const vv = window.visualViewport;
+      const vvH = vv?.height ?? window.innerHeight;
+      const vvOT = vv?.offsetTop ?? 0;
+      setKbViewport(computeKeyboardLayout(vvH, vvOT, window.innerHeight, 44));
+    };
+    updateVV();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', updateVV);
+    vv?.addEventListener('scroll', updateVV);
+    window.addEventListener('resize', updateVV);
+    return () => {
+      vv?.removeEventListener('resize', updateVV);
+      vv?.removeEventListener('scroll', updateVV);
+      window.removeEventListener('resize', updateVV);
+    };
+  }, []);
+
+  // Auto-switch to PC physical-scancode keyboard when Host enters Winlogon (lock / login screen)
+  const isWinlogonDesktop = (rtcState?.desktopName ?? '').toLowerCase() === 'winlogon';
+  const prevWinlogonRef = useRef(false);
+  useEffect(() => {
+    if (isWinlogonDesktop && !prevWinlogonRef.current && isMobileDevice) {
+      imeInputRef.current?.blur();
+      setKbMode('pc');
+      setImeOpen(true);
+      setKbMenuOpen(false);
+    }
+    prevWinlogonRef.current = isWinlogonDesktop;
+  }, [isWinlogonDesktop]);
+
+  const persistKbMode = (m: KeyboardMode) => {
+    setKbMode(m);
+    try {
+      localStorage.setItem('miniremote.kbMode.v1', m);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Synchronous focus helper for iOS Safari/PWA (must be called directly inside click/tap handler!)
+  const openKeyboardModeSync = (mode: KeyboardMode) => {
+    persistKbMode(mode);
+    setKbMenuOpen(false);
+    setImeOpen(true);
+    if (mode === 'mobile') {
+      imeInputRef.current?.focus({ preventScroll: true });
+    } else {
+      imeInputRef.current?.blur();
+    }
+  };
+
+  const closeKeyboard = () => {
+    setKbMenuOpen(false);
+    setImeOpen(false);
+    imeInputRef.current?.blur();
+    for (const cmd of pcStickyMgrRef.current.releaseAll()) {
+      rtcRef.current?.sendCtl({ t: 'key', code: cmd.code, d: cmd.down });
+    }
+    setPcMods(pcStickyMgrRef.current.snapshot());
+    clearStickyMods();
+  };
+
+  // Always attach mobile IME listener to the persistent in-viewport <textarea>
+  useEffect(() => {
+    if (!imeInputRef.current) return;
     const el = imeInputRef.current;
     const detach = attachMobileIme(el, {
       onText: (text) => {
+        if (!imeOpenRef.current || kbModeRef.current !== 'mobile') return;
         const activeMods = Object.entries(stickyModsRef.current)
           .filter(([, on]) => on)
           .map(([code]) => code);
@@ -669,9 +819,21 @@ export function ViewerScreen({
             return;
           }
         }
-        rtcRef.current?.sendCtl({ t: 'text', s: text });
+        // Send ASCII characters as physical scancodes (with Shift if needed) and non-ASCII as Unicode
+        const actions = splitTextToActions(text);
+        for (const act of actions) {
+          if (act.kind === 'text') {
+            rtcRef.current?.sendCtl({ t: 'text', s: act.text });
+          } else if (act.shift) {
+            rtcRef.current?.sendCtl({ t: 'combo', keys: ['ShiftLeft', act.code] });
+          } else {
+            rtcRef.current?.sendCtl({ t: 'key', code: act.code, d: true });
+            rtcRef.current?.sendCtl({ t: 'key', code: act.code, d: false });
+          }
+        }
       },
       onKey: (code) => {
+        if (!imeOpenRef.current || kbModeRef.current !== 'mobile') return;
         const activeMods = Object.entries(stickyModsRef.current)
           .filter(([, on]) => on)
           .map(([c]) => c);
@@ -684,9 +846,8 @@ export function ViewerScreen({
         }
       },
     });
-    el.focus();
     return () => detach();
-  }, [imeOpen]);
+  }, []);
 
   // Latency measurement loop
   useEffect(() => {
@@ -945,37 +1106,58 @@ export function ViewerScreen({
   const currentQualityOpt = QUALITY_OPTIONS.find((o) => o.id === quality) ?? QUALITY_OPTIONS[0];
 
   let cursorPx: { x: number; y: number } | null = null;
-  if (virtualCursor.visible && stageRef.current && videoElRef.current) {
+  let hostCursorPx: { x: number; y: number } | null = null;
+  if (stageRef.current && videoElRef.current) {
     const rect = stageRef.current.getBoundingClientRect();
-    cursorPx = videoNormToStagePx(
-      virtualCursor.x,
-      virtualCursor.y,
-      rect.width,
-      rect.height,
-      videoElRef.current.videoWidth || rect.width,
-      videoElRef.current.videoHeight || rect.height,
-    );
+    const vw = videoElRef.current.videoWidth || rect.width;
+    const vh = videoElRef.current.videoHeight || rect.height;
+    if (virtualCursor.visible) {
+      cursorPx = videoNormToStagePx(virtualCursor.x, virtualCursor.y, rect.width, rect.height, vw, vh);
+    }
+    if (hostCursor && hostCursor.vis && !isWinlogonDesktop) {
+      // In Pad mode while actively moving, draw cursor at instant local Pad coords; otherwise at Host coords
+      const useLocal = touchMode === 'trackpad' && virtualCursor.visible && performance.now() - lastLocalPadMoveRef.current <= 200;
+      const cx = useLocal ? virtualCursor.x : hostCursor.x;
+      const cy = useLocal ? virtualCursor.y : hostCursor.y;
+      hostCursorPx = videoNormToStagePx(cx, cy, rect.width, rect.height, vw, vh);
+    }
   }
 
   return (
     <div style={styles.root}>
-      {/* Hidden textarea for mobile Vietnamese Telex/VNI IME */}
-      {imeOpen && (
-        <textarea
-          ref={imeInputRef}
-          aria-label="Mobile keyboard input"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellcheck={false}
-          style={styles.hiddenIme}
-        />
-      )}
+      {/* Persistent in-viewport textarea for iOS/Android system keyboard (never display:none, font-size>=16px) */}
+      <textarea
+        ref={imeInputRef}
+        aria-label="Mobile keyboard input"
+        autoCapitalize="off"
+        autoCorrect="off"
+        autoComplete="off"
+        spellcheck={false}
+        inputMode="text"
+        style={styles.hiddenIme}
+        onBlur={(e) => {
+          // Android anti-blur: keep system keyboard open when user taps video/toolbar
+          if (imeOpenRef.current && kbModeRef.current === 'mobile') {
+            (e.currentTarget as HTMLTextAreaElement).focus({ preventScroll: true });
+          }
+        }}
+      />
 
-      {/* Video Stage (supports desktop drag-and-drop file upload) */}
+      {/* Video Stage (shrinks cleanly above open PC or mobile keyboard so video & coords stay accurate) */}
       <div
         ref={stageRef}
-        style={styles.stage}
+        style={{
+          ...styles.stage,
+          ...(imeOpen && kbMode === 'pc' && pcKbHeight > 0
+            ? { bottom: `${pcKbHeight}px` }
+            : imeOpen && kbMode === 'mobile'
+              ? { bottom: 'auto', height: `${kbViewport.stageHeightPx}px` }
+              : {}),
+        }}
         onContextMenu={(e) => e.preventDefault()}
+        onMouseDown={(e) => {
+          if (imeOpen && kbMode === 'mobile') e.preventDefault();
+        }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -986,7 +1168,10 @@ export function ViewerScreen({
           }
         }}
         onPointerMove={onPointerMove}
-        onPointerDown={onPointerDown}
+        onPointerDown={(e) => {
+          if (imeOpen && kbMode === 'mobile') e.preventDefault();
+          onPointerDown(e);
+        }}
         onPointerUp={onPointerUp}
         onWheel={onWheel}
         onTouchStart={onTouchStart}
@@ -1005,8 +1190,22 @@ export function ViewerScreen({
             transformOrigin: '0 0',
           }}
         />
-        {cursorPx && (
-          <div style={{ ...styles.virtualCursor, left: `${cursorPx.x}px`, top: `${cursorPx.y}px` }} />
+        {hostCursorPx && hostCursor?.url ? (
+          <img
+            src={hostCursor.url}
+            alt=""
+            style={{
+              position: 'fixed',
+              left: `${hostCursorPx.x - hostCursor.hx}px`,
+              top: `${hostCursorPx.y - hostCursor.hy}px`,
+              width: `${hostCursor.w}px`,
+              height: `${hostCursor.h}px`,
+              pointerEvents: 'none',
+              zIndex: 26,
+            }}
+          />
+        ) : (
+          cursorPx && <div style={{ ...styles.virtualCursor, left: `${cursorPx.x}px`, top: `${cursorPx.y}px` }} />
         )}
       </div>
 
@@ -1411,9 +1610,20 @@ export function ViewerScreen({
 
               <button
                 type="button"
-                style={{ ...styles.tbBtn, background: imeOpen ? '#0284c7' : '#334155' }}
-                onClick={() => setImeOpen((v) => !v)}
-                title="Bàn phím"
+                style={{ ...styles.tbBtn, background: imeOpen || kbMenuOpen ? '#0284c7' : '#334155' }}
+                onPointerDown={(e) => {
+                  if (imeOpen && kbMode === 'mobile') e.preventDefault();
+                }}
+                onClick={() => {
+                  if (!imeOpen) {
+                    // Direct 1-tap open into remembered mode (or PC mode on Winlogon) — synchronous focus for iOS!
+                    const targetMode: KeyboardMode = isWinlogonDesktop ? 'pc' : kbMode;
+                    openKeyboardModeSync(targetMode);
+                  } else {
+                    setKbMenuOpen((v) => !v);
+                  }
+                }}
+                title="Bàn phím (chạm để mở / đổi chế độ)"
               >
                 ⌨
               </button>
@@ -1481,6 +1691,49 @@ export function ViewerScreen({
                 ✕
               </button>
             </div>
+            {kbMenuOpen && (
+              <div
+                style={{
+                  marginTop: 6,
+                  background: 'rgba(15, 23, 42, 0.96)',
+                  border: '1px solid #334155',
+                  borderRadius: 10,
+                  padding: 6,
+                  display: 'flex',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  justifyContent: 'center',
+                  pointerEvents: 'auto',
+                }}
+                onTouchStart={(e) => e.stopPropagation()}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+              >
+                <button
+                  type="button"
+                  style={{ ...styles.tbBtn, background: kbMode === 'pc' && imeOpen ? '#0284c7' : '#334155' }}
+                  onClick={() => openKeyboardModeSync('pc')}
+                >
+                  🖥️ Bàn phím máy tính
+                </button>
+                <button
+                  type="button"
+                  style={{ ...styles.tbBtn, background: kbMode === 'mobile' && imeOpen ? '#0284c7' : '#334155' }}
+                  onClick={() => openKeyboardModeSync('mobile')}
+                >
+                  📱 Bàn phím điện thoại
+                </button>
+                <button
+                  type="button"
+                  style={{ ...styles.tbBtn, background: '#991b1b' }}
+                  onClick={closeKeyboard}
+                >
+                  Ẩn bàn phím
+                </button>
+              </div>
+            )}
             {isMobileDevice && moreMenuOpen && (
               <div
                 style={{
@@ -1569,41 +1822,112 @@ export function ViewerScreen({
           document.body,
         )}
 
-      {/* Mobile Special Keys Bar */}
-      {imeOpen && (
-        <div style={styles.keyBar}>
-          {STICKY_MODS.map((m) => (
+      {/* Virtual PC Keyboard (Mode 1: physical scancodes) */}
+      {imeOpen &&
+        kbMode === 'pc' &&
+        createPortal(
+          <PcKeyboard
+            mods={pcMods}
+            isWinlogon={isWinlogonDesktop}
+            onToggleModifier={(mod: ModifierCode) => {
+              for (const cmd of pcStickyMgrRef.current.toggleModifier(mod)) {
+                rtcRef.current?.sendCtl({ t: 'key', code: cmd.code, d: cmd.down });
+              }
+              setPcMods(pcStickyMgrRef.current.snapshot());
+            }}
+            onToggleCaps={() => {
+              for (const cmd of pcStickyMgrRef.current.toggleCapsLock()) {
+                rtcRef.current?.sendCtl({ t: 'key', code: cmd.code, d: cmd.down });
+              }
+              setPcMods(pcStickyMgrRef.current.snapshot());
+            }}
+            onPressKey={(code) => {
+              for (const cmd of pcStickyMgrRef.current.pressKey(code)) {
+                rtcRef.current?.sendCtl({ t: 'key', code: cmd.code, d: cmd.down });
+              }
+              setPcMods(pcStickyMgrRef.current.snapshot());
+            }}
+            onSendCombo={(keys) => rtcRef.current?.sendCtl({ t: 'combo', keys })}
+            onSendSas={() => rtcRef.current?.sendCtl({ t: 'sas' })}
+            onSwitchToMobile={() => openKeyboardModeSync('mobile')}
+            onHide={closeKeyboard}
+            onHeightChange={setPcKbHeight}
+          />,
+          document.body,
+        )}
+
+      {/* Mobile Special Keys Bar positioned via visualViewport directly above system keyboard */}
+      {imeOpen &&
+        kbMode === 'mobile' &&
+        createPortal(
+          <div
+            style={{
+              ...styles.keyBar,
+              bottom: 'auto',
+              top: `${kbViewport.barTopPx}px`,
+              zIndex: 1150,
+            }}
+            onTouchStart={(e) => e.stopPropagation()}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+          >
             <button
-              key={m.code}
               type="button"
-              style={{
-                ...styles.keyChip,
-                background: stickyMods[m.code] ? '#2563eb' : '#1e293b',
-                borderColor: stickyMods[m.code] ? '#60a5fa' : '#475569',
-              }}
+              style={{ ...styles.keyChip, borderColor: '#3b82f6', color: '#93c5fd' }}
               onPointerDown={(e) => {
                 e.preventDefault();
-                toggleStickyMod(m.code);
+                openKeyboardModeSync('pc');
               }}
+              title="Chuyển sang Bàn phím máy tính"
             >
-              {m.label}
+              🖥️ PC
             </button>
-          ))}
-          {SPECIAL_KEYS.map((item) => (
+            {STICKY_MODS.map((m) => (
+              <button
+                key={m.code}
+                type="button"
+                style={{
+                  ...styles.keyChip,
+                  background: stickyMods[m.code] ? '#2563eb' : '#1e293b',
+                  borderColor: stickyMods[m.code] ? '#60a5fa' : '#475569',
+                }}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  toggleStickyMod(m.code);
+                }}
+              >
+                {m.label}
+              </button>
+            ))}
+            {SPECIAL_KEYS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                style={styles.keyChip}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  handleSpecialKey(item);
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
             <button
-              key={item.label}
               type="button"
-              style={styles.keyChip}
+              style={{ ...styles.keyChip, background: '#991b1b', borderColor: '#ef4444' }}
               onPointerDown={(e) => {
                 e.preventDefault();
-                handleSpecialKey(item);
+                closeKeyboard();
               }}
+              title="Ẩn bàn phím"
             >
-              {item.label}
+              ⌄
             </button>
-          ))}
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Stats Overlay */}
       {showOverlay && (
@@ -1653,6 +1977,7 @@ export function ViewerScreen({
               · bỏ <strong>{rtcState.hostStats.dropped}</strong> ·{' '}
               <strong>{rtcState.hostStats.encoder}</strong>
               {rtcState.hostStats.encReason ? ` (${rtcState.hostStats.encReason})` : ''}
+              {rtcState.hostStats.estKbps ? ` · BWE ${rtcState.hostStats.estKbps} kbps` : ''}
             </div>
           )}
           {latencyActive && (
@@ -1714,12 +2039,18 @@ const styles: Record<string, Record<string, string | number>> = {
   },
   hiddenIme: {
     position: 'fixed',
-    top: -200,
-    left: 0,
-    width: 1,
-    height: 1,
+    top: 4,
+    left: 4,
+    width: 2,
+    height: 20,
     opacity: 0.01,
     fontSize: 16,
+    border: 'none',
+    outline: 'none',
+    background: 'transparent',
+    color: 'transparent',
+    pointerEvents: 'none',
+    zIndex: 10,
   },
   connectingBanner: {
     position: 'fixed',

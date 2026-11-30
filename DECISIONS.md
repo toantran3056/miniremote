@@ -202,3 +202,14 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 6. **Đồng bộ `fend` giữa 2 DataChannel & E2E Playwright trên Windows (v0.8.3):**
    - Vì chunk truyền trên `file-<id>`/`fget-<id>` còn `fend` truyền trên `ctl` (2 luồng SCTP độc lập), `fend` có thể tới trước các chunk cuối gây `sha256 mismatch`. Đã sửa bằng cách xả `bufferedAmount === 0` ở bên gửi, gửi kèm `bytes` + `chunks` trong `fend`, và bên nhận chờ đủ byte/chunk trước khi băm & đổi tên.
    - **Playwright E2E trên Windows:** bản WebKit của Playwright trên Windows (WinCairo) không biên dịch `RTCPeerConnection`, nên E2E trên WebKit kiểm tra UI + IndexedDB + ghép nối signaling thật còn WebRTC full chạy trên Chromium (Safari WebRTC test thủ công trên iPhone). Khi Chromium chạy xong bước dọn thư mục tạm trên Windows thỉnh thoảng bị kẹt `EPERM`, nên `web/e2e/run-e2e.mjs` cho phép `taskkill /T /F` sau 5 giây kể từ khi mọi test đã báo kết quả (`workers: 1`, tệp lớn nhất `10 MB`, `globalTimeout` 5 phút).
+
+---
+
+## 2026-11-30 — Quyết định Phần A & Phase 9 (Bàn phím 2 chế độ, TWCC+GCC, Con trỏ riêng, Encoder)
+
+1. **Bàn phím 2 chế độ cho di động (`web/src/input/virtual-keyboard.ts`, `web/src/ui/pc-keyboard.tsx`):**
+   - Tách rõ **Bàn phím máy tính** (tự vẽ QWERTY US gửi scancode vật lý, tự động bật ở `Winlogon` để gõ mật khẩu/PIN) và **Bàn phím điện thoại** (dùng `<textarea>` luôn tồn tại trong viewport và gọi `focus()` đồng bộ ngay trong sự kiện chạm để iOS luôn hiện bàn phím hệ thống; chặn `blur` trên Android và định vị thanh phím đặc biệt bằng `visualViewport`).
+2. **Con trỏ chuột riêng ở `Default`, giữ con trỏ trong frame ở `Winlogon`:**
+   - Ở desktop `Default`, Host bỏ vẽ con trỏ vào video và truyền hình dạng PNG+hotspot (cached theo `HCURSOR`) + toạ độ qua kênh `mouse` unordered để giảm độ trễ cảm nhận ở chế độ Pad. Ở `Winlogon`/secure desktop, giữ vẽ con trỏ trong frame để đảm bảo không bao giờ mất con trỏ trên màn hình đăng nhập/UAC.
+3. **Giữ OpenH264 (4-slice) làm lựa chọn mặc định khi thắng benchmark trước MF HW:**
+   - Đo thực tế trên máy dev cho thấy OpenH264 (4-slice, QP `[20..40]`) mã hoá 720p60 chỉ mất `1.01–1.37 ms` (so với `13.89–14.16 ms` của Intel QSV MFT) và bitrate thấp hơn 2–10×, với heap chỉ `9.7–15.0 MB`. Tiếp tục dùng cơ chế benchmark-cache để chọn encoder nhanh nhất theo từng máy.

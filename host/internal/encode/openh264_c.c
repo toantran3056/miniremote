@@ -55,8 +55,10 @@ mr_h264_enc* mr_h264_open(const char* dll_path, int w, int h, int fps, int bitra
     param.iPicWidth                  = w;
     param.iPicHeight                 = h;
     param.iTargetBitrate             = bitrate_bps;
-    param.iMaxBitrate                = (int)(bitrate_bps * 1.2);
+    param.iMaxBitrate                = (int)(bitrate_bps * 1.25);
     param.iRCMode                    = RC_BITRATE_MODE;
+    param.iMinQp                     = 20;
+    param.iMaxQp                     = 40;
     param.fMaxFrameRate              = (float)fps;
     param.iSpatialLayerNum           = 1;
     param.iTemporalLayerNum          = 1;

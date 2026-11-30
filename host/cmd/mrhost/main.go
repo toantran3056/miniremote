@@ -35,7 +35,7 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-const appVersion = "0.8.4-dev"
+const appVersion = "0.9.0-dev"
 
 func main() {
 	capture.EnablePerMonitorDPIAwareness()
@@ -928,6 +928,11 @@ func runConsole(args []string) {
 								streamer.ForceKeyframe()
 							}
 						},
+						OnBitrateEstimate: func(bps int) {
+							if streamer != nil {
+								streamer.SetEstimatedBitrate(bps)
+							}
+						},
 						OnLatencyMarker: func(ts uint32) {
 							if streamer != nil {
 								streamer.SetLatencyMarker(ts)
@@ -995,6 +1000,18 @@ func runConsole(args []string) {
 				}
 
 				if streamer != nil {
+					streamer.SetCursorCallbacks(
+						func(x, y uint16) {
+							if sess != nil {
+								sess.SendCursorPos(x, y)
+							}
+						},
+						func(sh capture.CursorShape) {
+							if sess != nil {
+								sess.SendCursorShape(sh)
+							}
+						},
+					)
 					if err := sess.AttachVideoTrack(streamer.Track); err != nil {
 						logger.Error("attach video track failed", "err", err)
 					} else {

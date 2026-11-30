@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
+	"miniremote/host/internal/capture"
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
@@ -496,6 +498,9 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 						OnPLI: func() {
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "request_keyframe"})
 						},
+						OnBitrateEstimate: func(bps int) {
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "set_bwe", BitrateBPS: bps})
+						},
 						OnLatencyMarker: func(ts uint32) {
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "latency_marker", MarkerTS: ts})
 						},
@@ -957,6 +962,27 @@ func (r *serviceRuntime) readAgentLoop(fc *ipc.FrameConn) {
 				r.sessMu.Lock()
 				for _, s := range r.sessions {
 					s.SendClipboard(cp.Text)
+				}
+				r.sessMu.Unlock()
+			}
+
+		case ipc.MsgCursorPos:
+			if len(payload) >= 4 {
+				x := binary.BigEndian.Uint16(payload[0:2])
+				y := binary.BigEndian.Uint16(payload[2:4])
+				r.sessMu.Lock()
+				for _, s := range r.sessions {
+					s.SendCursorPos(x, y)
+				}
+				r.sessMu.Unlock()
+			}
+
+		case ipc.MsgCursorShape:
+			var sh capture.CursorShape
+			if json.Unmarshal(payload, &sh) == nil {
+				r.sessMu.Lock()
+				for _, s := range r.sessions {
+					s.SendCursorShape(sh)
 				}
 				r.sessMu.Unlock()
 			}

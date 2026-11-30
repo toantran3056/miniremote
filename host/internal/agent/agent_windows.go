@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"miniremote/host/internal/capture"
 	"miniremote/host/internal/clipboard"
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/encode"
@@ -137,6 +139,17 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 				logger.Debug("send video frame over pipe failed", "err", err)
 			}
 		})
+		st.SetCursorCallbacks(
+			func(x, y uint16) {
+				var buf [4]byte
+				binary.BigEndian.PutUint16(buf[0:2], x)
+				binary.BigEndian.PutUint16(buf[2:4], y)
+				_ = fc.Send(ipc.MsgCursorPos, buf[:])
+			},
+			func(sh capture.CursorShape) {
+				_ = fc.SendJSON(ipc.MsgCursorShape, sh)
+			},
+		)
 		st.EnableDesktopFollowing(func(name string, switching bool) {
 			_ = fc.SendJSON(ipc.MsgDesktop, ipc.DesktopStatePayload{
 				Name:      name,
@@ -199,6 +212,13 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 				streamMu.Unlock()
 				if st != nil {
 					st.SetQualityPreset(ctrl.Preset)
+				}
+			case "set_bwe":
+				streamMu.Lock()
+				st := streamer
+				streamMu.Unlock()
+				if st != nil && ctrl.BitrateBPS > 0 {
+					st.SetEstimatedBitrate(ctrl.BitrateBPS)
 				}
 			case "request_keyframe":
 				streamMu.Lock()

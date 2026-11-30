@@ -171,3 +171,24 @@
   - **Gửi file từ Windows bằng chuột phải (`mrhost.exe sendto`):** `install` và `update` tự tạo lối tắt `"MiniRemote (gửi tới điện thoại).lnk"` trong `shell:sendto`; gửi qua tray pipe → Service đẩy `{t:"fpush"}` lên Controller → hiện thẻ `"Máy tính gửi <tên> (X MB)"` với nút **Nhận** / **Bỏ qua** (nếu chưa có thiết bị kết nối, hiện hộp thoại Windows `"Chưa có thiết bị nào đang kết nối"`).
   - **Clipboard iPhone → máy tính:** lắng nghe `visibilitychange` + `pageshow` + `focus`, chỉ gọi `readText()` đồng bộ trong `pointerup`/`click` (bỏ `touchend` để tránh mất cờ trước khi `click` chạy trên iOS), hiện toast `"Đã gửi clipboard sang máy tính"`; ẩn nút Dán trên Windows và đưa vào menu `⋯` trên điện thoại.
   - **Test E2E trình duyệt thật (`npm run e2e`):** **PASS** trên cả Chromium (ghép nối signaling thật, WebRTC P2P thật, `ls`, upload + download đủ 10 kích thước biên `0 B`..`10 MB` kiểm tra SHA-256 2 chiều, clipboard) và WebKit (UI + IndexedDB + ghép nối signaling thật). *Lưu ý:* bản Playwright WebKit trên Windows (WinCairo) không biên dịch `RTCPeerConnection`, nên luồng WebRTC/truyền tệp trên Safari cần kiểm tra thủ công trên iPhone thật.
+
+## Phần A (Bàn phím 2 chế độ) & Phase 9 — Tối ưu hiệu năng, BWE, Con trỏ chuột riêng (v0.9.0, chờ test thủ công)
+- **Phần A — Bàn phím 2 chế độ (`web/src/input/virtual-keyboard.ts`, `web/src/ui/pc-keyboard.tsx`, `web/src/ui/viewer-screen.tsx`):**
+  - **Chế độ 1 — Bàn phím máy tính:** bàn phím ảo QWERTY US đầy đủ gửi scancode vật lý (`Key*`, `Digit*`, ký hiệu, `Esc`, `F1–F12`, `Ins/Del/Home/End/PgUp/PgDn/PrtSc`, `Ctrl+Alt+Del`, `Ctrl+Shift+Esc`), phím dính 3 trạng thái (`off → oneshot → locked → off`) cho `Shift`/`Ctrl`/`Alt`/`Win`, đồng bộ `CapsLock`, phản hồi rung `navigator.vibrate`, co vùng video phía trên; tự động bật khi Host ở `Winlogon` kèm gợi ý `"🔒 Dùng bàn phím này để gõ mật khẩu"`.
+  - **Chế độ 2 — Bàn phím điện thoại:** sửa lỗi không hiện bàn phím iOS (đặt `<textarea>` luôn có sẵn trong DOM và nằm trong viewport, `opacity: 0.01`, `font-size: 16px`, gọi `focus()` đồng bộ ngay trong handler chạm nút `⌨` / chọn menu); chống tự ẩn bàn phím Android (`preventDefault` trên `pointerdown`/`mousedown` + tự `focus` lại khi `onBlur`); dùng `visualViewport` đặt thanh phím `Ctrl/Alt/...` ngay phía trên bàn phím hệ thống; tách ký tự ASCII gửi scancode (kèm Shift) và chỉ gửi `KEYEVENTF_UNICODE` cho tiếng Việt có dấu / emoji.
+  - Unit test: `virtual-keyboard.test.ts` (4/4 PASS) + E2E Chromium mô phỏng Pixel (`412×915`) kiểm tra không mất focus khi chạm vùng video và chuyển sang Bàn phím máy tính.
+- **Phase 9 — Đo đạc trước/sau & Tối ưu (v0.9.0):**
+  - **Bảng đo benchmark pipeline Host (`TestPhase9PipelineBench` trên máy dev):**
+
+| Tình huống | Encoder | `conv` (ms) | `enc` (ms) | Max FPS | Bitrate (kbps) | Allocs/frame | Heap (MB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Văn phòng 720p60 | OpenH264 (SW, 4-slice, QP 20–40) | 1.91 | 1.01 | 342.8 | 1624 | 3 | 11.0 |
+| Văn phòng 720p60 | Intel QSV MF (HW) | 1.91 | 13.89 | 63.3 | 3556 | — | — |
+| Video 720p60 | OpenH264 (SW, 4-slice, QP 20–40) | 1.88 | 1.37 | 307.7 | 1861 | 3 | 9.7 |
+| Video 720p60 | Intel QSV MF (HW) | 1.88 | 14.16 | 62.3 | 4067 | — | — |
+| Nét 1080p30 | OpenH264 (SW, 4-slice, QP 20–40) | 2.60 | 0.79 | 294.8 | 687 | 3 | 15.0 |
+| Nét 1080p30 | Intel QSV MF (HW) | 2.60 | 13.85 | 60.8 | 6881 | — | — |
+
+  - **B2 — Bitrate thích ứng TWCC + GCC:** bật `pion/interceptor` (`cc` + `gcc` + `twcc`) trong `peer.NewAPIWithOptions`, nối ước lượng băng thông (`OnBitrateEstimate` / IPC `set_bwe`) vào `VideoStreamer.SetEstimatedBitrate` (preset là trần; khi mạng kém giảm bitrate trước → rồi FPS → rồi độ phân giải); hiển thị `BWE X kbps` trên overlay.
+  - **B3 — Con trỏ chuột riêng (`host/internal/capture/cursor_windows.go`):** không vẽ con trỏ vào video ở desktop `Default` (vẫn giữ con trỏ vẽ trong frame ở `Winlogon` để màn hình khoá/đăng nhập luôn thấy con trỏ); gửi hình con trỏ PNG + hotspot cached theo ID qua `ctl` (`{t:"cur"}`) và toạ độ qua kênh `mouse` unordered (`[2][x][y]`); ở chế độ Pad vẽ con trỏ tức thì theo tay rồi khớp lại với vị trí từ Host.
+  - **B4–B6 — Độ trễ & Tài nguyên:** giảm `grabTimeout` xuống `4 ms` ở ≥45fps để đạt 60fps thật; giới hạn QP `[20..40]` giữ IDR nhỏ; benchmark xác nhận OpenH264 vượt trội Intel QSV trên máy dev (1.0–1.4 ms vs ~14 ms) nên giữ mặc định qua benchmark cache; thêm [tools/soak-test.ps1](tools/soak-test.ps1) để chạy giám sát RAM/CPU 2 giờ (`working set < 150 MB`).

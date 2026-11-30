@@ -15,9 +15,14 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/cc"
+	"github.com/pion/interceptor/pkg/gcc"
+	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
+	"miniremote/host/internal/capture"
 	"miniremote/host/internal/config"
 	"miniremote/host/internal/files"
 	"miniremote/host/internal/input"
@@ -36,12 +41,44 @@ func NewAPI(cfg *config.Config) *webrtc.API {
 	return NewAPIWithOptions(cfg, nil, "", true)
 }
 
+// Global BWE listener registry so TWCC+GCC target bitrate updates can be routed to active sessions.
+var (
+	bweSubMu  sync.RWMutex
+	bweSubFns = map[uint64]func(bps int){}
+	bweNextID atomic.Uint64
+)
+
+func subscribeBWE(fn func(bps int)) func() {
+	id := bweNextID.Add(1)
+	bweSubMu.Lock()
+	bweSubFns[id] = fn
+	bweSubMu.Unlock()
+	return func() {
+		bweSubMu.Lock()
+		delete(bweSubFns, id)
+		bweSubMu.Unlock()
+	}
+}
+
+func notifyBWE(bps int) {
+	bweSubMu.RLock()
+	fns := make([]func(int), 0, len(bweSubFns))
+	for _, fn := range bweSubFns {
+		fns = append(fns, fn)
+	}
+	bweSubMu.RUnlock()
+	for _, fn := range fns {
+		fn(bps)
+	}
+}
+
 // NewAPIWithOptions creates a Pion WebRTC API configured with:
 // - mDNS query & gather (for Chrome .local LAN candidates)
 // - UDP4 + UDP6 enabled
 // - Virtual network interface filter from config
 // - Optional fixed UDP port ICEUDPMux and UPnP/NAT-PMP mapped public IP (srflx)
 // - H.264 Constrained Baseline (profile-level-id=42e01f) codec registration
+// - TWCC + GCC send-side bandwidth estimation (pion/interceptor)
 func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP string, registerH264 bool) *webrtc.API {
 	var se webrtc.SettingEngine
 	// QueryOnly: still resolves browser .local mDNS candidates, while advertising Host's real LAN IPv4
@@ -70,7 +107,27 @@ func NewAPIWithOptions(cfg *config.Config, udpMux ice.UDPMux, mappedPublicIP str
 			RTPCodecCapability: H264CodecCapability,
 			PayloadType:        102,
 		}, webrtc.RTPCodecTypeVideo)
-		opts = append(opts, webrtc.WithMediaEngine(me))
+
+		ir := &interceptor.Registry{}
+		if bweFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
+			return gcc.NewSendSideBWE(
+				gcc.SendSideBWEInitialBitrate(2_000_000),
+				gcc.SendSideBWEMinBitrate(300_000),
+				gcc.SendSideBWEMaxBitrate(8_000_000),
+			)
+		}); err == nil {
+			bweFactory.OnNewPeerConnection(func(_ string, est cc.BandwidthEstimator) {
+				est.OnTargetBitrateChange(func(bps int) {
+					notifyBWE(bps)
+				})
+			})
+			ir.Add(bweFactory)
+			if twccFactory, tErr := twcc.NewHeaderExtensionInterceptor(); tErr == nil {
+				ir.Add(twccFactory)
+			}
+		}
+		_ = webrtc.RegisterDefaultInterceptors(me, ir)
+		opts = append(opts, webrtc.WithMediaEngine(me), webrtc.WithInterceptorRegistry(ir))
 	}
 	return webrtc.NewAPI(opts...)
 }
@@ -80,8 +137,9 @@ type Callbacks struct {
 	SendAnswer      func(sessionID, sdp string) error
 	SendCandidate   func(sessionID string, cand webrtc.ICECandidateInit) error
 	OnConnected     func(sessionID, peerPub, connType string)
-	OnPLI           func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
-	OnLatencyMarker func(ts uint32)
+	OnPLI                 func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
+	OnBitrateEstimate     func(bps int)
+	OnLatencyMarker       func(ts uint32)
 	OnQuality       func(preset string)
 	OnInvite        func(peerPub string) (code string, exp int64, qrSvg string, err error)
 	OnPeersList     func() []config.TrustedPeer
@@ -141,6 +199,7 @@ type Session struct {
 	videoUnderTarget atomic.Bool
 
 	stopStats chan struct{}
+	unsubBWE  func()
 }
 
 // NewSession creates a new Pion PeerConnection as Answerer for the given sessionID.
@@ -185,6 +244,13 @@ func NewSession(
 	}
 
 	s.wireHandlers()
+	if cb.OnBitrateEstimate != nil {
+		s.unsubBWE = subscribeBWE(func(bps int) {
+			if !s.closed.Load() {
+				cb.OnBitrateEstimate(bps)
+			}
+		})
+	}
 	go s.statsLoop()
 	return s, nil
 }
@@ -782,6 +848,9 @@ func (s *Session) Close() {
 		s.inputCtrl.ReleaseAll()
 	}
 	s.abortAllFileTransfers()
+	if s.unsubBWE != nil {
+		s.unsubBWE()
+	}
 	close(s.stopStats)
 	_ = s.pc.Close()
 	if s.cb.OnClosed != nil {
@@ -873,6 +942,36 @@ func (s *Session) SendHostStats(st HostPipelineStats) {
 		"width":     st.Width,
 		"height":    st.Height,
 		"desktop":   st.Desktop,
+		"estKbps":   st.EstBitrateKbps,
+	})
+}
+
+// SendCursorPos sends normalized Host cursor position (0..65535) over the unordered `mouse` DataChannel.
+func (s *Session) SendCursorPos(x, y uint16) {
+	s.mu.Lock()
+	dc := s.mouseDC
+	s.mu.Unlock()
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	var pkt [5]byte
+	pkt[0] = 2
+	binary.BigEndian.PutUint16(pkt[1:3], x)
+	binary.BigEndian.PutUint16(pkt[3:5], y)
+	_ = dc.Send(pkt[:])
+}
+
+// SendCursorShape sends a cached cursor bitmap+hotspot over the `ctl` DataChannel when cursor shape changes.
+func (s *Session) SendCursorShape(sh capture.CursorShape) {
+	s.sendCtlJSON(map[string]any{
+		"t":   "cur",
+		"id":  sh.ID,
+		"vis": sh.Visible,
+		"w":   sh.Width,
+		"h":   sh.Height,
+		"hx":  sh.HotX,
+		"hy":  sh.HotY,
+		"png": sh.PNG,
 	})
 }
 

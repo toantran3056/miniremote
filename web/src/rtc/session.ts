@@ -41,6 +41,7 @@ export interface HostPipelineStats {
   width: number;
   height: number;
   desktop?: string;
+  estKbps?: number;
 }
 
 export interface RemoteTrustedPeer {
@@ -110,6 +111,8 @@ export interface RtcClientOptions {
   onLsResult?: (res: { reqId: string; path: string; entries?: unknown[]; error?: string }) => void;
   onFileControl?: (msg: Record<string, unknown>) => void;
   onFilePush?: (files: Array<{ name: string; path: string; size: number; isDir: boolean; modTime: number }>) => void;
+  onCursorPos?: (x: number, y: number) => void;
+  onCursorShape?: (shape: { id: string; vis: boolean; w: number; h: number; hx: number; hy: number; png?: string }) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -667,6 +670,7 @@ export class RtcClient {
     ctl.onmessage = (ev) => this.handleCtlMessage(ev.data);
 
     const mouse = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
+    mouse.binaryType = 'arraybuffer';
     this.mouseDC = mouse;
     mouse.onopen = () => {
       this.state.mouseState = 'open';
@@ -675,6 +679,14 @@ export class RtcClient {
     mouse.onclose = () => {
       this.state.mouseState = 'closed';
       this.emitState();
+    };
+    mouse.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 5) {
+        const v = new DataView(ev.data);
+        if (v.getUint8(0) === 2) {
+          this.opts.onCursorPos?.(v.getUint16(1, false), v.getUint16(3, false));
+        }
+      }
     };
 
     const offer = await pc.createOffer();
@@ -843,6 +855,7 @@ export class RtcClient {
           width: Number(msg.width ?? 0),
           height: Number(msg.height ?? 0),
           desktop: msg.desktop ? String(msg.desktop) : undefined,
+          estKbps: msg.estKbps ? Number(msg.estKbps) : undefined,
         };
         if (msg.desktop) {
           this.state.desktopName = String(msg.desktop);
@@ -903,6 +916,17 @@ export class RtcClient {
             msg.files as Array<{ name: string; path: string; size: number; isDir: boolean; modTime: number }>,
           );
         }
+        break;
+      case 'cur':
+        this.opts.onCursorShape?.({
+          id: String(msg.id ?? ''),
+          vis: Boolean(msg.vis),
+          w: Number(msg.w ?? 32),
+          h: Number(msg.h ?? 32),
+          hx: Number(msg.hx ?? 0),
+          hy: Number(msg.hy ?? 0),
+          png: typeof msg.png === 'string' && msg.png ? msg.png : undefined,
+        });
         break;
       case 'bw_up_ready':
         this.bwUpReadyResolve?.();

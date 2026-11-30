@@ -95,9 +95,10 @@ type HostPipelineStats struct {
 	Backend   string  `json:"backend"`
 	Encoder   string  `json:"encoder"`
 	EncReason string  `json:"encReason,omitempty"`
-	Width     int     `json:"width"`
-	Height    int     `json:"height"`
-	Desktop   string  `json:"desktop,omitempty"`
+	Width          int     `json:"width"`
+	Height         int     `json:"height"`
+	Desktop        string  `json:"desktop,omitempty"`
+	EstBitrateKbps int     `json:"estKbps,omitempty"`
 }
 
 // VideoStreamer runs capture and encode on 2 separate goroutines connected by a
@@ -107,6 +108,8 @@ type VideoStreamer struct {
 	onStats         func(HostPipelineStats)
 	onEncoderChoice func(encode.EncoderChoice)
 	onFrame         func(captureTime time.Time, isKey bool, annexB []byte)
+	onCursorPos     func(x, y uint16)
+	onCursorShape   func(sh capture.CursorShape)
 	followDesktop   bool
 	onDesktopChange func(name string, switching bool)
 	encChoice       encode.EncoderChoice
@@ -121,6 +124,7 @@ type VideoStreamer struct {
 	markerActive  bool
 	markerTS      uint32
 	capTargetFPS  atomic.Int32
+	estBitrateBPS atomic.Int64 // TWCC+GCC estimated bandwidth (bps); 0 = not yet reported
 
 	// Single-slot latest-frame-wins handoff between capture and encode
 	slotMu         sync.Mutex
@@ -193,6 +197,13 @@ func (vs *VideoStreamer) EnableDesktopFollowing(onChange func(name string, switc
 	vs.onDesktopChange = onChange
 }
 
+// SetCursorCallbacks enables separate mouse cursor transmission (B3):
+// omits baking cursor into video on the Default desktop and emits position/shape updates instead.
+func (vs *VideoStreamer) SetCursorCallbacks(onPos func(x, y uint16), onShape func(sh capture.CursorShape)) {
+	vs.onCursorPos = onPos
+	vs.onCursorShape = onShape
+}
+
 // Start launches the capture goroutine and encode goroutine.
 func (vs *VideoStreamer) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
@@ -261,6 +272,18 @@ func (vs *VideoStreamer) ForceKeyframe() {
 	vs.ctrlMu.Unlock()
 }
 
+// SetEstimatedBitrate updates the TWCC+GCC send-side bandwidth estimate (bps).
+// Preset remains the ceiling; when BWE drops, encoder bitrate adapts first, then FPS, then resolution.
+func (vs *VideoStreamer) SetEstimatedBitrate(bps int) {
+	if bps < 300_000 {
+		bps = 300_000
+	}
+	if bps > 12_000_000 {
+		bps = 12_000_000
+	}
+	vs.estBitrateBPS.Store(int64(bps))
+}
+
 func (vs *VideoStreamer) SetLatencyMarker(ts uint32) {
 	vs.ctrlMu.Lock()
 	vs.markerActive = ts != 0
@@ -315,6 +338,7 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 	lastDesktopCheck := time.Now()
 	hasCapturedOnce := false
 	consecErrors := 0
+	cursorTracker := capture.NewCursorTracker()
 
 	rebindDesktop := func(forceReopen bool) {
 		if !vs.followDesktop {
@@ -394,12 +418,24 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 			}
 		}
 
-		grabTimeout := 16
+		// B3: Poll cursor position/shape separately on Default desktop (keep baked cursor on Winlogon/secure desktop)
+		separateCursor := vs.onCursorPos != nil && curDesktop == "Default"
+		if vs.onCursorPos != nil {
+			posChg, cx, cy, shpChg, sh := cursorTracker.Poll()
+			if shpChg && vs.onCursorShape != nil {
+				vs.onCursorShape(sh)
+			}
+			if posChg {
+				vs.onCursorPos(cx, cy)
+			}
+		}
+
+		grabTimeout := 12
 		if fps >= 45 {
-			grabTimeout = 8
+			grabTimeout = 4
 		}
 		t0 := time.Now()
-		bgra, w, h, changed, err := capInst.Grab(grabTimeout, true, forceGrab)
+		bgra, w, h, changed, err := capInst.Grab(grabTimeout, !separateCursor, forceGrab)
 		capDur := time.Since(t0)
 		if err != nil {
 			consecErrors++
@@ -456,10 +492,14 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 
 func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 	var (
-		enc         encode.Encoder
-		encName     = "none"
-		encW, encH  int
-		pool        encode.I420Pool
+		enc             encode.Encoder
+		encName         = "none"
+		encW, encH      int
+		pool            encode.I420Pool
+		appliedBitrate  int
+		lowBweSec       int
+		highBweSec      int
+		lastBitrateSet  time.Time
 		workBGRA    []byte
 		ptsBase     = time.Now()
 		prevCapTime time.Time
@@ -556,22 +596,77 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 				}
 			}
 
+			// Adaptive bitrate (TWCC+GCC) + FPS + resolution degradation ladder:
+			// Preset is the ceiling; when network degrades -> reduce bitrate first, then FPS, then resolution.
+			estBps := int(vs.estBitrateBPS.Load())
+			if enc != nil && estBps > 0 {
+				targetBps := int(float64(estBps) * 0.85)
+				if targetBps > preset.BitrateBPS {
+					targetBps = preset.BitrateBPS
+				}
+				if targetBps < 300_000 {
+					targetBps = 300_000
+				}
+				diff := targetBps - appliedBitrate
+				if diff < 0 {
+					diff = -diff
+				}
+				if appliedBitrate == 0 || (time.Since(lastBitrateSet) >= 500*time.Millisecond && diff*10 >= appliedBitrate) {
+					if err := enc.SetBitrate(targetBps); err == nil {
+						appliedBitrate = targetBps
+						lastBitrateSet = time.Now()
+					}
+				}
+				if targetBps < 700_000 {
+					lowBweSec++
+					highBweSec = 0
+					if lowBweSec >= 2 {
+						cur := int(vs.capTargetFPS.Load())
+						if cur > 15 {
+							nextFPS := cur / 2
+							if nextFPS < 15 {
+								nextFPS = 15
+							}
+							vs.capTargetFPS.Store(int32(nextFPS))
+						} else if targetBps < 450_000 && lowBweSec >= 3 && ladderIdx < len(resLadder)-1 {
+							ladderIdx++
+							lowBweSec = 0
+						}
+					}
+				} else if targetBps > 1_200_000 {
+					highBweSec++
+					lowBweSec = 0
+					if highBweSec >= 4 {
+						highBweSec = 0
+						if int(vs.capTargetFPS.Load()) < preset.FPS {
+							vs.capTargetFPS.Store(int32(preset.FPS))
+						} else if ladderIdx > 0 {
+							ladderIdx--
+						}
+					}
+				} else {
+					lowBweSec = 0
+					highBweSec = 0
+				}
+			}
+
 			if vs.onStats != nil {
 				vs.onStats(HostPipelineStats{
-					CapMs:     round1(avgCap),
-					ConvMs:    round1(avgConv),
-					EncMs:     round1(avgEnc),
-					WriteMs:   round1(avgWrite),
-					AvgBytes:  avgBytes,
-					CapFPS:    capC,
-					EncFPS:    encC,
-					Dropped:   drops,
-					Backend:   capBackend,
-					Encoder:   encName,
-					EncReason: vs.encChoice.Reason,
-					Width:     encW,
-					Height:    encH,
-					Desktop:   deskName,
+					CapMs:          round1(avgCap),
+					ConvMs:         round1(avgConv),
+					EncMs:          round1(avgEnc),
+					WriteMs:        round1(avgWrite),
+					AvgBytes:       avgBytes,
+					CapFPS:         capC,
+					EncFPS:         encC,
+					Dropped:        drops,
+					Backend:        capBackend,
+					Encoder:        encName,
+					EncReason:      vs.encChoice.Reason,
+					Width:          encW,
+					Height:         encH,
+					Desktop:        deskName,
+					EstBitrateKbps: estBps / 1000,
 				})
 			}
 

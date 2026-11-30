@@ -2,7 +2,7 @@ import { DEFAULT_MQTT_BROKERS, DEFAULT_NOSTR_RELAYS } from '../signal/defaults';
 import type { Lang } from './i18n';
 import { isQualityPreset, type QualityPreset } from './quality';
 
-export const APP_VERSION = '0.8.4';
+export const APP_VERSION = '0.9.0';
 
 export type DefaultTouchPref = 'auto' | 'trackpad' | 'direct';
 

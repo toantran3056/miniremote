@@ -21,9 +21,11 @@ const (
 	MsgClipboard  byte = 4
 	MsgInput      byte = 5
 	MsgControl    byte = 6
-	MsgTrayReq    byte = 7
-	MsgTrayResp   byte = 8
-	MsgTrayEvent  byte = 9
+	MsgTrayReq     byte = 7
+	MsgTrayResp    byte = 8
+	MsgTrayEvent   byte = 9
+	MsgCursorPos   byte = 10
+	MsgCursorShape byte = 11
 )
 
 var (
@@ -50,13 +52,14 @@ type InputPayload struct {
 
 // ControlPayload carries control commands between service and agent.
 type ControlPayload struct {
-	Cmd      string `json:"cmd"` // "set_active", "set_preset", "request_keyframe", "latency_marker", "selftest_clipboard", "selftest_clipboard_res", "ping", "pong", "shutdown"
-	Active   bool   `json:"active,omitempty"`
-	Preset   string `json:"preset,omitempty"`
-	MarkerTS uint32 `json:"marker_ts,omitempty"`
-	Text     string `json:"text,omitempty"`
-	OK       bool   `json:"ok,omitempty"`
-	Error    string `json:"err,omitempty"`
+	Cmd        string `json:"cmd"` // "set_active", "set_preset", "set_bwe", "request_keyframe", "latency_marker", "selftest_clipboard", "selftest_clipboard_res", "ping", "pong", "shutdown"
+	Active     bool   `json:"active,omitempty"`
+	Preset     string `json:"preset,omitempty"`
+	BitrateBPS int    `json:"bitrate_bps,omitempty"`
+	MarkerTS   uint32 `json:"marker_ts,omitempty"`
+	Text       string `json:"text,omitempty"`
+	OK         bool   `json:"ok,omitempty"`
+	Error      string `json:"err,omitempty"`
 }
 
 // TrayRequest is sent from `mrhost.exe tray`, `selftest`, or `sendto` to `mrhost.exe service`.

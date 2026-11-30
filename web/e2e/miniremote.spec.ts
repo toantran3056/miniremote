@@ -294,15 +294,28 @@ test.describe('MiniRemote Real-Browser E2E', () => {
     // Close Files panel
     await page.getByRole('button', { name: '✕' }).first().click();
 
-    // 5. Clipboard 2-way test in Chromium
+    // 5. Clipboard 2-way test + Mobile keyboard anti-blur check in Chromium
     if (browserName === 'chromium') {
       const testClip = `MiniRemote E2E tiếng Việt ${Date.now()}`;
       await page.evaluate(async (txt) => {
         await navigator.clipboard.writeText(txt);
         window.dispatchEvent(new Event('focus'));
       }, testClip);
-      // Give 1.5s for focus/poll sync to reach Host clipboard
       await page.waitForTimeout(1500);
+
+      // Emulate Pixel mobile viewport and verify mobile keyboard stays focused when tapping video stage
+      await page.setViewportSize({ width: 412, height: 915 });
+      await page.getByTitle(/Bàn phím/i).click();
+      const imeBox = page.getByLabel('Mobile keyboard input');
+      await expect(imeBox).toBeFocused();
+      // Tap center of video stage — must NOT blur the mobile IME textarea (Android anti-blur)
+      await page.mouse.click(206, 300);
+      await expect(imeBox).toBeFocused();
+      // Switch to PC virtual keyboard and verify physical keys render
+      await page.getByTitle('Chuyển sang Bàn phím máy tính').click();
+      await expect(page.getByRole('button', { name: 'Enter', exact: true })).toBeVisible();
+      await page.getByTitle('Ẩn bàn phím').click();
+      console.log(`[e2e:${browserName}] mobile keyboard anti-blur & PC virtual keyboard verified!`);
     }
 
     // Unmount ViewerScreen first so all OPFS File references are released, then clean OPFS

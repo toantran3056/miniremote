@@ -52,6 +52,11 @@ Có 3 cách truyền tệp trực tiếp P2P giữa máy Windows và điện tho
 2. **Lấy từ máy:** bấm `📁` → tab **Lấy từ máy** → chọn thư mục (**Màn hình nền**, **Tải về**, **Tài liệu**, **Ảnh**, **Video**, hoặc các ổ đĩa) → chọn 1 hoặc nhiều tệp → bấm **Tải về điện thoại** (trên iPhone tải xong bấm **💾 Lưu** để lưu vào Tệp hoặc Ảnh).
 3. **Chuột phải trên Windows → Send to → MiniRemote:** khi đang điều khiển máy Windows, chuột phải 1 hoặc nhiều tệp trên máy tính → chọn **Send to** → **MiniRemote (gửi tới điện thoại)** → trên điện thoại hiện thẻ thông báo để bấm **Nhận** và **Lưu**.
 
+## Bàn phím trên điện thoại
+Nhấn biểu tượng `⌨` trên thanh lệnh để mở bàn phím (nhớ lựa chọn gần nhất; nhấn lại `⌨` để đổi chế độ hoặc ẩn):
+- **Bàn phím máy tính:** bàn phím QWERTY US đầy đủ gửi phím vật lý (scancode), tự động bật khi máy Windows ở màn hình khoá/đăng nhập để gõ mật khẩu, phím tắt `Ctrl`/`Alt`/`Win`/`F1–F12`/`Ctrl+Alt+Del`.
+- **Bàn phím điện thoại:** dùng bàn phím hệ thống iOS/Android để gõ tiếng Việt (Telex/VNI) kèm thanh phím `Ctrl/Alt/...` nằm ngay phía trên bàn phím.
+
 ## Cài app điều khiển (PWA)
 Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:
 - **iPhone / iPad (Safari):** nhấn nút **Chia sẻ** (`↑`) ở thanh dưới → chọn **Thêm vào Màn hình chính** (*Add to Home Screen*) → nhấn **Thêm**. *(Lưu ý: iOS tách riêng dữ liệu của app ngoài Màn hình chính với Safari; lần đầu mở app hãy quét lại mã ghép nối 1 lần bằng `mrhost.exe pair`.)*
