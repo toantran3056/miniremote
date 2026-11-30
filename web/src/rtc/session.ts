@@ -113,6 +113,8 @@ export interface RtcClientOptions {
   onFilePush?: (files: Array<{ name: string; path: string; size: number; isDir: boolean; modTime: number }>) => void;
   onCursorPos?: (x: number, y: number) => void;
   onCursorShape?: (shape: { id: string; vis: boolean; w: number; h: number; hx: number; hy: number; png?: string }) => void;
+  onHostVersion?: (version: string) => void;
+  onUpdateResult?: (res: { ok: boolean; msg: string }) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -339,6 +341,10 @@ export class RtcClient {
     this.sendCtl({ t: 'peer_rename', pub, name });
   }
 
+  requestHostUpdate(): void {
+    this.sendCtl({ t: 'update_now' });
+  }
+
   sendClipboard(text: string): void {
     if (!text || text.length > 1024 * 1024) return;
     this.sendCtl({ t: 'clip', text });
@@ -556,6 +562,9 @@ export class RtcClient {
         this.state.timings.signalingMs = Math.round(this.tWelcome - this.tStart);
         this.state.connectPhase = 'connecting';
         this.emitState();
+        if (typeof msg.hostVersion === 'string' && msg.hostVersion) {
+          this.opts.onHostVersion?.(msg.hostVersion);
+        }
         const rawServers = (msg.iceServers as RTCIceServer[] | undefined) ?? [];
         const stunOnly = rawServers.filter((s) => {
           const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
@@ -873,6 +882,12 @@ export class RtcClient {
       }
       case 'notice':
         if (msg.msg) this.opts.onNotice?.(String(msg.msg));
+        break;
+      case 'update_res':
+        this.opts.onUpdateResult?.({
+          ok: Boolean(msg.ok),
+          msg: String(msg.msg ?? ''),
+        });
         break;
       case 'invited':
         this.opts.onInvited?.({

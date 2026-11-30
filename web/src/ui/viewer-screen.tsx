@@ -301,6 +301,11 @@ export function ViewerScreen({
         }
       },
       onNotice: (msg) => showToast(msg),
+      onHostVersion: (ver) => {
+        if (ver && ver !== host.hostVersion) {
+          void saveHost({ ...host, hostVersion: ver });
+        }
+      },
       onClipboard: (text) => {
         if (!clipSyncRef.current.onHostClipboard(text)) return;
         setClipFromHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));

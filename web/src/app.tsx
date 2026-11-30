@@ -34,7 +34,7 @@ export function App() {
   const [tab, setTab] = useState<Tab>('hosts');
   const [activeHost, setActiveHost] = useState<SavedHost | null>(null);
   const [menuHostPub, setMenuHostPub] = useState<string | null>(null);
-  const [manageModal, setManageModal] = useState<{ mode: 'invite' | 'peers'; host: SavedHost } | null>(null);
+  const [manageModal, setManageModal] = useState<{ mode: 'invite' | 'peers' | 'update'; host: SavedHost } | null>(null);
 
   // Presence state
   const presenceRef = useRef(new PresenceTracker());
@@ -252,6 +252,7 @@ export function App() {
                         </div>
                         <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: 4, fontFamily: 'monospace' }}>
                           ID: {h.hostId}
+                          {h.hostVersion ? ` · v${h.hostVersion}` : ''}
                         </div>
                         <div
                           style={{
@@ -294,6 +295,16 @@ export function App() {
                               }}
                             >
                               📱 {settings.lang === 'en' ? 'Allowed Devices' : 'Thiết bị được phép'}
+                            </button>
+                            <button
+                              type="button"
+                              style={styles.menuItem}
+                              onClick={() => {
+                                setMenuHostPub(null);
+                                setManageModal({ mode: 'update', host: h });
+                              }}
+                            >
+                              🔄 {settings.lang === 'en' ? 'Update this PC now' : 'Cập nhật máy này ngay'}
                             </button>
                             <button
                               type="button"
@@ -362,6 +373,7 @@ export function App() {
           host={manageModal.host}
           identity={identity}
           settings={settings}
+          onHostUpdated={() => void refreshHosts()}
           onClose={() => setManageModal(null)}
         />
       )}

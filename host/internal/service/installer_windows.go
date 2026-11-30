@@ -4,6 +4,7 @@ package service
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -43,8 +45,15 @@ const (
 )
 
 type InstallOptions struct {
-	DataDir string
-	DryRun  bool
+	DataDir       string
+	DryRun        bool
+	FromSetup     bool
+	Upgrade       bool
+	HostName      string
+	NoSleepOnAC   bool
+	SetNoSleep    bool
+	AutoUpdate    bool
+	SetAutoUpdate bool
 }
 
 type UninstallOptions struct {
@@ -55,15 +64,46 @@ type UninstallOptions struct {
 
 // PlanInstall returns the ordered human-readable steps that Install will perform.
 func PlanInstall(srcExe, dataDir string) []string {
+	return PlanInstallWithOptions(srcExe, InstallOptions{DataDir: dataDir})
+}
+
+// PlanInstallWithOptions returns the ordered human-readable steps for Install given opts.
+func PlanInstallWithOptions(srcExe string, opts InstallOptions) []string {
+	if opts.DataDir == "" {
+		opts.DataDir = config.DefaultDataDir()
+	}
 	dstExe := filepath.Join(InstallDir, "mrhost.exe")
-	return []string{
-		fmt.Sprintf("Sao chép %s (và openh264-*.dll nếu có) -> %s", srcExe, InstallDir),
-		fmt.Sprintf("Tạo & khóa quyền thư mục dữ liệu %s (chỉ SYSTEM + Administrators)", dataDir),
+	steps := []string{
+		fmt.Sprintf("Sao chép %s -> %s", srcExe, InstallDir),
+		fmt.Sprintf("Tải & xác minh SHA-256 Cisco OpenH264 DLL vào %s (nếu offline sẽ tự thử lại sau)", InstallDir),
+		fmt.Sprintf("Tạo & khóa quyền thư mục dữ liệu %s (chỉ SYSTEM + Administrators)", opts.DataDir),
+	}
+	if opts.HostName != "" {
+		steps = append(steps, fmt.Sprintf("Lưu tên máy %q vào config.json", opts.HostName))
+	}
+	if opts.SetAutoUpdate {
+		state := "TẮT"
+		if opts.AutoUpdate {
+			state = "BẬT"
+		}
+		steps = append(steps, fmt.Sprintf("Cấu hình tự động cập nhật: %s", state))
+	}
+	if opts.NoSleepOnAC {
+		steps = append(steps, "Đặt nguồn điện: không ngủ khi đang cắm sạc (powercfg /change standby-timeout-ac 0, có lưu giá trị cũ để khôi phục khi gỡ)")
+	}
+	steps = append(steps,
 		fmt.Sprintf("Bật Registry HKLM\\%s\\%s = 3 (hỗ trợ Ctrl+Alt+Del từ Service)", sasRegPath, sasRegValue),
 		fmt.Sprintf("Thêm luật tường lửa Windows Firewall UDP (%s) cho %s", FirewallRuleName, dstExe),
 		fmt.Sprintf("Đăng ký Windows Service %q (Automatic, LocalSystem, phục hồi 5s/10s/30s)", ServiceName),
+		"Tạo lối tắt Chuột phải -> Send to -> MiniRemote",
 		fmt.Sprintf("Khởi động Service %q", ServiceName),
+	)
+	if opts.Upgrade {
+		steps = append([]string{
+			fmt.Sprintf("Nâng cấp đè bản cũ (giữ nguyên identity, thiết bị tin cậy và config tại %s; sao lưu .old để rollback nếu lỗi)", opts.DataDir),
+		}, steps...)
 	}
+	return steps
 }
 
 // PlanUninstall returns the ordered human-readable steps that Uninstall will perform.
@@ -72,6 +112,8 @@ func PlanUninstall(dataDir string, purge bool) []string {
 		fmt.Sprintf("Dừng và gỡ Windows Service %q", ServiceName),
 		fmt.Sprintf("Gỡ luật tường lửa Windows Firewall %q", FirewallRuleName),
 		fmt.Sprintf("Khôi phục Registry %s (nếu do MiniRemote bật)", sasRegValue),
+		"Khôi phục thiết lập ngủ khi cắm sạc (nếu do MiniRemote thay đổi)",
+		"Xoá lối tắt Send to -> MiniRemote",
 		fmt.Sprintf("Xoá thư mục chương trình %s", InstallDir),
 	}
 	if purge {
@@ -91,7 +133,7 @@ func Install(opts InstallOptions) error {
 	if err != nil {
 		return fmt.Errorf("không xác định được đường dẫn mrhost.exe: %w", err)
 	}
-	steps := PlanInstall(srcExe, opts.DataDir)
+	steps := PlanInstallWithOptions(srcExe, opts)
 	if opts.DryRun {
 		fmt.Println("[DRY-RUN] Các bước cài đặt MiniRemote Windows Service:")
 		for i, st := range steps {
@@ -103,17 +145,45 @@ func Install(opts InstallOptions) error {
 		return errors.New("cần chạy từ PowerShell với quyền Administrator (Run as Administrator)")
 	}
 
-	// 1. Copy mrhost.exe + openh264-*.dll to C:\Program Files\MiniRemote
+	// If upgrading an existing service, stop it first and terminate tray/agent processes.
+	if m, err := mgr.Connect(); err == nil {
+		if existing, err := m.OpenService(ServiceName); err == nil {
+			_ = stopServiceAndWait(existing, 20*time.Second)
+			_ = existing.Close()
+		}
+		_ = m.Disconnect()
+	}
+	terminateInstalledProcesses(InstallDir)
+	time.Sleep(250 * time.Millisecond)
+
+	// 1. Copy mrhost.exe (with .old backup if replacing) + ensure Cisco OpenH264 DLL
 	if err := os.MkdirAll(InstallDir, 0755); err != nil {
 		return fmt.Errorf("tạo %s: %w", InstallDir, err)
 	}
 	dstExe := filepath.Join(InstallDir, "mrhost.exe")
+	oldExe := dstExe + ".old"
+	_ = os.Remove(oldExe)
+	renamedOld := false
 	if !strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(dstExe)) {
+		if _, stErr := os.Stat(dstExe); stErr == nil {
+			if rErr := os.Rename(dstExe, oldExe); rErr == nil {
+				renamedOld = true
+			}
+		}
 		if err := copyFile(srcExe, dstExe); err != nil {
+			if renamedOld {
+				_ = os.Rename(oldExe, dstExe)
+			}
 			return fmt.Errorf("sao chép mrhost.exe: %w", err)
 		}
 	}
 	copyOpenH264DLLs(filepath.Dir(srcExe), InstallDir)
+	// Download Cisco OpenH264 DLL directly from Cisco + verify SHA-256 (non-fatal if offline).
+	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 35*time.Second)
+	if _, fErr := encode.EnsureOpenH264DLL(fetchCtx, InstallDir); fErr != nil {
+		fmt.Fprintf(os.Stderr, "Cảnh báo: không tải được OpenH264 từ Cisco (%v) — dịch vụ sẽ tự thử lại sau và tạm dùng MF HW encoder.\n", fErr)
+	}
+	fetchCancel()
 
 	// 2. Ensure dataDir + logs dir exist & tighten ACL to SYSTEM + Administrators
 	if err := os.MkdirAll(filepath.Join(opts.DataDir, "logs"), 0700); err != nil {
@@ -121,6 +191,18 @@ func Install(opts InstallOptions) error {
 	}
 	if err := winutil.ApplyServiceOnlyACL(opts.DataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "Cảnh báo: không áp dụng được ACL lên %s: %v\n", opts.DataDir, err)
+	}
+
+	// Save install preferences (hostName, autoUpdate, noSleepOnAC) while preserving existing identity/config.
+	if opts.HostName != "" || opts.SetAutoUpdate || opts.SetNoSleep {
+		if err := config.SaveInstallPreferences(opts.DataDir, opts.HostName, opts.SetAutoUpdate, opts.AutoUpdate, opts.SetNoSleep, opts.NoSleepOnAC); err != nil {
+			fmt.Fprintf(os.Stderr, "Cảnh báo: không lưu được cấu hình cài đặt: %v\n", err)
+		}
+	}
+	if opts.NoSleepOnAC {
+		if err := applyNoSleepOnAC(opts.DataDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Cảnh báo: không đặt được chế độ không ngủ khi cắm sạc: %v\n", err)
+		}
 	}
 
 	// 3. Enable SoftwareSASGeneration = 3 (with marker for clean uninstall)
@@ -178,13 +260,25 @@ func Install(opts InstallOptions) error {
 		fmt.Fprintf(os.Stderr, "Cảnh báo: không tạo được lối tắt SendTo: %v\n", err)
 	}
 
-	// 7. Start service
+	// 7. Start service (rollback to .old if start fails on upgrade)
 	if err := s.Start(); err != nil {
+		if renamedOld {
+			_ = os.Remove(dstExe)
+			_ = os.Rename(oldExe, dstExe)
+			_ = s.Start()
+		}
 		return fmt.Errorf("khởi động service %s: %w", ServiceName, err)
 	}
-	if err := waitServiceState(s, svc.Running, 10*time.Second); err != nil {
+	if err := waitServiceState(s, svc.Running, 15*time.Second); err != nil {
+		if renamedOld {
+			_ = stopServiceAndWait(s, 10*time.Second)
+			_ = os.Remove(dstExe)
+			_ = os.Rename(oldExe, dstExe)
+			_ = s.Start()
+		}
 		return fmt.Errorf("service chưa đạt trạng thái Running: %w", err)
 	}
+	_ = os.Remove(oldExe)
 
 	fmt.Printf("Đã cài đặt và khởi động Windows Service %q thành công!\n", ServiceName)
 	fmt.Printf("  Chương trình : %s\n", dstExe)
@@ -224,6 +318,7 @@ func Uninstall(opts UninstallOptions) error {
 
 	_ = removeFirewallRule()
 	restoreSoftwareSAS(opts.DataDir)
+	restoreNoSleepOnAC(opts.DataDir)
 	removeSendToShortcut()
 
 	// Give SCM a moment to release mrhost.exe file handle
@@ -523,6 +618,21 @@ func PrintStatus(dataDir string) error {
 	if ts, err := config.LoadTrustedStore(dataDir); err == nil {
 		fmt.Printf("  Thiết bị tin cậy: %d\n", len(ts.List()))
 	}
+	present, verified, dllPath := encode.OpenH264Status(InstallDir)
+	if present && verified {
+		fmt.Printf("  OpenH264 DLL    : Sẵn sàng (SHA-256 hợp lệ: %s)\n", dllPath)
+	} else if present {
+		fmt.Printf("  OpenH264 DLL    : Có tệp nhưng sai SHA-256 (%s) — sẽ tự tải lại\n", dllPath)
+	} else {
+		fmt.Printf("  OpenH264 DLL    : Chưa tải (đang dùng MF HW encoder; sẽ tự thử tải lại từ Cisco)\n")
+	}
+	if cfg, err := config.LoadConfig(dataDir); err == nil {
+		autoStr := "Tắt"
+		if cfg.Update.IsAutoUpdateEnabled() {
+			autoStr = "Bật"
+		}
+		fmt.Printf("  Tự động cập nhật: %s\n", autoStr)
+	}
 	fmt.Printf("  Tệp log service : %s\n", filepath.Join(dataDir, "logs", "service.log"))
 	return nil
 }
@@ -716,6 +826,42 @@ func restoreSoftwareSAS(dataDir string) {
 	_ = os.Remove(marker)
 }
 
+func powerMarkerPath(dataDir string) string {
+	return filepath.Join(dataDir, ".power_by_miniremote")
+}
+
+var reACPowerIndex = regexp.MustCompile(`(?i)Current AC Power Setting Index:\s*0x([0-9a-f]+)`)
+
+func applyNoSleepOnAC(dataDir string) error {
+	marker := powerMarkerPath(dataDir)
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		// Query current AC standby timeout (in seconds, hex) so uninstall can restore it.
+		out, err := exec.Command("powercfg", "/query", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE").CombinedOutput()
+		if err == nil {
+			if m := reACPowerIndex.FindStringSubmatch(string(out)); len(m) == 2 {
+				if sec, pErr := strconv.ParseUint(m[1], 16, 32); pErr == nil {
+					mins := sec / 60
+					_ = os.WriteFile(marker, []byte(strconv.FormatUint(mins, 10)), 0o600)
+				}
+			}
+		}
+	}
+	return exec.Command("powercfg", "/change", "standby-timeout-ac", "0").Run()
+}
+
+func restoreNoSleepOnAC(dataDir string) {
+	marker := powerMarkerPath(dataDir)
+	raw, err := os.ReadFile(marker)
+	if err != nil {
+		return
+	}
+	val := strings.TrimSpace(string(raw))
+	if mins, pErr := strconv.ParseUint(val, 10, 32); pErr == nil {
+		_ = exec.Command("powercfg", "/change", "standby-timeout-ac", strconv.FormatUint(mins, 10)).Run()
+	}
+	_ = os.Remove(marker)
+}
+
 func addFirewallRule(exePath string) error {
 	cmd := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
 		"name="+FirewallRuleName,
@@ -825,4 +971,50 @@ func showMessageBox(title, text string) {
 	tPtr, _ := syscall.UTF16PtrFromString(title)
 	mPtr, _ := syscall.UTF16PtrFromString(text)
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x40)
+}
+
+// OpenLocalUI asks the running MiniRemote Service for its local management URL
+// and opens it in the user's default browser with QR pairing automatically displayed.
+func OpenLocalUI() error {
+	deadline := time.Now().Add(6 * time.Second)
+	var conn *ipc.PipeConn
+	var err error
+	for time.Now().Before(deadline) {
+		conn, err = ipc.DialPipe(ipc.TrayPipeName, 1500*time.Millisecond)
+		if err == nil {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if err != nil {
+		return fmt.Errorf("không kết nối được tới MiniRemote Service: %w", err)
+	}
+	defer conn.Close()
+	fc := ipc.NewFrameConn(conn)
+	if err := fc.SendJSON(ipc.MsgTrayReq, ipc.TrayRequest{ID: 1, Cmd: "get_localui_url"}); err != nil {
+		return err
+	}
+	for {
+		mt, payload, err := fc.Recv()
+		if err != nil {
+			return err
+		}
+		if mt != ipc.MsgTrayResp {
+			continue
+		}
+		var resp ipc.TrayResponse
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			return err
+		}
+		if !resp.OK || resp.URL == "" {
+			return errors.New("local UI chưa sẵn sàng")
+		}
+		url := resp.URL
+		if strings.Contains(url, "?") {
+			url += "&pair=1"
+		} else {
+			url += "?pair=1"
+		}
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	}
 }

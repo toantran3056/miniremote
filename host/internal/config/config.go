@@ -47,11 +47,29 @@ type EncoderConfig struct {
 	BenchMs   float64 `json:"benchMs,omitempty"`
 }
 
+type UpdateConfig struct {
+	AutoUpdate *bool  `json:"autoUpdate,omitempty"` // nil => default true
+	Repo       string `json:"repo,omitempty"`
+}
+
+func (u UpdateConfig) IsAutoUpdateEnabled() bool {
+	if u.AutoUpdate == nil {
+		return true
+	}
+	return *u.AutoUpdate
+}
+
+type PowerConfig struct {
+	NoSleepOnAC bool `json:"noSleepOnAC,omitempty"`
+}
+
 type Config struct {
 	HostName string        `json:"hostName,omitempty"`
 	Signal   SignalConfig  `json:"signal,omitempty"`
 	Network  NetworkConfig `json:"network,omitempty"`
 	Encoder  EncoderConfig `json:"encoder,omitempty"`
+	Update   UpdateConfig  `json:"update,omitempty"`
+	Power    PowerConfig   `json:"power,omitempty"`
 }
 
 // DefaultConfig returns a Config populated with safe defaults.
@@ -106,6 +124,13 @@ func LoadConfig(dir string) (*Config, error) {
 	if loaded.Encoder.Preferred != "" {
 		cfg.Encoder = loaded.Encoder
 	}
+	if loaded.Update.AutoUpdate != nil {
+		cfg.Update.AutoUpdate = loaded.Update.AutoUpdate
+	}
+	if loaded.Update.Repo != "" {
+		cfg.Update.Repo = loaded.Update.Repo
+	}
+	cfg.Power = loaded.Power
 	return cfg, nil
 }
 
@@ -201,6 +226,47 @@ func SaveEncoderChoice(dir string, ec EncoderConfig) error {
 		_ = json.Unmarshal(b, &rawMap)
 	}
 	rawMap["encoder"] = ec
+	out, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// SaveInstallPreferences merges hostName, autoUpdate, and noSleepOnAC into config.json
+// without clobbering existing identity, signal, network, or encoder fields.
+func SaveInstallPreferences(dir string, hostName string, setAutoUpdate bool, autoUpdate bool, setNoSleep bool, noSleepOnAC bool) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	p := ConfigPath(dir)
+	rawMap := map[string]any{}
+	if b, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(b, &rawMap)
+	}
+	if strings.TrimSpace(hostName) != "" {
+		rawMap["hostName"] = strings.TrimSpace(hostName)
+	}
+	if setAutoUpdate {
+		updObj, _ := rawMap["update"].(map[string]any)
+		if updObj == nil {
+			updObj = map[string]any{}
+		}
+		updObj["autoUpdate"] = autoUpdate
+		rawMap["update"] = updObj
+	}
+	if setNoSleep {
+		pwrObj, _ := rawMap["power"].(map[string]any)
+		if pwrObj == nil {
+			pwrObj = map[string]any{}
+		}
+		pwrObj["noSleepOnAC"] = noSleepOnAC
+		rawMap["power"] = pwrObj
+	}
 	out, err := json.MarshalIndent(rawMap, "", "  ")
 	if err != nil {
 		return err

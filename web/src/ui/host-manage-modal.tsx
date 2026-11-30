@@ -1,29 +1,33 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { DeviceIdentity } from '../crypto/identity';
-import type { SavedHost } from '../crypto/store';
+import { type SavedHost, saveHost } from '../crypto/store';
 import { formatUnixTimestamp } from '../features/device-name';
 import type { AppSettings } from '../features/settings';
 import { type InviteResult, type RemoteTrustedPeer, RtcClient } from '../rtc/session';
 
 export interface HostManageModalProps {
-  mode: 'invite' | 'peers';
+  mode: 'invite' | 'peers' | 'update';
   host: SavedHost;
   identity: DeviceIdentity;
   settings: AppSettings;
+  onHostUpdated?: () => void;
   onClose: () => void;
 }
 
-export function HostManageModal({ mode, host, identity, settings, onClose }: HostManageModalProps) {
+export function HostManageModal({ mode, host, identity, settings, onHostUpdated, onClose }: HostManageModalProps) {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const [invite, setInvite] = useState<InviteResult | null>(null);
   const [copied, setCopied] = useState(false);
   const [peersData, setPeersData] = useState<{ selfPub: string; peers: RemoteTrustedPeer[] } | null>(null);
+  const [updateResult, setUpdateResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [hostVer, setHostVer] = useState<string>(host.hostVersion ?? '');
   const clientRef = useRef<RtcClient | null>(null);
 
-  const runAction = (kind: 'invite' | 'peers' | 'revoke' | 'rename', targetPub?: string, newName?: string) => {
+  const runAction = (kind: 'invite' | 'peers' | 'revoke' | 'rename' | 'update', targetPub?: string, newName?: string) => {
     setBusy(true);
     setError('');
+    setUpdateResult(null);
     clientRef.current?.stop();
 
     let sent = false;
@@ -33,6 +37,12 @@ export function HostManageModal({ mode, host, identity, settings, onClose }: Hos
       nostrRelays: settings.nostrRelays,
       mqttBrokers: settings.mqttBrokers,
       wantVideo: false,
+      onHostVersion: (ver) => {
+        setHostVer(ver);
+        if (ver !== host.hostVersion) {
+          void saveHost({ ...host, hostVersion: ver }).then(() => onHostUpdated?.());
+        }
+      },
       onInvited: (res) => {
         setInvite(res);
         setBusy(false);
@@ -45,11 +55,18 @@ export function HostManageModal({ mode, host, identity, settings, onClose }: Hos
         client.stop();
         clientRef.current = null;
       },
+      onUpdateResult: (res) => {
+        setUpdateResult(res);
+        setBusy(false);
+        client.stop();
+        clientRef.current = null;
+      },
       onStateChange: (st) => {
         if (st.ctlState === 'open' && !sent) {
           sent = true;
           if (kind === 'invite') client.requestInvite();
           else if (kind === 'peers') client.requestPeersList();
+          else if (kind === 'update') client.requestHostUpdate();
           else if (kind === 'revoke' && targetPub) client.revokePeer(targetPub);
           else if (kind === 'rename' && targetPub && newName) client.renamePeer(targetPub, newName);
         } else if (st.connectPhase === 'failed') {
@@ -79,9 +96,19 @@ export function HostManageModal({ mode, host, identity, settings, onClose }: Hos
     <div style={styles.backdrop} onClick={onClose}>
       <div style={styles.card} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <h3 style={{ margin: 0, fontSize: '1.05rem' }}>
-            {mode === 'invite' ? 'Mời thiết bị mới' : 'Thiết bị được phép'} — {host.name}
-          </h3>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '1.05rem' }}>
+              {mode === 'invite'
+                ? 'Mời thiết bị mới'
+                : mode === 'update'
+                  ? 'Cập nhật máy tính'
+                  : 'Thiết bị được phép'}{' '}
+              — {host.name}
+            </h3>
+            {hostVer && (
+              <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginTop: 2 }}>Phiên bản Host: v{hostVer}</div>
+            )}
+          </div>
           <button type="button" style={styles.closeBtn} onClick={onClose}>
             ✕
           </button>
@@ -89,6 +116,15 @@ export function HostManageModal({ mode, host, identity, settings, onClose }: Hos
 
         {busy && <div style={styles.statusBox}>Đang kết nối tới {host.name}...</div>}
         {error && <div style={styles.errBox}>{error}</div>}
+
+        {mode === 'update' && updateResult && (
+          <div style={updateResult.ok ? styles.statusBox : styles.errBox}>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              {updateResult.ok ? '✓ Phản hồi từ Host' : '⚠ Không cập nhật được'}
+            </div>
+            <div>{updateResult.msg || (updateResult.ok ? 'Đã hoàn tất kiểm tra cập nhật.' : 'Lỗi không xác định.')}</div>
+          </div>
+        )}
 
         {mode === 'invite' && invite?.ok && invite.code && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center' }}>

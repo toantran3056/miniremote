@@ -154,6 +154,7 @@ type Callbacks struct {
 	OnRemoteInput func(kind string, payload []byte)
 	OnSAS         func() error
 	FileOpWrapper func(fn func(profileDir string) error) error
+	OnUpdateNow   func() (msg string, err error)
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -595,6 +596,19 @@ func (s *Session) handleCtlText(raw []byte) {
 		if s.cb.OnLatencyMarker != nil {
 			s.cb.OnLatencyMarker(uint32(msg.Ts))
 		}
+	case "update_now":
+		go func() {
+			if s.cb.OnUpdateNow == nil {
+				s.sendCtlJSON(map[string]any{"t": "update_res", "ok": false, "msg": "Host này chưa hỗ trợ cập nhật từ xa (chỉ khả dụng ở chế độ Service)."})
+				return
+			}
+			resMsg, err := s.cb.OnUpdateNow()
+			if err != nil {
+				s.sendCtlJSON(map[string]any{"t": "update_res", "ok": false, "msg": err.Error()})
+				return
+			}
+			s.sendCtlJSON(map[string]any{"t": "update_res", "ok": true, "msg": resMsg})
+		}()
 	}
 }
 

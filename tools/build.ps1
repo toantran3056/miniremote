@@ -2,7 +2,8 @@
 param(
     [switch]$HostOnly,
     [switch]$WebOnly,
-    [switch]$Release
+    [switch]$Release,
+    [string]$Version = "1.0.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,22 +44,38 @@ if (-not $WebOnly) {
         if ($LASTEXITCODE -ne 0) { throw "Failed to fetch/verify OpenH264 DLL from Cisco" }
     }
 
-    Write-Host "==> Building Host (mrhost.exe)..." -ForegroundColor Cyan
+    Write-Host "==> Building Host (mrhost.exe v$Version)..." -ForegroundColor Cyan
     Push-Location (Join-Path $Root "host")
     try {
         $env:CGO_ENABLED = "1"
         $outDir = Join-Path $Root "bin"
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
+        # Compile Windows icon + version info resource (.syso) via windres
+        $vParts = ($Version -replace '[^0-9.]', '').Split('.')
+        $vMaj = if ($vParts.Count -ge 1 -and $vParts[0]) { $vParts[0] } else { "1" }
+        $vMin = if ($vParts.Count -ge 2 -and $vParts[1]) { $vParts[1] } else { "0" }
+        $vPat = if ($vParts.Count -ge 3 -and $vParts[2]) { $vParts[2] } else { "0" }
+        $rcFile = Join-Path $Root "host\cmd\mrhost\versioninfo.rc"
+        $sysoFile = Join-Path $Root "host\cmd\mrhost\rsrc_windows_amd64.syso"
+        if ((Get-Command windres -ErrorAction SilentlyContinue) -and (Test-Path $rcFile)) {
+            & windres -O coff -F pe-x86-64 `
+                "-DVER_MAJOR=$vMaj" "-DVER_MINOR=$vMin" "-DVER_PATCH=$vPat" `
+                -i $rcFile -o $sysoFile
+            if ($LASTEXITCODE -ne 0) { throw "windres failed with exit code $LASTEXITCODE" }
+        }
+
+        $ldFlags = "-X main.appVersion=$Version"
         if ($Release) {
-            go build -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui" -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
+            $ldFlags = "-s -w $ldFlags"
+            go build -buildvcs=false -trimpath -ldflags $ldFlags -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
         } else {
-            go build -buildvcs=false -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
+            go build -buildvcs=false -ldflags $ldFlags -o (Join-Path $outDir "mrhost.exe") ./cmd/mrhost
         }
         if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 
         Copy-Item $dllPath -Destination (Join-Path $outDir "openh264-2.7.0-win64.dll") -Force
-        Write-Host "Host built: $outDir\mrhost.exe" -ForegroundColor Green
+        Write-Host "Host built: $outDir\mrhost.exe (v$Version)" -ForegroundColor Green
     } finally {
         Pop-Location
     }

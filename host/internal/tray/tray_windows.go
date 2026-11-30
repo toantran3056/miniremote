@@ -46,6 +46,7 @@ const (
 	cmdDisconnect    = 1003
 	cmdOpenDownloads = 1004
 	cmdOpenLogs      = 1005
+	cmdCheckUpdate   = 1007
 	cmdQuit          = 1006
 )
 
@@ -121,12 +122,13 @@ type notifyIconDataW struct {
 
 // Callbacks connects system tray menu actions to the Host process.
 type Callbacks struct {
-	LocalUIURL   func() string
-	DownloadsDir func() string
-	LogsDir      func() string
-	ActiveDevice func() string
-	OnDisconnect func()
-	OnQuit       func()
+	LocalUIURL    func() string
+	DownloadsDir  func() string
+	LogsDir       func() string
+	ActiveDevice  func() string
+	OnDisconnect  func()
+	OnCheckUpdate func() string
+	OnQuit        func()
 }
 
 // Tray manages a Win32 system tray icon with balloon notifications and context menu.
@@ -164,7 +166,10 @@ func (t *Tray) runLoop(ready chan struct{}) {
 	defer close(t.done)
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	hIcon, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
+	hIcon, _, _ := procLoadIconW.Call(hInst, 1)
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIconW.Call(0, uintptr(idiApplication))
+	}
 	className, _ := syscall.UTF16PtrFromString("MiniRemoteTrayClass")
 	winTitle, _ := syscall.UTF16PtrFromString("MiniRemote")
 
@@ -269,6 +274,11 @@ func (t *Tray) SetIdle(disconnectedDevice string) {
 
 // NotifyFileReceived shows a Windows balloon notification when a file upload completes.
 func (t *Tray) NotifyFileReceived(fileName string) {
+	t.NotifyInfo("MiniRemote — Đã nhận tệp", "Đã nhận "+fileName+" (Mở thư mục tải về từ menu khay hệ thống)")
+}
+
+// NotifyInfo shows a generic Windows balloon notification.
+func (t *Tray) NotifyInfo(title, msg string) {
 	if t == nil {
 		return
 	}
@@ -277,8 +287,8 @@ func (t *Tray) NotifyFileReceived(fileName string) {
 		return
 	}
 	nid.uFlags = nifInfo
-	copyUTF16(nid.szInfoTitle[:], "MiniRemote — Đã nhận tệp")
-	copyUTF16(nid.szInfo[:], "Đã nhận "+fileName+" (Mở thư mục tải về từ menu khay hệ thống)")
+	copyUTF16(nid.szInfoTitle[:], title)
+	copyUTF16(nid.szInfo[:], msg)
 	nid.dwInfoFlags = niifInfo
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
@@ -344,6 +354,7 @@ func (t *Tray) showMenu(hwnd uintptr) {
 	appendItem(discFlags, cmdDisconnect, "Ngắt kết nối ngay")
 	appendItem(mfString, cmdOpenDownloads, "Mở thư mục tải về")
 	appendItem(mfString, cmdOpenLogs, "Mở thư mục log")
+	appendItem(mfString, cmdCheckUpdate, "Kiểm tra cập nhật")
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	appendItem(mfString, cmdQuit, "Thoát")
 
@@ -375,6 +386,14 @@ func (t *Tray) handleCommand(id uint32) {
 	case cmdOpenLogs:
 		if t.cb.LogsDir != nil {
 			_ = exec.Command("explorer.exe", t.cb.LogsDir()).Start()
+		}
+	case cmdCheckUpdate:
+		if t.cb.OnCheckUpdate != nil {
+			go func() {
+				if msg := t.cb.OnCheckUpdate(); msg != "" {
+					t.NotifyInfo("MiniRemote — Cập nhật", msg)
+				}
+			}()
 		}
 	case cmdQuit:
 		if t.cb.OnQuit != nil {

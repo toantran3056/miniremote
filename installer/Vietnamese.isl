@@ -1,0 +1,40 @@
+[LangOptions]
+LanguageName=Tiếng Việt
+LanguageID=$042A
+LanguageCodePage=65001
+
+[Messages]
+SetupAppTitle=Cài đặt %1
+SetupWindowTitle=Cài đặt %1
+UninstallAppTitle=Gỡ cài đặt %1
+UninstallAppFullTitle=Gỡ cài đặt %1
+ButtonBack=< &Quay lại
+ButtonNext=&Tiếp tục >
+ButtonInstall=&Cài đặt
+ButtonOK=Đồng ý
+ButtonCancel=Huỷ
+ButtonYes=&Có
+ButtonNo=&Không
+ButtonFinish=&Hoàn tất
+ButtonBrowse=&Chọn...
+WelcomeLabel1=Chào mừng bạn đến với trình cài đặt [name]
+WelcomeLabel2=Trình cài đặt sẽ cài [name/ver] lên máy tính này để bạn có thể điều khiển từ xa bằng điện thoại qua Internet — không cần cấu hình mạng.%n%nNhấn Tiếp tục để bắt đầu.
+ClickNext=Nhấn Tiếp tục để đi tiếp, hoặc Huỷ để thoát trình cài đặt.
+WizardReady=Sẵn sàng cài đặt
+ReadyLabel1=Trình cài đặt đã sẵn sàng cài [name] lên máy tính của bạn.
+ReadyLabel2a=Nhấn Cài đặt để bắt đầu, hoặc Quay lại để xem lại các tuỳ chọn.
+WizardInstalling=Đang cài đặt
+InstallingLabel=Vui lòng chờ trong khi [name] đang được cài đặt lên máy tính...
+FinishedHeadingLabel=Hoàn tất cài đặt [name]
+FinishedLabelNoIcons=Đã cài đặt [name] thành công lên máy tính.
+FinishedLabel=Đã cài đặt [name] thành công. Dịch vụ MiniRemote đã chạy nền và tự khởi động cùng Windows.
+ClickFinish=Nhấn Hoàn tất để đóng trình cài đặt và mở trang ghép nối QR.
+ExitSetupTitle=Thoát trình cài đặt
+ExitSetupMessage=Cài đặt chưa hoàn tất. Bạn có chắc muốn thoát không?
+ConfirmUninstall=Bạn có chắc muốn gỡ cài đặt %1 khỏi máy tính này không?
+UninstallStatusLabel=Vui lòng chờ trong khi %1 đang được gỡ khỏi máy tính...
+UninstalledAll=Đã gỡ cài đặt %1 thành công.
+UninstalledMost=Đã gỡ cài đặt %1.%n%nMột số mục dữ liệu được giữ lại theo lựa chọn của bạn.
+ErrorCreatingDir=Không thể tạo thư mục "%1"
+ErrorFileExists=Tệp đã tồn tại: %1
+StatusRunProgram=Đang hoàn tất cấu hình dịch vụ...

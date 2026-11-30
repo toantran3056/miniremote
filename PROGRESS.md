@@ -192,3 +192,20 @@
   - **B2 — Bitrate thích ứng TWCC + GCC:** bật `pion/interceptor` (`cc` + `gcc` + `twcc`) trong `peer.NewAPIWithOptions`, nối ước lượng băng thông (`OnBitrateEstimate` / IPC `set_bwe`) vào `VideoStreamer.SetEstimatedBitrate` (preset là trần; khi mạng kém giảm bitrate trước → rồi FPS → rồi độ phân giải); hiển thị `BWE X kbps` trên overlay.
   - **B3 — Con trỏ chuột riêng (`host/internal/capture/cursor_windows.go`):** không vẽ con trỏ vào video ở desktop `Default` (vẫn giữ con trỏ vẽ trong frame ở `Winlogon` để màn hình khoá/đăng nhập luôn thấy con trỏ); gửi hình con trỏ PNG + hotspot cached theo ID qua `ctl` (`{t:"cur"}`) và toạ độ qua kênh `mouse` unordered (`[2][x][y]`); ở chế độ Pad vẽ con trỏ tức thì theo tay rồi khớp lại với vị trí từ Host.
   - **B4–B6 — Độ trễ & Tài nguyên:** giảm `grabTimeout` xuống `4 ms` ở ≥45fps để đạt 60fps thật; giới hạn QP `[20..40]` giữ IDR nhỏ; benchmark xác nhận OpenH264 vượt trội Intel QSV trên máy dev (1.0–1.4 ms vs ~14 ms) nên giữ mặc định qua benchmark cache; thêm [tools/soak-test.ps1](tools/soak-test.ps1) để chạy giám sát RAM/CPU 2 giờ (`working set < 150 MB`).
+
+## Phase 10 — Đóng gói "một phát ăn ngay" (v1.0.0 — hoàn thành code & kiểm thử tự động, chờ test thủ công)
+- **Trình cài đặt Inno Setup (`installer/mrhost.iss`, `installer/Vietnamese.isl`, `installer/miniremote.ico`):**
+  - Biên dịch thành 1 tệp `dist\MiniRemote-Setup-1.0.0.exe` (`7.6 MB`, giao diện tiếng Việt + English, yêu cầu Admin, không đóng gói OpenH264 DLL).
+  - Các trang wizard: Chào mừng → Tên máy (mặc định = tên máy Windows) → Tuỳ chọn (`[x] Không cho máy ngủ khi đang cắm sạc`, `[x] Tự động cập nhật`, đều mặc định BẬT) → Cài đặt → Hoàn tất tự mở trang quản lý local kèm mã QR ghép nối (`mrhost.exe open-ui`).
+  - Hỗ trợ cài im lặng (`/VERYSILENT /NAME="..."`), nâng cấp đè (`/UPGRADE`, giữ nguyên identity/thiết bị tin cậy/config, sao lưu `.old` và rollback nếu lỗi), gỡ cài đặt từ Apps & Features (hỏi giữ dữ liệu ghép nối, mặc định Giữ, khôi phục nguồn điện/SAS/tường lửa/SendTo).
+  - Nhúng icon MiniRemote và Windows VersionInfo (`FileVersion=1.0.0`, `ProductName=MiniRemote`, `CompanyName=MiniRemote (personal)`) vào `mrhost.exe` qua `windres` (`host/cmd/mrhost/versioninfo.rc`).
+- **Tự tải Cisco OpenH264 & Quản lý nguồn (`host/internal/encode/fetch.go`, `host/internal/service/installer_windows.go`):**
+  - `mrhost.exe install` tải `openh264-2.7.0-win64.dll.bz2` trực tiếp từ Cisco và kiểm tra SHA-256; nếu offline vẫn hoàn tất cài đặt và `service` tự thử lại mỗi 30 phút (hiển thị trạng thái rõ trong `status` và `localui`).
+  - `--no-sleep-on-ac` lưu giá trị AC standby cũ vào `.power_by_miniremote` trước khi đặt `0` và khôi phục lại khi gỡ.
+- **Tự động cập nhật có chữ ký Ed25519 (`host/internal/updater/`):**
+  - Kiểm tra khi khởi động + mỗi 12h (+ jitter); xác thực chữ ký `manifest.sig`, phiên bản mới hơn, `minVersion`, SHA-256 của bộ cài; không bao giờ cài khi có phiên điều khiển đang mở (`pending_idle` → tự cài ngay khi phiên đóng).
+  - Bổ sung nút **"Kiểm tra cập nhật"** trong `localui` và khay hệ thống (`tray`), và **"Cập nhật máy này ngay"** + hiển thị phiên bản Host trong menu `⋯` của Controller Web UI.
+  - Script phát hành 1 lệnh: `tools/new-release-key.ps1` (tạo khoá bí mật tại `%USERPROFILE%\.miniremote\release-key`) và `tools/release.ps1 -Version x.y.z`.
+- **Quét Windows Defender & Tài liệu:**
+  - `MpCmdRun -Scan -ScanType 3` trên `bin\mrhost.exe` và `dist\MiniRemote-Setup-1.0.0.exe`: **0 threats** (cả hai đạt `ExitCode=0`).
+  - Viết lại `README.md` tiếng Việt thân thiện cho người dùng phổ thông (kèm hướng dẫn SmartScreen và cảnh báo sao lưu khoá phát hành) và tạo `TESTREPORT.md` cho Phase 11.

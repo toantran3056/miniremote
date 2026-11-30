@@ -213,3 +213,20 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Ở desktop `Default`, Host bỏ vẽ con trỏ vào video và truyền hình dạng PNG+hotspot (cached theo `HCURSOR`) + toạ độ qua kênh `mouse` unordered để giảm độ trễ cảm nhận ở chế độ Pad. Ở `Winlogon`/secure desktop, giữ vẽ con trỏ trong frame để đảm bảo không bao giờ mất con trỏ trên màn hình đăng nhập/UAC.
 3. **Giữ OpenH264 (4-slice) làm lựa chọn mặc định khi thắng benchmark trước MF HW:**
    - Đo thực tế trên máy dev cho thấy OpenH264 (4-slice, QP `[20..40]`) mã hoá 720p60 chỉ mất `1.01–1.37 ms` (so với `13.89–14.16 ms` của Intel QSV MFT) và bitrate thấp hơn 2–10×, với heap chỉ `9.7–15.0 MB`. Tiếp tục dùng cơ chế benchmark-cache để chọn encoder nhanh nhất theo từng máy.
+
+---
+
+## 2026-11-30 — Quyết định Phase 10 (Đóng gói Inno Setup, Auto-Updater ký Ed25519 & Quét Defender)
+
+1. **Inno Setup (`installer/mrhost.iss`) + tách biệt hoàn toàn logic cài đặt vào `mrhost.exe install --from-setup`:**
+   - Không lặp lại logic Service/Firewall/ACL/SendTo/nguồn điện trong script Inno Setup; trình cài đặt chỉ chép `mrhost.exe`, gọi `mrhost.exe install --from-setup --name ... [--no-sleep-on-ac] [--autoupdate]` và mở `mrhost.exe open-ui` (tự hiển thị QR ghép nối) sau khi hoàn tất.
+   - Bổ sung `installer/Vietnamese.isl` (UTF-8) để giao diện cài đặt tiếng Việt hoạt động sẵn trên mọi máy có Inno Setup 6 (kèm English).
+   - **Tuân thủ giấy phép Cisco OpenH264:** tuyệt đối không đóng gói `openh264-*.dll` vào `MiniRemote-Setup-*.exe`. `mrhost.exe install` tải trực tiếp từ `https://ciscobinary.openh264.org/openh264-2.7.0-win64.dll.bz2` và kiểm tra đúng SHA-256 (`0ef5e7f3...`). Nếu cài khi offline, cài đặt vẫn hoàn tất bình thường và `service` tự thử tải lại mỗi 30 phút (trong lúc đó tự rơi về Media Foundation HW encoder).
+2. **Tự động cập nhật an toàn có chữ ký Ed25519 (`host/internal/updater/`):**
+   - Dùng cặp khoá Ed25519 phát hành riêng: khoá bí mật chỉ lưu ngoài repo tại `%USERPROFILE%\.miniremote\release-key` (tạo 1 lần bằng `tools/new-release-key.ps1`, không bao giờ commit hay đưa lên GitHub Actions); khoá công khai nhúng vào `mrhost.exe` qua `//go:embed release_pubkey.txt`.
+   - Service kiểm tra mỗi 12 giờ (+ jitter 0–60 phút) từ GitHub Releases (`/releases/latest/download/manifest.json` + `manifest.sig`); từ chối mọi manifest sai chữ ký, phiên bản cũ hơn, dưới `minVersion`, hoặc sai SHA-256 của bộ cài. **Không bao giờ cài khi có phiên điều khiển đang hoạt động** — tải sẵn, xác minh rồi chờ phiên kết thúc mới chạy cài đè im lặng (`/VERYSILENT /UPGRADE`, có `.old` rollback).
+3. **Kết quả quét Windows Defender (MpCmdRun) — KHÔNG sử dụng kỹ thuật né AV:**
+   - Ngày 2026-11-30, quét trực tiếp bằng `C:\Program Files\Windows Defender\MpCmdRun.exe -Scan -ScanType 3 -File ...`:
+     - `bin\mrhost.exe` (`19,849,728` bytes, v1.0.0, có icon & VersionInfo): **0 threats** (`ExitCode=0`).
+     - `dist\MiniRemote-Setup-1.0.0.exe` (`7,989,153` bytes / ~7.6 MB): **0 threats** (`ExitCode=0`).
+   - Do binary cá nhân chưa ký chứng chỉ thương mại (EV/OV code signing), Windows SmartScreen có thể hiện cảnh báo `"Windows protected your PC"` — đã hướng dẫn rõ từng bước `"More info → Run anyway"` trong `README.md`.

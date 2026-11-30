@@ -91,6 +91,19 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 		OnDisconnect: func() {
 			_, _ = sendReq("disconnect")
 		},
+		OnCheckUpdate: func() string {
+			resp, ok := sendReq("check_update")
+			if !ok {
+				return "Không kết nối được tới dịch vụ MiniRemote."
+			}
+			if !resp.OK && resp.Error != "" {
+				return "Kiểm tra cập nhật lỗi: " + resp.Error
+			}
+			if resp.Detail != "" {
+				return resp.Detail
+			}
+			return "Đã kiểm tra cập nhật."
+		},
 		OnQuit: func() {
 			// Exiting tray NEVER stops the Windows Service.
 			cancel()

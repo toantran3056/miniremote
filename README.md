@@ -1,64 +1,125 @@
-# MiniRemote
+# MiniRemote — Điều khiển máy tính Windows từ xa bằng điện thoại
 
-Phần mềm điều khiển máy Windows từ xa qua Internet (không cần server riêng, không mở port, không VPN).
+Điều khiển máy tính Windows 10/11 từ điện thoại (iPhone / Android) hoặc máy tính khác qua Internet — **không cần máy chủ trung gian, không cần mở cổng router, không cần tài khoản**.
 
-> Dự án đang trong quá trình phát triển theo đặc tả trong [PLAN.md](PLAN.md). Tài liệu hướng dẫn cài đặt đầy đủ cho người dùng cuối sẽ được hoàn thiện ở Phase 10.
+- **Kết nối trực tiếp (P2P)** mã hoá đầu-cuối (Ed25519 + DTLS/WebRTC).
+- **Chạy dạng dịch vụ nền Windows**: điều khiển được ngay cả ở **màn hình đăng nhập sau khi khởi động lại**, **màn hình khoá (Win+L)**, **hộp thoại UAC** và gửi **Ctrl+Alt+Del**.
+- **Web App (PWA)** mở trên trình duyệt điện thoại, không cần cài từ App Store / CH Play.
 
-## Build nhanh (Dev)
+---
+
+## 1. Cài đặt trên máy tính Windows (chỉ 1 phút)
+
+1. Tải tệp **`MiniRemote-Setup-<phiên-bản>.exe`** mới nhất tại trang [Releases](https://github.com/toantran3056/miniremote/releases/latest).
+2. Nhấp đúp để chạy trình cài đặt.
+   - **Nếu Windows hiện cảnh báo SmartScreen ("Windows protected your PC")**: vì đây là phần mềm cá nhân chưa mua chứng chỉ ký số thương mại, hãy bấm **More info** (Thông tin thêm) → bấm **Run anyway** (Vẫn chạy).
+   - Khi Windows hỏi quyền Administrator (UAC), chọn **Yes**.
+3. Trong trình cài đặt:
+   - Đặt **Tên máy tính** (mặc định là tên máy Windows, hiển thị trên điện thoại).
+   - Giữ nguyên 2 tuỳ chọn khuyến nghị:
+     - `[x]` **Không cho máy ngủ khi đang cắm sạc** (để luôn kết nối được từ xa).
+     - `[x]` **Tự động cập nhật** (chỉ cài bản cập nhật có chữ ký hợp lệ, không bao giờ ngắt phiên đang điều khiển).
+4. Nhấn **Cài đặt** → **Hoàn tất**. Trình duyệt trên máy tính sẽ tự mở trang quản lý MiniRemote kèm **mã QR ghép nối**.
+
+> **Lưu ý về codec video (OpenH264):** Trình cài đặt tự tải bộ mã hoá OpenH264 trực tiếp từ máy chủ Cisco và kiểm tra SHA-256. Nếu cài lúc mất mạng, cài đặt vẫn hoàn tất bình thường — dịch vụ sẽ tạm dùng bộ mã hoá phần cứng của Windows và tự tải lại khi có mạng.
+
+---
+
+## 2. Ghép nối điện thoại (quét QR)
+
+1. Mở trang Web Controller trên điện thoại: **https://toantran3056.github.io/miniremote/**
+2. Chọn tab **➕ Thêm máy** → bấm **Quét mã QR** (hoặc dán mã `mr1:...`).
+3. Hướng camera vào mã QR đang hiện trên màn hình máy tính.
+4. Xong! Máy tính xuất hiện trong danh sách **🖥 Máy tính** với chấm xanh **Trực tuyến**. Nhấn **Kết nối** để bắt đầu điều khiển.
+
+---
+
+## 3. Cài đặt ứng dụng lên màn hình chính (PWA)
+
+Cài PWA giúp màn hình điều khiển toàn màn hình, không bị thanh địa chỉ trình duyệt che khuất:
+
+- **iPhone / iPad (Safari):** Mở link Controller bằng Safari → bấm nút **Chia sẻ (↑)** ở cạnh dưới → chọn **Thêm vào Màn hình chính (Add to Home Screen)** → **Thêm**.
+- **Android (Chrome):** Mở link Controller bằng Chrome → bấm **Cài đặt ứng dụng** (hoặc menu `⋮` → **Thêm vào màn hình chính**).
+- **Windows / macOS (Chrome / Edge):** Bấm biểu tượng **Cài đặt (⊕)** ở cuối thanh địa chỉ.
+
+---
+
+## 4. Sử dụng hằng ngày
+
+### Chế độ chuột (nút `Pad` / `Chạm`)
+- **Pad (Bàn di chuột — khuyên dùng trên điện thoại):** Vuốt để rê chuột mượt theo tốc độ tay (đều nhau cả chiều ngang và dọc), chạm 1 ngón = click trái, chạm 2 ngón = click phải, vuốt 2 ngón = cuộn trang, chạm đúp và giữ = kéo thả. Có thể chỉnh **Độ nhạy chuột (0.5×–3×)** trong Cài đặt hoặc menu nhanh.
+- **Chạm (Trực tiếp):** Chạm đâu click đó, phù hợp cho máy tính bảng hoặc màn hình lớn.
+
+### Bàn phím 2 chế độ (nút `⌨`)
+- **Bàn phím máy tính:** Bàn phím ảo đầy đủ (gồm `Esc`, `Tab`, `Ctrl`, `Alt`, `Win`, `F1–F12`, phím mũi tên) gửi mã phím vật lý — dùng tốt cho **gõ mật khẩu ở màn hình đăng nhập/khoá Windows**, phím tắt (`Ctrl+C`, `Alt+Tab`...) và ứng dụng đồ hoạ. Tự động mở khi máy đang ở màn hình khoá/đăng nhập.
+- **Bàn phím điện thoại:** Dùng bàn phím gốc của iOS/Android để gõ tiếng Việt có dấu nhanh (Telex/VNI).
+
+### Clipboard 2 chiều
+- **Máy tính → Điện thoại:** Copy trên máy tính, chạm nhẹ vào màn hình điện thoại là nội dung đã tự vào clipboard điện thoại.
+- **Điện thoại → Máy tính:** Mở nút **📋 Clipboard** để gửi/dán nhanh, hoặc bật tự đồng bộ khi quay lại ứng dụng trong Cài đặt.
+
+### Truyền tệp 2 chiều (3 cách)
+1. **Gửi từ điện thoại lên máy tính:** Bấm **📁 Tệp** → tab **Gửi lên máy** → chọn ảnh/tệp. Tệp được lưu tự động vào thư mục **`Downloads\MiniRemote`** trên máy tính.
+2. **Lấy tệp từ máy tính về điện thoại:** Bấm **📁 Tệp** → tab **Lấy từ máy** → duyệt thư mục (Desktop, Documents, Downloads...) → bấm tải.
+3. **Gửi nhanh từ Windows sang điện thoại:** Trên máy tính đang kết nối, nhấp chuột phải vào bất kỳ tệp nào → **Send to** → **MiniRemote (gửi tới điện thoại)** → điện thoại sẽ hiện hộp thoại tải ngay.
+
+### Ctrl+Alt+Del & Chất lượng hình ảnh
+- Trong menu nhanh (`⋯`) của màn hình điều khiển: có nút **Ctrl+Alt+Del** (mở khoá/đăng nhập Windows), chọn **Chất lượng** (`Tự động`, `Mượt`, `Rõ nét`, `Siêu nét`) và xem thống kê mạng.
+
+---
+
+## 5. Thêm thiết bị khác & Thu hồi quyền truy cập
+
+- **Mời thêm thiết bị (điện thoại thứ 2, iPad, laptop):** Trong danh sách máy tính, bấm `⋯` → **Mời thiết bị mới** → quét QR trên thiết bị mới (mã dùng 1 lần, hết hạn sau 10 phút). Hoặc nhấp chuột phải vào biểu tượng **MiniRemote ở khay hệ thống (góc dưới phải Windows)** → **Hiện mã ghép nối**.
+- **Thu hồi thiết bị cũ / mất máy:** Bấm `⋯` → **Thiết bị được phép** → **Thu hồi** (hoặc mở trang quản lý local từ khay hệ thống trên máy tính). Thiết bị bị thu hồi sẽ mất quyền kết nối ngay lập tức.
+- **Cập nhật máy tính từ xa:** Bấm `⋯` → **Cập nhật máy này ngay** (hoặc từ khay hệ thống / trang quản lý local → **Kiểm tra cập nhật**).
+
+---
+
+## 6. Mẹo mạng để kết nối nhanh nhất
+
+Nếu máy tính và điện thoại ở hai mạng khác nhau (ví dụ máy ở nhà, điện thoại dùng 4G/5G), MiniRemote tự dùng UPnP/NAT-PMP và STUN để nối trực tiếp P2P; trong mạng công ty có tường lửa quá chặt (Symmetric NAT cả hai đầu), kết nối trực tiếp có thể không thông được.
+
+---
+
+## 7. Xử lý sự cố nhanh
+
+Mở PowerShell trên máy tính và chạy các lệnh sau (tại `C:\Program Files\MiniRemote\`):
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\build.ps1
-.\bin\mrhost.exe diag
+# Xem trạng thái dịch vụ, phiên bản, OpenH264 và số thiết bị tin cậy
+& "C:\Program Files\MiniRemote\mrhost.exe" status
+
+# Xem 100 dòng nhật ký mới nhất
+& "C:\Program Files\MiniRemote\mrhost.exe" logs
+
+# Kiểm tra kết nối mạng (STUN, UPnP, Signaling Nostr/MQTT)
+& "C:\Program Files\MiniRemote\mrhost.exe" diag --rtc
 ```
 
-## Mẹo mạng
-Để ưu tiên kết nối trực tiếp khi điều khiển từ 4G/5G, nên nối máy Windows (Host) trực tiếp vào modem nhà mạng bằng Wi-Fi hoặc dây LAN (không bắt buộc).
+---
 
-## Quản lý Host (Khay hệ thống)
-Khi MiniRemote đang chạy (chế độ Service hoặc `run-console`), biểu tượng **MiniRemote** xuất hiện ở khay hệ thống (System Tray) góc dưới phải Windows:
-- Bấm chuột phải/trái để mở **Trang quản lý local** (`127.0.0.1`, bảo vệ bằng token): tạo mã QR ghép nối mới, đổi tên máy, xem/thu hồi thiết bị tin cậy (ngắt ngay nếu đang kết nối), mở thư mục tải về (`Downloads\MiniRemote\`) và xem nhật ký phiên.
-- Ở chế độ Service, bấm **Thoát** trên khay hệ thống chỉ đóng biểu tượng khay, không tắt Windows Service đang chạy nền.
+## 8. Gỡ cài đặt
 
-## Cài đặt & Quản lý Windows Service (Dev CLI)
-Mở **PowerShell với quyền Administrator** (chuột phải PowerShell → *Run as Administrator*) tại thư mục dự án sau khi đã chạy `tools\build.ps1`:
+Mở **Settings → Apps → Installed apps** (hoặc **Control Panel → Uninstall a program**) → chọn **MiniRemote Host** → **Uninstall**.
 
-```powershell
-# Xem trước các bước (không cần Admin)
-.\bin\mrhost.exe install --dry-run
+- Trình gỡ cài đặt sẽ hỏi **"Bạn có muốn giữ lại dữ liệu ghép nối không?"** (mặc định: **Có**, để nếu cài lại sau này không cần ghép nối lại điện thoại; chọn **Không** để xoá sạch `%ProgramData%\MiniRemote`).
+- Dịch vụ Windows, luật tường lửa, Registry `SoftwareSASGeneration`, thiết lập nguồn điện (nếu đã thay đổi) và lối tắt SendTo đều được dọn dẹp / khôi phục tự động.
 
-# Cài đặt và khởi động Windows Service "MiniRemote" (cần Admin)
-.\bin\mrhost.exe install
+---
 
-# Cập nhật bản build mới mà giữ nguyên cấu hình & thiết bị đã ghép nối (cần Admin)
-.\bin\mrhost.exe update
+## Dành cho người phát triển / phát hành bản mới
 
-# Gỡ cài đặt Service — giữ lại dữ liệu & thiết bị đã ghép nối (cần Admin)
-.\bin\mrhost.exe uninstall
-
-# Gỡ sạch cả dữ liệu & khoá tại %ProgramData%\MiniRemote (cần Admin)
-.\bin\mrhost.exe uninstall --purge
-```
-
-Kiểm tra trạng thái & xem log (PowerShell thường hoặc Admin đều được):
-```powershell
-.\bin\mrhost.exe status
-.\bin\mrhost.exe logs
-```
-
-**Quay về chế độ `run-console` dự phòng:** Service và `run-console` không chạy song song (bảo vệ bằng mutex `Global\MiniRemoteHost`). Nếu muốn chạy `run-console` tạm thời, mở PowerShell Admin chạy `Stop-Service MiniRemote` (hoặc `.\bin\mrhost.exe uninstall`), rồi chạy `.\bin\mrhost.exe run-console` như cũ.
-
-## Gửi và nhận file
-Có 3 cách truyền tệp trực tiếp P2P giữa máy Windows và điện thoại/máy tính điều khiển:
-1. **Gửi lên máy:** bấm biểu tượng `📁` trên thanh lệnh → tab **Gửi lên máy** → chọn ảnh hoặc nhiều tệp (trên máy tính có thể kéo-thả thẳng vào màn hình). Tệp được lưu vào `Downloads\MiniRemote\` của tài khoản Windows đang đăng nhập.
-2. **Lấy từ máy:** bấm `📁` → tab **Lấy từ máy** → chọn thư mục (**Màn hình nền**, **Tải về**, **Tài liệu**, **Ảnh**, **Video**, hoặc các ổ đĩa) → chọn 1 hoặc nhiều tệp → bấm **Tải về điện thoại** (trên iPhone tải xong bấm **💾 Lưu** để lưu vào Tệp hoặc Ảnh).
-3. **Chuột phải trên Windows → Send to → MiniRemote:** khi đang điều khiển máy Windows, chuột phải 1 hoặc nhiều tệp trên máy tính → chọn **Send to** → **MiniRemote (gửi tới điện thoại)** → trên điện thoại hiện thẻ thông báo để bấm **Nhận** và **Lưu**.
-
-## Bàn phím trên điện thoại
-Nhấn biểu tượng `⌨` trên thanh lệnh để mở bàn phím (nhớ lựa chọn gần nhất; nhấn lại `⌨` để đổi chế độ hoặc ẩn):
-- **Bàn phím máy tính:** bàn phím QWERTY US đầy đủ gửi phím vật lý (scancode), tự động bật khi máy Windows ở màn hình khoá/đăng nhập để gõ mật khẩu, phím tắt `Ctrl`/`Alt`/`Win`/`F1–F12`/`Ctrl+Alt+Del`.
-- **Bàn phím điện thoại:** dùng bàn phím hệ thống iOS/Android để gõ tiếng Việt (Telex/VNI) kèm thanh phím `Ctrl/Alt/...` nằm ngay phía trên bàn phím.
-
-## Cài app điều khiển (PWA)
-Mở địa chỉ web MiniRemote (GitHub Pages) trên thiết bị điều khiển:
-- **iPhone / iPad (Safari):** nhấn nút **Chia sẻ** (`↑`) ở thanh dưới → chọn **Thêm vào Màn hình chính** (*Add to Home Screen*) → nhấn **Thêm**. *(Lưu ý: iOS tách riêng dữ liệu của app ngoài Màn hình chính với Safari; lần đầu mở app hãy quét lại mã ghép nối 1 lần bằng `mrhost.exe pair`.)*
-- **Android (Chrome / Edge):** nhấn nút **Cài ứng dụng** hiện trên màn hình (hoặc menu `⋮` → **Cài đặt ứng dụng**).
-- **Windows / macOS (Edge / Chrome):** nhấn biểu tượng **Cài đặt ứng dụng** trên thanh địa chỉ hoặc nút **Cài ứng dụng** ngay trong trang web.
+- Tạo cặp khoá ký phát hành (chỉ chạy 1 lần trên máy phát hành):
+  ```powershell
+  .\tools\new-release-key.ps1
+  ```
+  > **Cảnh báo bảo mật:** Khoá bí mật chỉ lưu tại `%USERPROFILE%\.miniremote\release-key` (ngoài thư mục repo, không bao giờ commit hay đưa lên GitHub Actions). **Hãy sao lưu tệp này cẩn thận** — nếu mất khoá bí mật, các máy đã cài sẽ không thể tự động cập nhật sang bản mới nữa (bắt buộc phải cài đè thủ công bằng file `MiniRemote-Setup` mới).
+- Đóng gói và phát hành bằng 1 lệnh:
+  ```powershell
+  .\tools\release.ps1 -Version 1.0.0 -Notes "Phát hành chính thức v1.0.0"
+  ```
+- Kiểm tra toàn bộ CI cục bộ trước khi push:
+  ```powershell
+  .\tools\check-ci.ps1
+  ```

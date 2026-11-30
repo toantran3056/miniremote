@@ -20,16 +20,20 @@ import (
 
 // Backend connects localui HTTP handlers to the running Host state.
 type Backend struct {
-	HostName      func() string
-	HostID        func() string
-	ActiveDevice  func() string
-	ListPeers     func() []config.TrustedPeer
-	RecentLogs    func() []string
-	CreatePair    func() (code string, exp int64, err error)
-	RevokePeer    func(signPub string) error
-	RenamePeer    func(signPub, newName string) error
-	DisconnectNow func()
-	RenameHost    func(newName string) error
+	HostName       func() string
+	HostID         func() string
+	Version        func() string
+	OpenH264Status func() string
+	UpdateStatus   func() any
+	CheckUpdate    func() (any, error)
+	ActiveDevice   func() string
+	ListPeers      func() []config.TrustedPeer
+	RecentLogs     func() []string
+	CreatePair     func() (code string, exp int64, err error)
+	RevokePeer     func(signPub string) error
+	RenamePeer     func(signPub, newName string) error
+	DisconnectNow  func()
+	RenameHost     func(newName string) error
 }
 
 // Server serves the local-only management web UI on 127.0.0.1:<random-port>
@@ -68,6 +72,7 @@ func Start(backend Backend) (*Server, error) {
 	mux.HandleFunc("/api/peer-rename", s.handlePeerRename)
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
 	mux.HandleFunc("/api/rename", s.handleRename)
+	mux.HandleFunc("/api/check-update", s.handleCheckUpdate)
 
 	s.srv = &http.Server{
 		Handler:           s.securityMiddleware(mux),
@@ -127,13 +132,40 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, map[string]any{
+	resp := map[string]any{
 		"hostName":     s.backend.HostName(),
 		"hostId":       s.backend.HostID(),
 		"activeDevice": s.backend.ActiveDevice(),
 		"peers":        s.backend.ListPeers(),
 		"logs":         s.backend.RecentLogs(),
-	})
+	}
+	if s.backend.Version != nil {
+		resp["version"] = s.backend.Version()
+	}
+	if s.backend.OpenH264Status != nil {
+		resp["openh264"] = s.backend.OpenH264Status()
+	}
+	if s.backend.UpdateStatus != nil {
+		resp["update"] = s.backend.UpdateStatus()
+	}
+	writeJSON(w, resp)
+}
+
+func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.backend.CheckUpdate == nil {
+		http.Error(w, "update check not available", http.StatusNotImplemented)
+		return
+	}
+	res, err := s.backend.CheckUpdate()
+	if err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "update": res})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "update": res})
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +310,7 @@ const indexHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>MiniRemote Host</h1>
+    <h1>MiniRemote Host <span id="verBadge" class="mono" style="font-size:0.85rem"></span></h1>
     <div class="row" style="margin-top:8px">
       <div>Host ID: <strong id="hostId" class="mono">...</strong></div>
       <div id="activeBadge" style="font-size:0.86rem;color:#4ade80"></div>
@@ -288,6 +320,11 @@ const indexHTML = `<!doctype html>
       <input id="nameInput" placeholder="Tên máy"/>
       <button class="sec" onclick="renameHost()">Đổi tên máy</button>
     </div>
+    <div class="row" style="margin-top:10px;justify-content:space-between">
+      <div class="mono" id="sysInfo"></div>
+      <button id="chkUpdBtn" class="sec" onclick="checkUpdate()">Kiểm tra cập nhật</button>
+    </div>
+    <div id="updMsg" class="mono" style="margin-top:6px;color:#38bdf8"></div>
   </div>
 
   <div class="card" id="pair">
@@ -333,6 +370,25 @@ function fmtTs(v){
 async function refresh(){
   const st = await api('/api/status');
   document.getElementById('hostId').textContent = st.hostId;
+  if(st.version) document.getElementById('verBadge').textContent = 'v' + st.version;
+  const infoParts = [];
+  if(st.openh264) infoParts.push('OpenH264: ' + st.openh264);
+  if(st.update){
+    const u = st.update;
+    const lastChk = u.lastCheckUnix ? fmtTs(u.lastCheckUnix) : 'chưa kiểm tra';
+    infoParts.push('Cập nhật (' + (u.autoUpdate ? 'tự động' : 'thủ công') + '): ' + lastChk);
+    const um = document.getElementById('updMsg');
+    if(u.state === 'pending_idle' && u.availableVersion){
+      um.textContent = 'Đã tải bản v' + u.availableVersion + ' — sẽ tự cài ngay khi phiên kết thúc.';
+    } else if(u.availableVersion){
+      um.textContent = 'Có bản mới v' + u.availableVersion + (u.availableNotes ? (' — ' + u.availableNotes) : '');
+    } else if(u.lastError){
+      um.textContent = 'Trạng thái cập nhật: ' + u.lastError;
+    } else if(u.state === 'up_to_date'){
+      um.textContent = 'Đang ở phiên bản mới nhất.';
+    }
+  }
+  document.getElementById('sysInfo').textContent = infoParts.join(' · ');
   const ni = document.getElementById('nameInput');
   if(document.activeElement !== ni) ni.value = st.hostName;
   const ab = document.getElementById('activeBadge');
@@ -397,7 +453,23 @@ async function renameHost(){
   await api('/api/rename','POST',{name});
   refresh();
 }
+async function checkUpdate(){
+  const btn = document.getElementById('chkUpdBtn');
+  const um = document.getElementById('updMsg');
+  btn.disabled = true;
+  um.textContent = 'Đang kiểm tra bản cập nhật mới...';
+  try{
+    const r = await api('/api/check-update','POST');
+    if(!r.ok && r.error){ um.textContent = 'Lỗi kiểm tra cập nhật: ' + r.error; }
+    else { await refresh(); }
+  } catch(e){
+    um.textContent = 'Lỗi: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
 refresh();
+if(new URLSearchParams(location.search).get('pair') === '1'){ createPair(); }
 setInterval(refresh, 4000);
 </script>
 </body>

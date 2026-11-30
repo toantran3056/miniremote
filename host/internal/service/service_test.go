@@ -109,4 +109,23 @@ func TestPlanInstallAndUninstallDryRun(t *testing.T) {
 	if !strings.Contains(uPurge, "--purge") {
 		t.Fatalf("uninstall with --purge should mention purging data:\n%s", uPurge)
 	}
+	if !strings.Contains(uPurge, "ngủ khi cắm sạc") {
+		t.Fatalf("uninstall should mention restoring power sleep setting:\n%s", uPurge)
+	}
+
+	upgSteps := strings.Join(PlanInstallWithOptions(`C:\Program Files\MiniRemote\mrhost.exe`, InstallOptions{
+		DataDir:       `C:\ProgramData\MiniRemote`,
+		FromSetup:     true,
+		Upgrade:       true,
+		HostName:      "PC-PhongKhach",
+		NoSleepOnAC:   true,
+		SetNoSleep:    true,
+		AutoUpdate:    true,
+		SetAutoUpdate: true,
+	}), "\n")
+	for _, want := range []string{"Nâng cấp đè bản cũ", "OpenH264", "PC-PhongKhach", "powercfg", "tự động cập nhật: BẬT"} {
+		if !strings.Contains(upgSteps, want) {
+			t.Fatalf("upgrade/setup install plan missing %q:\n%s", want, upgSteps)
+		}
+	}
 }

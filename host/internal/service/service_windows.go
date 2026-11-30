@@ -27,6 +27,7 @@ import (
 
 	"miniremote/host/internal/capture"
 	"miniremote/host/internal/config"
+	"miniremote/host/internal/encode"
 	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
 	"miniremote/host/internal/ipc"
@@ -35,8 +36,18 @@ import (
 	"miniremote/host/internal/netmap"
 	"miniremote/host/internal/peer"
 	mrsig "miniremote/host/internal/signal"
+	"miniremote/host/internal/updater"
 	"miniremote/host/internal/winutil"
 )
+
+var currentAppVersion = "1.0.0"
+
+// SetAppVersion sets the Host version string injected at build time.
+func SetAppVersion(v string) {
+	if strings.TrimSpace(v) != "" {
+		currentAppVersion = strings.TrimSpace(v)
+	}
+}
 
 const (
 	wtsConsoleConnect    = 1
@@ -145,6 +156,7 @@ type serviceRuntime struct {
 	id           *identity.Identity
 	trustedStore *config.TrustedStore
 	uiSrv        *localui.Server
+	upd          *updater.Updater
 
 	sessMu     sync.Mutex
 	sessions   map[string]*peer.Session
@@ -249,10 +261,49 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	r.id = id
 	r.trustedStore = trustedStore
 
+	// Initialize signed auto-updater
+	r.upd = updater.New(updater.Options{
+		CurrentVersion: currentAppVersion,
+		Repo:           cfg.Update.Repo,
+		DataDir:        r.dataDir,
+		AutoUpdate:     cfg.Update.IsAutoUpdateEnabled(),
+		ActiveSessions: r.activeSessionCount,
+		Logger:         r.logger,
+	})
+	go r.upd.RunLoop(ctx)
+
+	// Periodically retry downloading Cisco OpenH264 DLL if missing (e.g. installed while offline)
+	go r.ensureOpenH264Loop(ctx)
+
 	// Start Local Management UI (127.0.0.1 random port + bearer token)
 	uiSrv, err := localui.Start(localui.Backend{
-		HostName:     r.getHostName,
-		HostID:       func() string { return r.id.HostID() },
+		HostName: r.getHostName,
+		HostID:   func() string { return r.id.HostID() },
+		Version:  func() string { return currentAppVersion },
+		OpenH264Status: func() string {
+			present, verified, _ := encode.OpenH264Status(InstallDir, filepath.Dir(r.selfExe))
+			if present && verified {
+				return "Sẵn sàng (đã xác minh SHA-256)"
+			}
+			if present {
+				return "Sai SHA-256 (đang thử tải lại)"
+			}
+			return "Chưa tải (tạm dùng MF HW, sẽ tự tải lại)"
+		},
+		UpdateStatus: func() any {
+			return r.upd.Status()
+		},
+		CheckUpdate: func() (any, error) {
+			msg, err := r.triggerUpdateCheck(ctx)
+			st := r.upd.Status()
+			if err != nil {
+				return st, err
+			}
+			if msg != "" && st.AvailableNotes == "" && st.AvailableVersion == "" {
+				return st, nil
+			}
+			return st, nil
+		},
 		ActiveDevice: r.activeDeviceName,
 		ListPeers:    func() []config.TrustedPeer { return r.trustedStore.List() },
 		RecentLogs:   func() []string { return config.ReadRecentSessionLogs(r.dataDir, 40) },
@@ -556,6 +607,9 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							}
 							return winutil.WithSessionUserImpersonation(sid, fn)
 						},
+						OnUpdateNow: func() (string, error) {
+							return r.triggerUpdateCheck(ctx)
+						},
 						OnClosed: func(sid string) {
 							r.sessMu.Lock()
 							delete(r.sessions, sid)
@@ -573,6 +627,9 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							if remaining == 0 {
 								r.sendAgentControl(ipc.ControlPayload{Cmd: "set_active", Active: false})
 								winutil.SetAwake(false)
+								if r.upd != nil {
+									r.upd.OnSessionEnded()
+								}
 							}
 							r.logger.Info("session closed", "session", sid, "remaining", remaining)
 						},
@@ -595,10 +652,11 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				r.sessMu.Unlock()
 
 				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
-					"type":       "welcome",
-					"sessionId":  msg.SessionID,
-					"iceServers": iceServers,
-					"screen":     map[string]int{"w": 0, "h": 0},
+					"type":        "welcome",
+					"sessionId":   msg.SessionID,
+					"iceServers":  iceServers,
+					"hostVersion": currentAppVersion,
+					"screen":      map[string]int{"w": 0, "h": 0},
 				})
 
 			case "offer":
@@ -1110,6 +1168,13 @@ func (r *serviceRuntime) handleTrayClient(conn *ipc.PipeConn) {
 				resp.OK = false
 				resp.Error = err.Error()
 			}
+		case "check_update":
+			msg, err := r.triggerUpdateCheck(context.Background())
+			resp.Detail = msg
+			if err != nil {
+				resp.OK = false
+				resp.Error = err.Error()
+			}
 		default:
 			resp.OK = false
 			resp.Error = "unknown cmd"
@@ -1388,4 +1453,60 @@ func (r *serviceRuntime) revokeAndDisconnect(targetPub string) error {
 		s.Close()
 	}
 	return nil
+}
+
+func (r *serviceRuntime) activeSessionCount() int {
+	r.sessMu.Lock()
+	defer r.sessMu.Unlock()
+	return len(r.sessions)
+}
+
+func (r *serviceRuntime) triggerUpdateCheck(ctx context.Context) (string, error) {
+	if r.upd == nil {
+		return "", errors.New("trình cập nhật chưa sẵn sàng")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	applied, deferred, err := r.upd.CheckAndApply(checkCtx, true)
+	if err != nil {
+		return "", err
+	}
+	st := r.upd.Status()
+	if applied {
+		return fmt.Sprintf("Đang cài đặt bản mới v%s...", st.AvailableVersion), nil
+	}
+	if deferred {
+		return fmt.Sprintf("Đã tải bản mới v%s — sẽ tự cài đặt ngay khi phiên điều khiển kết thúc.", st.AvailableVersion), nil
+	}
+	return fmt.Sprintf("Đang ở phiên bản mới nhất (v%s).", currentAppVersion), nil
+}
+
+func (r *serviceRuntime) ensureOpenH264Loop(ctx context.Context) {
+	targetDir := InstallDir
+	if exeDir := filepath.Dir(r.selfExe); exeDir != "" {
+		targetDir = exeDir
+	}
+	if encode.VerifyOpenH264DLL(filepath.Join(targetDir, encode.OpenH264DLLName)) {
+		return
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(15 * time.Second):
+	}
+	for ctx.Err() == nil {
+		dlCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		p, err := encode.EnsureOpenH264DLL(dlCtx, targetDir)
+		cancel()
+		if err == nil {
+			r.logger.Info("downloaded and verified Cisco OpenH264 DLL", "path", p)
+			return
+		}
+		r.logger.Warn("Cisco OpenH264 DLL retry failed (will retry in 30m)", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Minute):
+		}
+	}
 }

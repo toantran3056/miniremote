@@ -15,6 +15,7 @@ export interface SavedHost {
   pairedAt: number;
   lastConnectedAt?: number;
   qualityPreset?: QualityPreset;
+  hostVersion?: string;
 }
 
 interface StoredIdentityRecord {
