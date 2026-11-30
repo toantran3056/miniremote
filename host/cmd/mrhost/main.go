@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -36,8 +39,8 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.0.1".
-var appVersion = "1.0.1"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.1.0".
+var appVersion = "1.1.0"
 
 func main() {
 	service.SetAppVersion(appVersion)
@@ -92,6 +95,8 @@ func main() {
 		runWaitRunningCmd(os.Args[2:])
 	case "release-keygen":
 		runReleaseKeygenCmd(os.Args[2:])
+	case "release-key-encrypt":
+		runReleaseKeyEncryptCmd(os.Args[2:])
 	case "sign-manifest":
 		runSignManifestCmd(os.Args[2:])
 	default:
@@ -226,7 +231,17 @@ func runReleaseKeygenCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "keygen failed: %v\n", err)
 		os.Exit(1)
 	}
-	if err := os.WriteFile(*privOut, []byte(priv+"\n"), 0o600); err != nil {
+	var privContent []byte
+	if pass := os.Getenv("MR_RELEASE_PASSPHRASE"); pass != "" {
+		privContent, err = updater.EncryptReleaseKey(priv, pass)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "encrypt private key failed: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		privContent = []byte(priv + "\n")
+	}
+	if err := os.WriteFile(*privOut, privContent, 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "write private key: %v\n", err)
 		os.Exit(1)
 	}
@@ -238,6 +253,46 @@ func runReleaseKeygenCmd(args []string) {
 		}
 	}
 	fmt.Println(pub)
+}
+
+func runReleaseKeyEncryptCmd(args []string) {
+	fs := flag.NewFlagSet("release-key-encrypt", flag.ExitOnError)
+	keyPath := fs.String("key", "", "path to existing plaintext Ed25519 release private key")
+	_ = fs.Parse(args)
+	if *keyPath == "" {
+		fmt.Fprintln(os.Stderr, "usage: mrhost release-key-encrypt --key <path>")
+		os.Exit(1)
+	}
+	pass := os.Getenv("MR_RELEASE_PASSPHRASE")
+	if len(pass) < 8 {
+		fmt.Fprintln(os.Stderr, "MR_RELEASE_PASSPHRASE must be at least 8 characters")
+		os.Exit(1)
+	}
+	raw, err := os.ReadFile(*keyPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read key: %v\n", err)
+		os.Exit(1)
+	}
+	if updater.IsEncryptedReleaseKey(raw) {
+		fmt.Fprintln(os.Stderr, "key is already encrypted")
+		os.Exit(1)
+	}
+	enc, err := updater.EncryptReleaseKey(string(raw), pass)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "encrypt key: %v\n", err)
+		os.Exit(1)
+	}
+	tmp := *keyPath + ".enc.tmp"
+	if err := os.WriteFile(tmp, enc, 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "write encrypted key: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.Rename(tmp, *keyPath); err != nil {
+		_ = os.Remove(tmp)
+		fmt.Fprintf(os.Stderr, "replace key file: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Encrypted release key in-place (scrypt + AES-256-GCM): %s\n", *keyPath)
 }
 
 func runSignManifestCmd(args []string) {
@@ -255,12 +310,17 @@ func runSignManifestCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "read manifest: %v\n", err)
 		os.Exit(1)
 	}
-	privBytes, err := os.ReadFile(*keyPath)
+	privRaw, err := os.ReadFile(*keyPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read private key: %v\n", err)
 		os.Exit(1)
 	}
-	sig, err := updater.SignManifest(raw, string(privBytes))
+	privB64, err := updater.DecryptReleaseKey(privRaw, os.Getenv("MR_RELEASE_PASSPHRASE"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "decrypt private key: %v\n", err)
+		os.Exit(1)
+	}
+	sig, err := updater.SignManifest(raw, privB64)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sign manifest: %v\n", err)
 		os.Exit(1)
@@ -333,10 +393,16 @@ func runDiag(args []string) {
 	fs := flag.NewFlagSet("diag", flag.ExitOnError)
 	checkSignal := fs.Bool("signal", false, "probe Nostr relays (kind 25050) and MQTT brokers live")
 	checkRTC := fs.Bool("rtc", false, "probe STUN (IPv4/IPv6 + NAT type), TURN Allocate (UDP/TCP/TLS), and TURN usage")
+	checkSecurity := fs.Bool("security", false, "print Host security summary (trusted devices, stale >90d, updater keys, binary integrity)")
 	dataDir := fs.String("data-dir", config.DefaultDataDir(), "config & state directory")
 	nostrCSV := fs.String("nostr-relays", "", "comma-separated Nostr relay URLs (overrides defaults)")
 	mqttCSV := fs.String("mqtt-brokers", "", "comma-separated MQTT WSS broker URLs (overrides defaults)")
 	_ = fs.Parse(args)
+
+	if *checkSecurity {
+		runSecurityDiag(*dataDir)
+		return
+	}
 
 	fmt.Printf("mrhost %s diagnostics\n", appVersion)
 	hw := encode.DetectHardware()
@@ -1325,4 +1391,76 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func runSecurityDiag(dataDir string) {
+	fmt.Printf("MiniRemote Security Diagnostics (v%s)\n", appVersion)
+	fmt.Printf("============================================================\n")
+
+	if exe, err := os.Executable(); err == nil {
+		sha := "(không đọc được)"
+		if f, oErr := os.Open(exe); oErr == nil {
+			h := sha256.New()
+			if _, cErr := io.Copy(h, f); cErr == nil {
+				sha = hex.EncodeToString(h.Sum(nil))
+			}
+			_ = f.Close()
+		}
+		fmt.Printf("  Bản đang chạy    : v%s (%s)\n", appVersion, exe)
+		fmt.Printf("  SHA-256 binary   : %s\n", sha)
+	}
+
+	pubKeys := updater.EffectivePubKeysB64()
+	if len(pubKeys) > 0 {
+		fmt.Printf("  Khoá xác thực UD : %d khoá Ed25519 nhúng sẵn (xác thực chữ ký BẬT)\n", len(pubKeys))
+	} else {
+		fmt.Printf("  Khoá xác thực UD : CHƯA NHÚNG (tự động cập nhật đang bị tắt)\n")
+	}
+
+	if cfg, err := config.LoadConfig(dataDir); err == nil {
+		autoStr := "Tắt"
+		if cfg.Update.IsAutoUpdateEnabled() {
+			autoStr = "Bật"
+		}
+		fmt.Printf("  Tự động cập nhật : %s\n", autoStr)
+	}
+
+	present, verified, dllPath := encode.OpenH264Status(service.InstallDir)
+	if present && verified {
+		fmt.Printf("  OpenH264 DLL     : HỢP LỆ (SHA-256 khớp Cisco: %s)\n", dllPath)
+	} else if present {
+		fmt.Printf("  OpenH264 DLL     : CẢNH BÁO — sai SHA-256 (%s)\n", dllPath)
+	} else {
+		fmt.Printf("  OpenH264 DLL     : Chưa tải (tạm dùng MF HW)\n")
+	}
+
+	dpapiPath := config.IdentityDPAPIPath(dataDir)
+	if _, err := os.Stat(dpapiPath); err == nil {
+		fmt.Printf("  Khoá Host DPAPI  : HỢP LỆ (%s)\n", dpapiPath)
+	} else {
+		fmt.Printf("  Khoá Host DPAPI  : Chưa khởi tạo (%s)\n", dpapiPath)
+	}
+	fmt.Printf("  Named Pipe ACL   : Agent=SYSTEM-only + exe check | Tray=SYSTEM/Admins/IU + exe check\n")
+	fmt.Printf("  Local UI         : 127.0.0.1 + random bearer token + Host/Origin check + xác nhận thu hồi/tạo QR\n")
+
+	if ts, err := config.LoadTrustedStore(dataDir); err == nil {
+		peers := ts.List()
+		nowUnix := time.Now().Unix()
+		var stale []config.TrustedPeer
+		for _, p := range peers {
+			if p.IsStale(nowUnix) {
+				stale = append(stale, p)
+			}
+		}
+		fmt.Printf("  Thiết bị tin cậy : %d (lâu không dùng >90 ngày: %d)\n", len(peers), len(stale))
+		for _, p := range stale {
+			lastStr := "chưa từng kết nối"
+			if p.LastConnectedAt > 0 {
+				lastStr = time.Unix(p.LastConnectedAt, 0).Format("2006-01-02")
+			}
+			fmt.Printf("    [!] %s — lần cuối: %s (gợi ý thu hồi)\n", p.DeviceName, lastStr)
+		}
+	} else {
+		fmt.Printf("  Thiết bị tin cậy : Không đọc được (%v)\n", err)
+	}
 }

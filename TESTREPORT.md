@@ -1,6 +1,6 @@
 # MiniRemote — Phase 11 Final Test Report (Checklist)
 
-> **Phiên bản test:** `v1.0.0` (Host `MiniRemote-Setup-1.0.0.exe` + PWA `https://toantran3056.github.io/miniremote/`)  
+> **Phiên bản test:** `v1.1.0` (Host `MiniRemote-Setup-1.1.0.exe` + PWA `https://toantran3056.github.io/miniremote/`)  
 > **Ngày test:** ____ / ____ / 2026  
 > **Người test:** ________________________
 
@@ -10,13 +10,14 @@
 
 | # | Kịch bản | Kết quả | Ghi chú |
 |---|----------|---------|---------|
-| 1.1 | Chạy `MiniRemote-Setup-1.0.0.exe` trên Windows 10/11 x64 sạch (không có Go/Node/MinGW/repo) | [ ] ĐẠT / [ ] LỖI | SmartScreen "More info → Run anyway" hoạt động bình thường |
+| 1.1 | Chạy `MiniRemote-Setup-1.1.0.exe` trên Windows 10/11 x64 sạch (không có Go/Node/MinGW/repo) | [ ] ĐẠT / [ ] LỖI | SmartScreen "More info → Run anyway" hoạt động bình thường |
 | 1.2 | Wizard hiện tiếng Việt, tên máy mặc định = tên Windows, 2 tuỳ chọn mặc định BẬT | [ ] ĐẠT / [ ] LỖI | |
 | 1.3 | Tự tải & xác minh SHA-256 `openh264-2.7.0-win64.dll` từ Cisco (`mrhost.exe status` báo Sẵn sàng) | [ ] ĐẠT / [ ] LỖI | |
 | 1.4 | Hoàn tất cài đặt → tự mở trang quản lý local hiển thị ngay mã QR ghép nối | [ ] ĐẠT / [ ] LỖI | |
 | 1.5 | Quét QR bằng điện thoại → kết nối điều khiển được ngay | [ ] ĐẠT / [ ] LỖI | |
 | 1.6 | Cài offline (tắt mạng lúc cài) → cài đặt vẫn hoàn tất; bật mạng lại → dịch vụ tự tải OpenH264 | [ ] ĐẠT / [ ] LỖI | |
 | 1.7 | Gỡ cài đặt (Apps & Features): hỏi giữ dữ liệu ghép nối; khôi phục nguồn điện, tường lửa, SAS, SendTo | [ ] ĐẠT / [ ] LỖI | |
+| 1.8 | Bảo mật `v1.1.0`: `mrhost.exe diag --security` sạch; thiết bị cũ tự xoay khoá WebCrypto non-extractable không cần ghép lại; thiết bị khác nhận cảnh báo `"<thiết bị X> vừa kết nối lúc HH:MM"`; `localui` hiện IP nguồn & xác nhận khi tạo QR/thu hồi | [ ] ĐẠT / [ ] LỖI | |
 
 ---
 

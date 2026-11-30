@@ -23,8 +23,22 @@ if (-not (Test-Path $mrhost)) {
 }
 
 New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
-$pubKey = & $mrhost release-keygen --priv-out $PrivPath --pub-out $PubPath
-if ($LASTEXITCODE -ne 0) { throw "release-keygen failed" }
+$sec1 = Read-Host "Đặt mật khẩu mã hoá khoá phát hành (tối thiểu 8 ký tự)" -AsSecureString
+$sec2 = Read-Host "Nhập lại mật khẩu để xác nhận" -AsSecureString
+$p1 = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec1))
+$p2 = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec2))
+if ($p1 -ne $p2 -or $p1.Length -lt 8) {
+    Write-Host "Mật khẩu không khớp hoặc dưới 8 ký tự." -ForegroundColor Red
+    exit 1
+}
+try {
+    $env:MR_RELEASE_PASSPHRASE = $p1
+    $pubKey = & $mrhost release-keygen --priv-out $PrivPath --pub-out $PubPath
+    if ($LASTEXITCODE -ne 0) { throw "release-keygen failed" }
+} finally {
+    Remove-Item Env:\MR_RELEASE_PASSPHRASE -ErrorAction SilentlyContinue
+    $p1 = $null; $p2 = $null
+}
 
 Write-Host ""
 Write-Host "=== ĐÃ TẠO CẶP KHOÁ KÝ PHÁT HÀNH (Ed25519) ===" -ForegroundColor Green

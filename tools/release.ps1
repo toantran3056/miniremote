@@ -94,8 +94,22 @@ $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
 [System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding $false))
 
 $mrhost = Join-Path $Root "bin\mrhost.exe"
-& $mrhost sign-manifest --manifest $manifestPath --key $KeyPath --out $sigPath
-if ($LASTEXITCODE -ne 0) { throw "sign-manifest failed" }
+$keyText = Get-Content -Raw $KeyPath
+$isEncrypted = ($keyText.TrimStart().StartsWith("{") -and $keyText.Contains('"kdf"'))
+if ($isEncrypted -and -not $env:MR_RELEASE_PASSPHRASE) {
+    $sec = Read-Host "Nhập mật khẩu giải mã khoá phát hành ($KeyPath)" -AsSecureString
+    $env:MR_RELEASE_PASSPHRASE = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+        [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    )
+}
+try {
+    & $mrhost sign-manifest --manifest $manifestPath --key $KeyPath --out $sigPath
+    if ($LASTEXITCODE -ne 0) { throw "sign-manifest failed" }
+} finally {
+    if ($isEncrypted) {
+        Remove-Item Env:\MR_RELEASE_PASSPHRASE -ErrorAction SilentlyContinue
+    }
+}
 
 Write-Host ""
 Write-Host "Release artifacts ready in ${DistDir}:" -ForegroundColor Green

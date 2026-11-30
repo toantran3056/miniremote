@@ -132,11 +132,16 @@ export function HostManageModal({ mode, host, identity, settings, onHostUpdated,
               Quét mã này trên thiết bị mới để nó điều khiển được <strong>{host.name}</strong>. Dùng 1 lần, hết hạn
               sau 10 phút.
             </div>
-            {invite.qrSvg && (
-              <div
-                style={{ background: '#fff', padding: 10, borderRadius: 12 }}
-                dangerouslySetInnerHTML={{ __html: invite.qrSvg }}
-              />
+            {invite.qrSvg && invite.qrSvg.trim().startsWith('<svg') && (
+              <div style={{ background: '#fff', padding: 10, borderRadius: 12 }}>
+                <img
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(invite.qrSvg)}`}
+                  alt="QR ghép nối MiniRemote"
+                  width={220}
+                  height={220}
+                  style={{ display: 'block' }}
+                />
+              </div>
             )}
             <textarea readOnly rows={3} style={styles.codeBox} value={invite.code} />
             <div style={{ display: 'flex', gap: 8, width: '100%' }}>
@@ -184,18 +189,35 @@ export function HostManageModal({ mode, host, identity, settings, onHostUpdated,
             ) : (
               peersData.peers.map((p) => {
                 const isSelf = p.signPub === peersData.selfPub;
+                const refTs = p.lastConnectedAt || p.pairedAt || 0;
+                const isStale = refTs > 0 && Math.floor(Date.now() / 1000) - refTs > 90 * 24 * 3600;
                 return (
                   <div key={p.signPub} style={styles.peerRow}>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ fontWeight: 600, fontSize: '0.92rem' }}>
                         {p.deviceName || 'Thiết bị'}{' '}
                         {isSelf && <span style={{ color: '#4ade80', fontSize: '0.75rem' }}>(Thiết bị này)</span>}
+                        {isStale && !isSelf && (
+                          <span
+                            style={{
+                              background: '#78350f',
+                              color: '#fde68a',
+                              padding: '2px 6px',
+                              borderRadius: 6,
+                              fontSize: '0.72rem',
+                              marginLeft: 4,
+                            }}
+                          >
+                            Lâu không dùng — gợi ý thu hồi
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginTop: 2 }}>
                         Ghép: {formatUnixTimestamp(p.pairedAt, settings.lang)}
                       </div>
                       <div style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
                         Lần kết nối cuối: {formatUnixTimestamp(p.lastConnectedAt, settings.lang)}
+                        {p.lastIp ? ` · IP: ${p.lastIp}` : ''}
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>

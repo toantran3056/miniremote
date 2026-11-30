@@ -1,13 +1,14 @@
 import { bytesToUtf8, toBase64Url, utf8ToBytes } from '../crypto/encoding';
 import { decodePubKey32, type DeviceIdentity, topicFromPubB64 } from '../crypto/identity';
-import type { SavedHost } from '../crypto/store';
+import { markHostKeyRotated, type SavedHost } from '../crypto/store';
+import { signDetachedAsync } from '../crypto/webcrypto';
 import {
   DEFAULT_MQTT_BROKERS,
   DEFAULT_NOSTR_RELAYS,
   mqttTopicControllerIn,
   mqttTopicHostIn,
 } from '../signal/defaults';
-import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
+import { EnvelopeVerifier, sealEnvelopeAsync } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
 import type { EndpointStatus } from '../signal/nostr';
 import {
@@ -50,6 +51,7 @@ export interface RemoteTrustedPeer {
   deviceName: string;
   pairedAt: number;
   lastConnectedAt?: number;
+  lastIp?: string;
   invitedBy?: string;
 }
 
@@ -236,13 +238,15 @@ export class RtcClient {
       },
       onMessage: (d) => {
         if (this.stopped) return;
-        try {
-          const { plaintext } = this.verifier.open(d.envelope);
-          const msg = JSON.parse(bytesToUtf8(plaintext)) as Record<string, unknown>;
-          void this.handleSignalMessage(msg);
-        } catch {
-          // Ignore invalid or unrelated envelopes silently
-        }
+        void this.verifier
+          .openAsync(d.envelope)
+          .then(({ plaintext }) => {
+            const msg = JSON.parse(bytesToUtf8(plaintext)) as Record<string, unknown>;
+            void this.handleSignalMessage(msg);
+          })
+          .catch(() => {
+            // Ignore invalid or unrelated envelopes silently
+          });
       },
     });
     this.mux.start();
@@ -540,7 +544,7 @@ export class RtcClient {
   private async sendSignal(payload: Record<string, unknown>): Promise<void> {
     if (!this.mux) return;
     try {
-      const env = sealEnvelope(
+      const env = await sealEnvelopeAsync(
         this.opts.identity,
         this.opts.host.hostSignPub,
         this.hostBoxPub,
@@ -671,6 +675,27 @@ export class RtcClient {
       this.state.timings.totalMs = this.state.timings.dcMs;
       this.emitState();
       this.startPingAndStats();
+      // Seamless migration: if this paired device still uses legacy extractable keys,
+      // rotate to the pending non-extractable WebCrypto keypair over this authenticated channel.
+      const nextId = this.opts.identity.pendingUpgrade;
+      if (nextId && this.opts.host.keyRotatedTo !== nextId.signPubB64) {
+        void (async () => {
+          try {
+            const proofMsg = utf8ToBytes(
+              `mr-rotate:${this.opts.identity.signPubB64}:${nextId.signPubB64}:${nextId.boxPubB64}`,
+            );
+            const proofSig = toBase64Url(await signDetachedAsync(nextId, proofMsg));
+            this.sendCtl({
+              t: 'key_rotate',
+              newSignPub: nextId.signPubB64,
+              newBoxPub: nextId.boxPubB64,
+              proofSig,
+            });
+          } catch {
+            // Non-fatal; will retry on next connection
+          }
+        })();
+      }
     };
     ctl.onclose = () => {
       this.state.ctlState = 'closed';
@@ -889,6 +914,17 @@ export class RtcClient {
           msg: String(msg.msg ?? ''),
         });
         break;
+      case 'key_rotated': {
+        const nextId = this.opts.identity.pendingUpgrade;
+        if (msg.ok && nextId) {
+          void markHostKeyRotated(this.opts.host.hostSignPub, nextId.signPubB64).then((promoted) => {
+            if (promoted) {
+              this.opts.onNotice?.('Đã nâng cấp khoá bảo mật thiết bị (không thể trích xuất).');
+            }
+          });
+        }
+        break;
+      }
       case 'invited':
         this.opts.onInvited?.({
           ok: Boolean(msg.ok),

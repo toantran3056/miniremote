@@ -214,3 +214,64 @@ func TestUpdaterDefersWhenSessionActiveAndRejectsBadHash(t *testing.T) {
 		t.Fatalf("expected verified setup file at %s: %v", appliedPath, err)
 	}
 }
+
+func TestEncryptedReleaseKeyAndHandover(t *testing.T) {
+	oldPub, oldPriv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair old: %v", err)
+	}
+	newPub, newPriv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair new: %v", err)
+	}
+
+	// 1. Password-encrypted release key roundtrip + wrong password rejected
+	enc, err := EncryptReleaseKey(newPriv, "CorrectHorseBatteryStaple!")
+	if err != nil {
+		t.Fatalf("EncryptReleaseKey: %v", err)
+	}
+	if !IsEncryptedReleaseKey(enc) {
+		t.Fatalf("expected IsEncryptedReleaseKey=true")
+	}
+	if _, err := DecryptReleaseKey(enc, "wrong-password"); err == nil {
+		t.Fatalf("expected error on wrong password")
+	}
+	dec, err := DecryptReleaseKey(enc, "CorrectHorseBatteryStaple!")
+	if err != nil || dec != newPriv {
+		t.Fatalf("DecryptReleaseKey mismatch: err=%v", err)
+	}
+
+	// 2. Emergency key handover: old trusted key endorses newPub; manifest signed by newPriv
+	hoSig, err := SignManifest([]byte("mr-key-handover:"+newPub), oldPriv)
+	if err != nil {
+		t.Fatalf("SignManifest handover: %v", err)
+	}
+	sum := sha256.Sum256([]byte("new-setup"))
+	m := Manifest{
+		Version: "2.0.0",
+		URL:     "https://github.com/toantran3056/miniremote/releases/download/v2.0.0/MiniRemote-Setup-2.0.0.exe",
+		SHA256:  hex.EncodeToString(sum[:]),
+		Size:    9,
+		Handover: &KeyHandover{
+			NewPubKey:   newPub,
+			HandoverSig: hoSig,
+		},
+	}
+	raw, _ := json.Marshal(m)
+	sig, err := SignManifest(raw, dec)
+	if err != nil {
+		t.Fatalf("SignManifest new: %v", err)
+	}
+	got, err := VerifyManifest(raw, sig, oldPub)
+	if err != nil || got.Version != "2.0.0" {
+		t.Fatalf("expected valid handover verification, got err=%v", err)
+	}
+
+	// Tampered handover endorsement must be rejected
+	m.Handover.HandoverSig = sig
+	rawBad, _ := json.Marshal(m)
+	sigBad, _ := SignManifest(rawBad, dec)
+	if _, err := VerifyManifest(rawBad, sigBad, oldPub); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for bad handover, got: %v", err)
+	}
+}

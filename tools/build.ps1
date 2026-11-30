@@ -48,6 +48,7 @@ if (-not $WebOnly) {
     Push-Location (Join-Path $Root "host")
     try {
         $env:CGO_ENABLED = "1"
+        $env:GOFLAGS = "-mod=readonly"
         $outDir = Join-Path $Root "bin"
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 

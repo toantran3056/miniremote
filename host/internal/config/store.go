@@ -142,7 +142,20 @@ type TrustedPeer struct {
 	DeviceName      string `json:"deviceName"`
 	PairedAt        int64  `json:"pairedAt"`
 	LastConnectedAt int64  `json:"lastConnectedAt,omitempty"`
+	LastIP          string `json:"lastIp,omitempty"`
 	InvitedBy       string `json:"invitedBy,omitempty"`
+}
+
+// StaleThresholdSec is 90 days in seconds.
+const StaleThresholdSec = 90 * 24 * 60 * 60
+
+// IsStale reports whether this trusted device has not connected for more than 90 days.
+func (p TrustedPeer) IsStale(nowUnix int64) bool {
+	ref := p.LastConnectedAt
+	if ref == 0 {
+		ref = p.PairedAt
+	}
+	return ref > 0 && (nowUnix-ref) > StaleThresholdSec
 }
 
 // TrustedStore manages the persistent allowlist in trusted.json.
@@ -242,6 +255,10 @@ func (ts *TrustedStore) Add(peer TrustedPeer) error {
 }
 
 func (ts *TrustedStore) TouchConnected(signPub string) {
+	ts.TouchConnectedWithIP(signPub, "")
+}
+
+func (ts *TrustedStore) TouchConnectedWithIP(signPub, remoteIP string) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	p, ok := ts.peers[signPub]
@@ -249,8 +266,36 @@ func (ts *TrustedStore) TouchConnected(signPub string) {
 		return
 	}
 	p.LastConnectedAt = time.Now().Unix()
+	if remoteIP != "" {
+		p.LastIP = remoteIP
+	}
 	ts.peers[signPub] = p
 	_ = ts.saveLocked()
+}
+
+// RotatePeer atomically replaces oldSignPub with newSignPub and newBoxPub while
+// preserving device metadata (used for seamless Controller upgrade to non-extractable keys).
+func (ts *TrustedStore) RotatePeer(oldSignPub, newSignPub, newBoxPub string) (string, error) {
+	if _, err := identity.DecodePubKey32(newSignPub); err != nil {
+		return "", fmt.Errorf("invalid newSignPub: %w", err)
+	}
+	if _, err := identity.DecodePubKey32(newBoxPub); err != nil {
+		return "", fmt.Errorf("invalid newBoxPub: %w", err)
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	p, ok := ts.peers[oldSignPub]
+	if !ok {
+		return "", errors.New("peer not found")
+	}
+	p.SignPub = newSignPub
+	p.BoxPub = newBoxPub
+	delete(ts.peers, oldSignPub)
+	ts.peers[newSignPub] = p
+	if err := ts.saveLocked(); err != nil {
+		return "", err
+	}
+	return p.DeviceName, nil
 }
 
 func (ts *TrustedStore) Revoke(signPub string) bool {

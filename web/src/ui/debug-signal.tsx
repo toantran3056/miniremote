@@ -17,7 +17,7 @@ import {
   mqttTopicHostIn,
   mqttTopicPresence,
 } from '../signal/defaults';
-import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
+import { EnvelopeVerifier, sealEnvelopeAsync } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
 import type { Delivery, EndpointStatus } from '../signal/nostr';
 
@@ -146,56 +146,58 @@ function DebugSignalApp() {
 
       // For duplicate arrivals of a pong, still measure per-transport RTT by decoding with a stateless check
       // (only first arrival updates the replay cache via verifier.open).
-      let payloadObj: Record<string, unknown> | null = null;
-      if (!isDup) {
-        try {
-          const { plaintext } = verifier.open(d.envelope);
-          payloadObj = JSON.parse(bytesToUtf8(plaintext)) as Record<string, unknown>;
-        } catch (err) {
-          addLog(`Bỏ qua gói lỗi (${d.sourceKind}): ${err instanceof Error ? err.message : String(err)}`);
-          return;
-        }
-      } else {
-        // Re-verify signature & open without replay cache solely for per-transport RTT stats
-        try {
-          const statVerifier = new EnvelopeVerifier({
-            self: identity,
-            lookupPeerBoxPub: (pub) => (pub === parsed.hostSignPub ? hostBoxRaw : undefined),
-          });
-          const { plaintext } = statVerifier.open(d.envelope);
-          payloadObj = JSON.parse(bytesToUtf8(plaintext)) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-      }
-
-      if (!payloadObj) return;
-
-      if (payloadObj.type === 'paired' && payloadObj.ok === true && !isDup) {
-        const hName = String(payloadObj.hostName ?? parsed.name);
-        setPairedHostName(hName);
-        addLog(`Ghép nối thành công với Host "${hName}" (qua ${d.sourceKind} ${d.sourceUrl})`);
-      } else if (payloadObj.type === 'pong') {
-        const seq = Number(payloadObj.seq ?? 0);
-        const sentAt = Number(payloadObj.sentAt ?? 0);
-        const rttMs = Math.max(0, d.receivedAt - sentAt);
-        const hostRxKind = payloadObj.rxKind ? String(payloadObj.rxKind) : undefined;
-        const hostRxUrl = payloadObj.rxUrl ? String(payloadObj.rxUrl) : undefined;
-
-        setPings((prev) =>
-          prev.map((p) => {
-            if (p.seq !== seq) return p;
-            if (p.arrivals.some((a) => a.url === d.sourceUrl)) return p;
-            return {
-              ...p,
-              arrivals: [...p.arrivals, { kind: d.sourceKind, url: d.sourceUrl, rttMs, hostRxKind, hostRxUrl }],
-            };
-          }),
-        );
+      void (async () => {
+        let payloadObj: Record<string, unknown> | null = null;
         if (!isDup) {
-          addLog(`Pong #${seq}: ${rttMs} ms (về qua ${d.sourceKind}, Host nhận qua ${hostRxKind ?? '?'})`);
+          try {
+            const { plaintext } = await verifier.openAsync(d.envelope);
+            payloadObj = JSON.parse(bytesToUtf8(plaintext)) as Record<string, unknown>;
+          } catch (err) {
+            addLog(`Bỏ qua gói lỗi (${d.sourceKind}): ${err instanceof Error ? err.message : String(err)}`);
+            return;
+          }
+        } else {
+          // Re-verify signature & open without replay cache solely for per-transport RTT stats
+          try {
+            const statVerifier = new EnvelopeVerifier({
+              self: identity,
+              lookupPeerBoxPub: (pub) => (pub === parsed.hostSignPub ? hostBoxRaw : undefined),
+            });
+            const { plaintext } = await statVerifier.openAsync(d.envelope);
+            payloadObj = JSON.parse(bytesToUtf8(plaintext)) as Record<string, unknown>;
+          } catch {
+            return;
+          }
         }
-      }
+
+        if (!payloadObj) return;
+
+        if (payloadObj.type === 'paired' && payloadObj.ok === true && !isDup) {
+          const hName = String(payloadObj.hostName ?? parsed.name);
+          setPairedHostName(hName);
+          addLog(`Ghép nối thành công với Host "${hName}" (qua ${d.sourceKind} ${d.sourceUrl})`);
+        } else if (payloadObj.type === 'pong') {
+          const seq = Number(payloadObj.seq ?? 0);
+          const sentAt = Number(payloadObj.sentAt ?? 0);
+          const rttMs = Math.max(0, d.receivedAt - sentAt);
+          const hostRxKind = payloadObj.rxKind ? String(payloadObj.rxKind) : undefined;
+          const hostRxUrl = payloadObj.rxUrl ? String(payloadObj.rxUrl) : undefined;
+
+          setPings((prev) =>
+            prev.map((p) => {
+              if (p.seq !== seq) return p;
+              if (p.arrivals.some((a) => a.url === d.sourceUrl)) return p;
+              return {
+                ...p,
+                arrivals: [...p.arrivals, { kind: d.sourceKind, url: d.sourceUrl, rttMs, hostRxKind, hostRxUrl }],
+              };
+            }),
+          );
+          if (!isDup) {
+            addLog(`Pong #${seq}: ${rttMs} ms (về qua ${d.sourceKind}, Host nhận qua ${hostRxKind ?? '?'})`);
+          }
+        }
+      })();
     };
 
     const mux = new SignalMultiplexer({
@@ -237,7 +239,7 @@ function DebugSignalApp() {
         deviceName: navigator.userAgent.includes('Mobile') ? 'Mobile Browser' : 'Desktop Browser',
         ctrlBoxPub: identity.boxPubB64,
       });
-      const env = sealEnvelope(identity, host.hostSignPub, hostBoxPub, utf8ToBytes(payload), {
+      const env = await sealEnvelopeAsync(identity, host.hostSignPub, hostBoxPub, utf8ToBytes(payload), {
         includeFromBox: true,
       });
       const n = await mux.publish(hTopic, mqttTopicHostIn(hTopic), env);
@@ -258,7 +260,7 @@ function DebugSignalApp() {
 
     try {
       const payload = JSON.stringify({ type: 'ping', seq, sentAt });
-      const env = sealEnvelope(identity, hostSignPubRef.current, hostBox, utf8ToBytes(payload));
+      const env = await sealEnvelopeAsync(identity, hostSignPubRef.current, hostBox, utf8ToBytes(payload));
       const n = await mux.publish(hostTopicRef.current, mqttTopicHostIn(hostTopicRef.current), env);
       addLog(`Đã gửi Ping #${seq} lên ${n} transport.`);
     } catch (e) {

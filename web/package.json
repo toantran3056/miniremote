@@ -11,19 +11,19 @@
     "e2e": "node e2e/run-e2e.mjs"
   },
   "dependencies": {
-    "mqtt": "^5.16.1",
-    "nostr-tools": "^2.26.1",
-    "preact": "^11.2.0",
-    "qr-scanner": "^1.4.2",
-    "tweetnacl": "^1.0.3"
+    "mqtt": "5.16.1",
+    "nostr-tools": "2.26.1",
+    "preact": "11.2.0",
+    "qr-scanner": "1.4.2",
+    "tweetnacl": "1.0.3"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "@preact/preset-vite": "^2.10.6",
-    "@types/node": "^26.6.6",
-    "typescript": "~7.0.2",
-    "vite": "^8.4.0",
-    "vite-plugin-pwa": "^2.0.0",
-    "vitest": "^5.1.2"
+    "@playwright/test": "1.65.1",
+    "@preact/preset-vite": "2.10.6",
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2",
+    "vite": "8.4.0",
+    "vite-plugin-pwa": "2.0.0",
+    "vitest": "5.1.2"
   }
 }

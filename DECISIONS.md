@@ -242,3 +242,20 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - Chuyển `HasLoggedInUser` sang `WTSQuerySessionInformationW(WTSUserName + WTSConnectState)` để `mrhost.exe status` từ PowerShell Admin/user thường báo đúng `đăng nhập: true` (thay vì `WTSQueryUserToken` chỉ gọi được từ `LocalSystem`).
 3. **Trải nghiệm mở trực tiếp & lối tắt:**
    - Chạy `mrhost.exe` không tham số (double-click hoặc từ Start Menu/Desktop) sẽ mở trang quản lý local nếu service đang chạy, hoặc hiện hộp thoại hỏi khởi động lại dịch vụ (tự nâng quyền UAC). Bấm đúp icon khay hệ thống mở ngay trang quản lý. `[Run]` sau Setup dùng `postinstall runasoriginaluser nowait` gọi `open-ui --pair --wait 15`.
+
+---
+
+## 2026-11-30 — Quyết định Phase 10.2 (Gia cố bảo mật chuỗi cung ứng & App, v1.1.0)
+
+1. **Khoá Controller WebCrypto `extractable: false` tương thích ngược 100% giao thức NaCl (`web/src/crypto/webcrypto.ts`, `store.ts`):**
+   - Dùng WebCrypto `Ed25519` (`sign`) + `X25519` (`deriveBits`) kết hợp `hsalsa20ZeroNonce` thuần TS rồi gọi `nacl.box.after` / `nacl.box.open.after`: giữ nguyên hoàn toàn định dạng gói tin với Go `nacl/box` (test vector chéo Go↔TS giữ nguyên 100% PASS) trong khi byte khoá bí mật không bao giờ có thể bị trích xuất từ IndexedDB.
+   - Bọc lưu `CryptoKey` vào IndexedDB bằng `try/catch` để fallback sạch về legacy trên engine không hỗ trợ structured-clone `CryptoKey` (như WinCairo WebKit); thiết bị cũ đã ghép nối tự động xoay khoá (`key_rotate` có chữ ký chứng minh sở hữu khoá mới) qua phiên WebRTC đã xác thực mà không cần ghép nối lại.
+2. **CSP chặt & loại bỏ hoàn toàn `dangerouslySetInnerHTML` (`web/index.html`, `host-manage-modal.tsx`):**
+   - Áp dụng `<meta http-equiv="Content-Security-Policy">` với `script-src 'self'`, `connect-src` giới hạn đúng 7 relay/broker mặc định (+ `ws://127.0.0.1:*` cho E2E cục bộ), `object-src 'none'`, `base-uri 'none'`.
+   - Thay `dangerouslySetInnerHTML` duy nhất còn lại (hiển thị mã QR SVG từ Host) bằng `<img src="data:image/svg+xml;charset=utf-8,...">` để trình duyệt không bao giờ thực thi script trong SVG.
+3. **Chuỗi cung ứng npm / Go / GitHub Actions:**
+   - Ghim toàn bộ 5 GitHub Actions trong `.github/workflows/pages.yml` theo full 40-char commit SHA, quyền mặc định `contents: read`, chỉ job `deploy` có `pages: write` + `id-token: write`, thêm `.github/dependabot.yml`.
+   - `web/.npmrc` bật `ignore-scripts=true` & `save-exact=true` (kiểm chứng toàn bộ 440 gói cài/build Vite+Vitest+PWA sạch với `ignore-scripts=true`, 0 ngoại lệ), thêm `npm audit signatures` (440/440 verified) và `govulncheck ./...` (`GOFLAGS=-mod=readonly`).
+   - Nâng `github.com/gorilla/websocket` từ `v1.5.3` lên `v1.5.4-0.20240701034025-d67f41855da4` để vá triệt để `GO-2026-6278` (`govulncheck` sạch 0 lỗ hổng).
+4. **Khoá phát hành mã hoá mật khẩu & chuyển giao khẩn cấp (`host/internal/updater/keyenc.go`, `manifest.go`):**
+   - Mã hoá `%USERPROFILE%\.miniremote\release-key` bằng `scrypt (N=32768,r=8,p=1)` + `AES-256-GCM`; hỗ trợ nhiều khoá công khai và trường `handover` ký bởi khoá cũ để xoay khoá khẩn cấp không làm đứt auto-update. Ghi đầy đủ mô hình mối đe doạ và quy trình trong `SECURITY.md`.

@@ -530,7 +530,14 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							return nil
 						},
 						OnConnected: func(sid, pPub, connType string) {
-							trustedStore.TouchConnected(pPub)
+							r.sessMu.Lock()
+							sessRef := r.sessions[sid]
+							r.sessMu.Unlock()
+							remoteIP := ""
+							if sessRef != nil {
+								remoteIP = sessRef.RemoteIP()
+							}
+							trustedStore.TouchConnectedWithIP(pPub, remoteIP)
 							devName := trustedStore.GetName(pPub)
 							r.sessMu.Lock()
 							r.activeMeta[sid] = sessionMeta{
@@ -540,11 +547,33 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 								startedAt: time.Now(),
 							}
 							r.sessMu.Unlock()
-							r.logger.Info("session connected", "session", sid, "device", devName, "connType", connType)
+							r.logger.Info("session connected", "session", sid, "device", devName, "connType", connType, "remoteIP", remoteIP)
 							config.LogSessionEvent(r.dataDir, "connected", devName, connType, 0)
 							r.broadcastTrayEvent(ipc.TrayEvent{Event: "connected", PeerName: devName})
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "set_active", Active: true})
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "request_keyframe"})
+
+							// Notify all OTHER paired devices that are online about this new connection.
+							nowUnix := time.Now().Unix()
+							hostName := r.getHostName()
+							go func() {
+								for _, other := range trustedStore.List() {
+									if other.SignPub == pPub {
+										continue
+									}
+									otherBox, ok := trustedStore.Lookup(other.SignPub)
+									if !ok {
+										continue
+									}
+									sendEncrypted(other.SignPub, otherBox, map[string]any{
+										"type":     "peer_alert",
+										"hostName": hostName,
+										"device":   devName,
+										"at":       nowUnix,
+										"ip":       remoteIP,
+									})
+								}
+							}()
 						},
 						OnPLI: func() {
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "request_keyframe"})
@@ -609,6 +638,15 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 						},
 						OnUpdateNow: func() (string, error) {
 							return r.triggerUpdateCheck(ctx)
+						},
+						OnKeyRotate: func(oldSignPub, newSignPub, newBoxPub string) error {
+							devName, err := trustedStore.RotatePeer(oldSignPub, newSignPub, newBoxPub)
+							if err != nil {
+								return err
+							}
+							r.logger.Info("rotated controller key to non-extractable WebCrypto", "device", devName)
+							config.LogSessionEvent(r.dataDir, "key_rotated", devName, "webcrypto-non-extractable", 0)
+							return nil
 						},
 						OnClosed: func(sid string) {
 							r.sessMu.Lock()

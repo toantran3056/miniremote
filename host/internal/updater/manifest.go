@@ -26,29 +26,55 @@ var embeddedPubKeyFile string
 // -ldflags "-X miniremote/host/internal/updater.ReleasePubKeyB64=<base64>"
 var ReleasePubKeyB64 string
 
-// EffectivePubKeyB64 returns the configured Ed25519 release public key (base64).
+// EffectivePubKeyB64 returns the primary Ed25519 release public key (base64).
 func EffectivePubKeyB64() string {
+	keys := EffectivePubKeysB64()
+	if len(keys) == 0 {
+		return ""
+	}
+	return keys[0]
+}
+
+// EffectivePubKeysB64 returns all trusted Ed25519 release public keys (base64).
+// Supports multiple keys for graceful or emergency key rotation.
+func EffectivePubKeysB64() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.HasPrefix(k, "#") || seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
 	if s := strings.TrimSpace(ReleasePubKeyB64); s != "" {
-		return s
+		for _, part := range strings.Split(s, ",") {
+			add(part)
+		}
 	}
 	for _, line := range strings.Split(embeddedPubKeyFile, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		return line
+		add(line)
 	}
-	return ""
+	return out
+}
+
+// KeyHandover allows a release signed by a new key to be accepted by older Hosts
+// if the old trusted key signed a handover endorsement over the new public key.
+type KeyHandover struct {
+	NewPubKey   string `json:"newPubKey"`
+	HandoverSig string `json:"handoverSig"`
 }
 
 // Manifest describes a signed MiniRemote Host release hosted on GitHub Releases.
 type Manifest struct {
-	Version    string `json:"version"`
-	URL        string `json:"url"`
-	SHA256     string `json:"sha256"`
-	Size       int64  `json:"size"`
-	MinVersion string `json:"minVersion,omitempty"`
-	Notes      string `json:"notes,omitempty"`
+	Version    string       `json:"version"`
+	URL        string       `json:"url"`
+	SHA256     string       `json:"sha256"`
+	Size       int64        `json:"size"`
+	MinVersion string       `json:"minVersion,omitempty"`
+	Notes      string       `json:"notes,omitempty"`
+	Handover   *KeyHandover `json:"handover,omitempty"`
 }
 
 var (
@@ -82,27 +108,77 @@ func SignManifest(rawJSON []byte, privB64 string) (string, error) {
 	return base64.StdEncoding.EncodeToString(sig), nil
 }
 
-// VerifyManifest verifies the Ed25519 signature over rawJSON and validates manifest fields.
+// VerifyManifest verifies the Ed25519 signature over rawJSON against pubKeyB64
+// (or a comma-separated list of trusted public keys, plus optional key handover).
 func VerifyManifest(rawJSON []byte, sigB64 string, pubKeyB64 string) (*Manifest, error) {
-	pubKeyB64 = strings.TrimSpace(pubKeyB64)
-	if pubKeyB64 == "" {
-		return nil, ErrNoPublicKey
+	var keys []string
+	for _, part := range strings.Split(pubKeyB64, ",") {
+		if k := strings.TrimSpace(part); k != "" {
+			keys = append(keys, k)
+		}
 	}
-	pubBytes, err := base64.StdEncoding.DecodeString(pubKeyB64)
-	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		return nil, ErrInvalidPublicKey
+	return VerifyManifestWithKeys(rawJSON, sigB64, keys)
+}
+
+// VerifyManifestWithKeys verifies rawJSON + sigB64 against any key in pubKeysB64,
+// or via a valid KeyHandover endorsed by an existing trusted key.
+func VerifyManifestWithKeys(rawJSON []byte, sigB64 string, pubKeysB64 []string) (*Manifest, error) {
+	if len(pubKeysB64) == 0 {
+		return nil, ErrNoPublicKey
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigB64))
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
 		return nil, ErrInvalidSignature
 	}
-	if !ed25519.Verify(ed25519.PublicKey(pubBytes), rawJSON, sigBytes) {
-		return nil, ErrInvalidSignature
+
+	var parsedKeys []ed25519.PublicKey
+	for _, pk := range pubKeysB64 {
+		b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pk))
+		if err == nil && len(b) == ed25519.PublicKeySize {
+			parsedKeys = append(parsedKeys, ed25519.PublicKey(b))
+		}
+	}
+	if len(parsedKeys) == 0 {
+		return nil, ErrInvalidPublicKey
+	}
+
+	verified := false
+	for _, pub := range parsedKeys {
+		if ed25519.Verify(pub, rawJSON, sigBytes) {
+			verified = true
+			break
+		}
 	}
 
 	var m Manifest
 	if err := json.Unmarshal(rawJSON, &m); err != nil {
+		if !verified {
+			return nil, ErrInvalidSignature
+		}
 		return nil, fmt.Errorf("%w: %v", ErrInvalidManifest, err)
+	}
+
+	// If not directly signed by a trusted key, check for a valid KeyHandover endorsement.
+	if !verified && m.Handover != nil && m.Handover.NewPubKey != "" && m.Handover.HandoverSig != "" {
+		newPubBytes, err1 := base64.StdEncoding.DecodeString(strings.TrimSpace(m.Handover.NewPubKey))
+		hoSigBytes, err2 := base64.StdEncoding.DecodeString(strings.TrimSpace(m.Handover.HandoverSig))
+		if err1 == nil && err2 == nil && len(newPubBytes) == ed25519.PublicKeySize && len(hoSigBytes) == ed25519.SignatureSize {
+			hoMsg := []byte("mr-key-handover:" + strings.TrimSpace(m.Handover.NewPubKey))
+			endorsed := false
+			for _, oldPub := range parsedKeys {
+				if ed25519.Verify(oldPub, hoMsg, hoSigBytes) {
+					endorsed = true
+					break
+				}
+			}
+			if endorsed && ed25519.Verify(ed25519.PublicKey(newPubBytes), rawJSON, sigBytes) {
+				verified = true
+			}
+		}
+	}
+
+	if !verified {
+		return nil, ErrInvalidSignature
 	}
 	if err := ValidateManifest(&m); err != nil {
 		return nil, err

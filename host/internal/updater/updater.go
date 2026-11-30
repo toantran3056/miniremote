@@ -65,7 +65,7 @@ func New(opts Options) *Updater {
 		opts.Repo = DefaultRepo
 	}
 	if opts.PubKeyB64 == "" {
-		opts.PubKeyB64 = EffectivePubKeyB64()
+		opts.PubKeyB64 = strings.Join(EffectivePubKeysB64(), ",")
 	}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 60 * time.Second}

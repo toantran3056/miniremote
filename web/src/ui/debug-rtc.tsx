@@ -27,7 +27,7 @@ import {
   mqttTopicControllerIn,
   mqttTopicHostIn,
 } from '../signal/defaults';
-import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
+import { EnvelopeVerifier, sealEnvelopeAsync } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
 
 function DebugRtcApp() {
@@ -139,29 +139,31 @@ function DebugRtcApp() {
         mqttSubTopics: [mqttTopicControllerIn(hTopic, identity.topic)],
         onMessage: (d) => {
           if (d.envelope.to !== identity.signPubB64) return;
-          try {
-            const { plaintext } = verifier.open(d.envelope);
-            const msg = JSON.parse(bytesToUtf8(plaintext)) as { type?: string; ok?: boolean; hostName?: string };
-            if (msg.type === 'paired' && msg.ok) {
-              const saved: SavedHost = {
-                hostSignPub: parsed.hostSignPub,
-                hostBoxPub: parsed.hostBoxPub,
-                hostId: hostIdFromPub(hostSignRaw),
-                name: msg.hostName || parsed.name,
-                pairedAt: Date.now(),
-              };
-              void saveHost(saved).then(async () => {
-                const updated = await listSavedHosts();
-                setHosts(updated);
-                setSelectedHostPub(saved.hostSignPub);
-                setPairCodeInput('');
-                addLog(`Ghép nối & lưu vào IndexedDB thành công: ${saved.name} (${saved.hostId})`);
-                finish();
-              });
-            }
-          } catch {
-            // ignore
-          }
+          void verifier
+            .openAsync(d.envelope)
+            .then(({ plaintext }) => {
+              const msg = JSON.parse(bytesToUtf8(plaintext)) as { type?: string; ok?: boolean; hostName?: string };
+              if (msg.type === 'paired' && msg.ok) {
+                const saved: SavedHost = {
+                  hostSignPub: parsed.hostSignPub,
+                  hostBoxPub: parsed.hostBoxPub,
+                  hostId: hostIdFromPub(hostSignRaw),
+                  name: msg.hostName || parsed.name,
+                  pairedAt: Date.now(),
+                };
+                void saveHost(saved).then(async () => {
+                  const updated = await listSavedHosts();
+                  setHosts(updated);
+                  setSelectedHostPub(saved.hostSignPub);
+                  setPairCodeInput('');
+                  addLog(`Ghép nối & lưu vào IndexedDB thành công: ${saved.name} (${saved.hostId})`);
+                  finish();
+                });
+              }
+            })
+            .catch(() => {
+              // ignore
+            });
         },
         onStatusChange: (sts) => {
           if (!sent && sts.some((s) => s.state === 'connected')) {
@@ -172,10 +174,9 @@ function DebugRtcApp() {
               deviceName: navigator.userAgent.includes('Mobile') ? 'Mobile Browser' : 'Desktop Browser',
               ctrlBoxPub: identity.boxPubB64,
             });
-            const env = sealEnvelope(identity, parsed.hostSignPub, hostBoxRaw, utf8ToBytes(payload), {
+            void sealEnvelopeAsync(identity, parsed.hostSignPub, hostBoxRaw, utf8ToBytes(payload), {
               includeFromBox: true,
-            });
-            void mux.publish(hTopic, mqttTopicHostIn(hTopic), env);
+            }).then((env) => mux.publish(hTopic, mqttTopicHostIn(hTopic), env));
           }
         },
       });

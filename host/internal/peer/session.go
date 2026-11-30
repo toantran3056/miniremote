@@ -2,7 +2,9 @@ package peer
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -150,11 +152,12 @@ type Callbacks struct {
 	FileDownloadDir       string
 	OnClosed              func(sessionID string)
 
-	// Phase 8 service-mode hooks (nil in run-console mode)
+	// Phase 8/10 service-mode hooks (nil in run-console mode)
 	OnRemoteInput func(kind string, payload []byte)
 	OnSAS         func() error
 	FileOpWrapper func(fn func(profileDir string) error) error
 	OnUpdateNow   func() (msg string, err error)
+	OnKeyRotate   func(oldSignPub, newSignPub, newBoxPub string) error
 }
 
 // Session manages one active Host Pion WebRTC PeerConnection.
@@ -415,8 +418,11 @@ func (s *Session) handleCtlText(raw []byte) {
 		ReqID   string   `json:"reqId"`
 		Size    int64    `json:"size"`
 		Chunks  uint32   `json:"chunks"`
-		SHA256  string   `json:"sha256"`
-		Enabled bool     `json:"enabled"`
+		SHA256     string   `json:"sha256"`
+		Enabled    bool     `json:"enabled"`
+		NewSignPub string   `json:"newSignPub"`
+		NewBoxPub  string   `json:"newBoxPub"`
+		ProofSig   string   `json:"proofSig"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -609,6 +615,28 @@ func (s *Session) handleCtlText(raw []byte) {
 			}
 			s.sendCtlJSON(map[string]any{"t": "update_res", "ok": true, "msg": resMsg})
 		}()
+	case "key_rotate":
+		if s.cb.OnKeyRotate == nil || msg.NewSignPub == "" || msg.NewBoxPub == "" || msg.ProofSig == "" {
+			s.sendCtlJSON(map[string]any{"t": "key_rotated", "ok": false, "error": "invalid key_rotate request"})
+			return
+		}
+		newPubBytes, err1 := base64.RawURLEncoding.DecodeString(msg.NewSignPub)
+		sigBytes, err2 := base64.RawURLEncoding.DecodeString(msg.ProofSig)
+		if err1 != nil || err2 != nil || len(newPubBytes) != ed25519.PublicKeySize || len(sigBytes) != ed25519.SignatureSize {
+			s.sendCtlJSON(map[string]any{"t": "key_rotated", "ok": false, "error": "malformed key or signature"})
+			return
+		}
+		proofMsg := []byte("mr-rotate:" + s.PeerPub + ":" + msg.NewSignPub + ":" + msg.NewBoxPub)
+		if !ed25519.Verify(ed25519.PublicKey(newPubBytes), proofMsg, sigBytes) {
+			s.sendCtlJSON(map[string]any{"t": "key_rotated", "ok": false, "error": "proof signature invalid"})
+			return
+		}
+		if err := s.cb.OnKeyRotate(s.PeerPub, msg.NewSignPub, msg.NewBoxPub); err != nil {
+			s.sendCtlJSON(map[string]any{"t": "key_rotated", "ok": false, "error": err.Error()})
+			return
+		}
+		s.PeerPub = msg.NewSignPub
+		s.sendCtlJSON(map[string]any{"t": "key_rotated", "ok": true})
 	}
 }
 
@@ -685,6 +713,22 @@ func (s *Session) sendCtlJSON(v any) {
 		return
 	}
 	_ = dc.SendText(string(raw))
+}
+
+// RemoteIP returns the remote ICE candidate IP address for the active connection, if available.
+func (s *Session) RemoteIP() string {
+	if s.pc == nil || s.pc.SCTP() == nil || s.pc.SCTP().Transport() == nil {
+		return ""
+	}
+	iceTr := s.pc.SCTP().Transport().ICETransport()
+	if iceTr == nil {
+		return ""
+	}
+	pair, err := iceTr.GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Remote == nil {
+		return ""
+	}
+	return pair.Remote.Address
 }
 
 // HandleOffer processes an incoming WebRTC SDP Offer (initial or ICE restart) and sends Answer.

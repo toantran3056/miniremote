@@ -93,6 +93,9 @@ Mở PowerShell trên máy tính và chạy các lệnh sau (tại `C:\Program F
 # Xem 100 dòng nhật ký mới nhất
 & "C:\Program Files\MiniRemote\mrhost.exe" logs
 
+# Kiểm tra bảo mật (thiết bị tin cậy, lâu không dùng, chữ ký, OpenH264)
+& "C:\Program Files\MiniRemote\mrhost.exe" diag --security
+
 # Kiểm tra kết nối mạng (STUN, UPnP, Signaling Nostr/MQTT)
 & "C:\Program Files\MiniRemote\mrhost.exe" diag --rtc
 ```
@@ -114,7 +117,7 @@ Mở **Settings → Apps → Installed apps** (hoặc **Control Panel → Uninst
   ```powershell
   .\tools\new-release-key.ps1
   ```
-  > **Cảnh báo bảo mật:** Khoá bí mật chỉ lưu tại `%USERPROFILE%\.miniremote\release-key` (ngoài thư mục repo, không bao giờ commit hay đưa lên GitHub Actions). **Hãy sao lưu tệp này cẩn thận** — nếu mất khoá bí mật, các máy đã cài sẽ không thể tự động cập nhật sang bản mới nữa (bắt buộc phải cài đè thủ công bằng file `MiniRemote-Setup` mới).
+  > **Cảnh báo bảo mật:** Khoá bí mật được mã hoá bằng mật khẩu (`scrypt` + `AES-256-GCM`) tại `%USERPROFILE%\.miniremote\release-key` (ngoài thư mục repo, không bao giờ commit hay đưa lên GitHub Actions). **Hãy sao lưu bản đã mã hoá sang 1 USB cất riêng** — xem thêm [SECURITY.md](SECURITY.md) về quy trình thay khoá khẩn cấp. Nếu đã tạo khoá ở bản trước, chạy `.\tools\encrypt-release-key.ps1` để mã hoá khoá hiện tại.
 - Đóng gói và phát hành bằng 1 lệnh:
   ```powershell
   .\tools\release.ps1 -Version 1.0.0 -Notes "Phát hành chính thức v1.0.0"

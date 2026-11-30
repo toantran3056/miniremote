@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { type DeviceIdentity, topicFromPubB64 } from './crypto/identity';
+import { bytesToUtf8 } from './crypto/encoding';
+import { decodePubKey32, type DeviceIdentity, topicFromPubB64 } from './crypto/identity';
 import {
   deleteHost,
   listSavedHosts,
@@ -17,7 +18,8 @@ import {
 } from './features/pwa';
 import type { QualityPreset } from './features/quality';
 import { type AppSettings, loadSettings, saveSettings } from './features/settings';
-import { mqttTopicPresence } from './signal/defaults';
+import { mqttTopicControllerIn, mqttTopicPresence } from './signal/defaults';
+import { EnvelopeVerifier } from './signal/envelope';
 import { SignalMultiplexer } from './signal/mux';
 import type { EndpointStatus } from './signal/nostr';
 import { AddHostScreen } from './ui/add-host';
@@ -45,6 +47,7 @@ export function App() {
   const [swReload, setSwReload] = useState<(() => void) | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [installDismissed, setInstallDismissed] = useState(false);
+  const [peerAlerts, setPeerAlerts] = useState<Array<{ id: string; text: string }>>([]);
 
   const standalone = isStandaloneMode();
   const ios = isIOSDevice();
@@ -74,24 +77,72 @@ export function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Subscribe to presence for all saved hosts while NOT actively viewing
+  // Subscribe to presence & peer connection alerts for all saved hosts while NOT actively viewing
   useEffect(() => {
     if (activeHost || hosts.length === 0) return;
 
     const knownPubs = new Set(hosts.map((h) => h.hostSignPub));
+    const hostBoxMap = new Map<string, Uint8Array>();
+    for (const h of hosts) {
+      try {
+        hostBoxMap.set(h.hostSignPub, decodePubKey32(h.hostBoxPub));
+      } catch {
+        // ignore malformed entry
+      }
+    }
     const hostTopics = hosts.map((h) => topicFromPubB64(h.hostSignPub));
-    const mqttTopics = hostTopics.map((tp) => mqttTopicPresence(tp));
+    const nostrTopics = identity ? [...hostTopics, identity.topic] : hostTopics;
+    const mqttTopics = [
+      ...hostTopics.map((tp) => mqttTopicPresence(tp)),
+      ...(identity ? hostTopics.map((tp) => mqttTopicControllerIn(tp, identity.topic)) : []),
+    ];
+    const alertVerifier = identity
+      ? new EnvelopeVerifier({
+          self: identity,
+          lookupPeerBoxPub: (pub) => hostBoxMap.get(pub),
+        })
+      : null;
 
     const mux = new SignalMultiplexer({
       nostrRelays: settings.nostrRelays,
       mqttBrokers: settings.mqttBrokers,
-      nostrSubTopics: hostTopics,
+      nostrSubTopics: nostrTopics,
       mqttSubTopics: mqttTopics,
       onMessage: (d) => {
         const verifiedHost = verifyPresenceEnvelope(d.envelope, knownPubs, d.receivedAt);
         if (verifiedHost) {
           presenceRef.current.markSeen(verifiedHost, d.receivedAt);
           setPresenceTick((n) => n + 1);
+          return;
+        }
+        if (alertVerifier && identity && d.envelope.to === identity.signPubB64) {
+          void alertVerifier
+            .openAsync(d.envelope)
+            .then(({ plaintext, trusted }) => {
+              if (!trusted) return;
+              const msg = JSON.parse(bytesToUtf8(plaintext)) as {
+                type?: string;
+                hostName?: string;
+                device?: string;
+                at?: number;
+                ip?: string;
+              };
+              if (msg.type === 'peer_alert' && msg.device) {
+                const when = msg.at
+                  ? new Date(msg.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                  : new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const hostLabel = msg.hostName ? `${msg.hostName}: ` : '';
+                const ipLabel = msg.ip ? ` (${msg.ip})` : '';
+                const text = `🔔 ${hostLabel}${msg.device} vừa kết nối lúc ${when}${ipLabel}`;
+                const alertId = d.envelope.id;
+                setPeerAlerts((prev) =>
+                  prev.some((a) => a.id === alertId) ? prev : [{ id: alertId, text }, ...prev].slice(0, 3),
+                );
+              }
+            })
+            .catch(() => {
+              // ignore non-alert or invalid envelopes
+            });
         }
       },
       onStatusChange: (sts) => setEndpoints(sts),
@@ -100,7 +151,7 @@ export function App() {
     return () => {
       mux.stop();
     };
-  }, [activeHost, hosts, settings.nostrRelays, settings.mqttBrokers]);
+  }, [activeHost, hosts, identity, settings.nostrRelays, settings.mqttBrokers]);
 
   const updateSettings = (next: AppSettings) => {
     setSettings(next);
@@ -185,6 +236,39 @@ export function App() {
 
       {/* Main Content */}
       <main style={styles.main}>
+        {peerAlerts.map((al) => (
+          <div
+            key={al.id}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '10px 12px',
+              marginBottom: 10,
+              borderRadius: 12,
+              background: '#172554',
+              border: '1px solid #3b82f6',
+              color: '#dbeafe',
+              fontSize: '0.84rem',
+            }}
+          >
+            <span>{al.text}</span>
+            <button
+              type="button"
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: '#93c5fd',
+                cursor: 'pointer',
+                fontWeight: 700,
+              }}
+              onClick={() => setPeerAlerts((prev) => prev.filter((x) => x.id !== al.id))}
+            >
+              ✕
+            </button>
+          </div>
+        ))}
         {/* Browser Install Hint Banner (hidden when already installed as standalone PWA) */}
         {!standalone && !installDismissed && tab === 'hosts' && (ios || installPrompt) && (
           <div style={styles.installBanner}>

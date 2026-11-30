@@ -404,11 +404,17 @@ async function refresh(){
   if(!st.peers || st.peers.length === 0){
     pl.innerHTML = 'Chưa có thiết bị nào được ghép nối.';
   } else {
+    const nowSec = Math.floor(Date.now()/1000);
+    const staleSec = 90 * 24 * 3600;
     pl.innerHTML = st.peers.map(p => {
       const paired = fmtTs(p.pairedAt) || '-';
       const last = fmtTs(p.lastConnectedAt) || 'Chưa kết nối';
-      const inv = p.invitedBy ? (' · Mời bởi: ' + p.invitedBy) : '';
-      return '<div class="peer"><div><strong>' + esc(p.deviceName||'Thiết bị') + '</strong><div class="mono">Ghép: ' + paired + ' · Gần nhất: ' + last + esc(inv) + '</div></div><div class="row"><button class="sec" onclick="renamePeer(\'' + esc(p.signPub) + '\',\'' + esc(p.deviceName||'') + '\')">Đổi tên</button><button class="danger" onclick="revokePeer(\'' + esc(p.signPub) + '\')">Thu hồi</button></div></div>';
+      const ipStr = p.lastIp ? (' · IP: ' + esc(p.lastIp)) : '';
+      const inv = p.invitedBy ? (' · Mời bởi: ' + esc(p.invitedBy)) : '';
+      const refTs = p.lastConnectedAt || p.pairedAt || 0;
+      const stale = refTs > 0 && (nowSec - refTs) > staleSec;
+      const staleBadge = stale ? ' <span style="background:#78350f;color:#fde68a;padding:2px 6px;border-radius:6px;font-size:0.72rem;margin-left:6px">Lâu không dùng (&gt;90 ngày) — gợi ý thu hồi</span>' : '';
+      return '<div class="peer"><div><strong>' + esc(p.deviceName||'Thiết bị') + '</strong>' + staleBadge + '<div class="mono">Ghép: ' + paired + ' · Gần nhất: ' + last + ipStr + inv + '</div></div><div class="row"><button class="sec" onclick="renamePeer(\'' + esc(p.signPub) + '\',\'' + esc(p.deviceName||'') + '\')">Đổi tên</button><button class="danger" onclick="revokePeer(\'' + esc(p.signPub) + '\')">Thu hồi</button></div></div>';
     }).join('');
   }
   const lb = document.getElementById('logsBox');
@@ -421,7 +427,8 @@ async function renamePeer(pub, cur){
   refresh();
 }
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-async function createPair(){
+async function createPair(skipConfirm){
+  if(!skipConfirm && !confirm('Tạo mã ghép nối mới cho phép một thiết bị khác điều khiển máy tính này? (Mã dùng 1 lần, hết hạn sau 10 phút)')) return;
   const r = await api('/api/pair','POST');
   document.getElementById('qrArea').style.display = 'flex';
   document.getElementById('qrSvg').innerHTML = r.qrSvg;
@@ -469,7 +476,7 @@ async function checkUpdate(){
   }
 }
 refresh();
-if(new URLSearchParams(location.search).get('pair') === '1'){ createPair(); }
+if(new URLSearchParams(location.search).get('pair') === '1'){ createPair(true); }
 setInterval(refresh, 4000);
 </script>
 </body>

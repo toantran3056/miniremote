@@ -4,9 +4,14 @@ import { sha256 } from './sha256';
 
 export interface DeviceIdentity {
   signPub: Uint8Array; // 32 bytes
-  signSec: Uint8Array; // 64 bytes (seed + pub)
+  signSec?: Uint8Array; // 64 bytes (only present on legacy fallback)
   boxPub: Uint8Array;  // 32 bytes
-  boxSec: Uint8Array;  // 32 bytes
+  boxSec?: Uint8Array;  // 32 bytes (only present on legacy fallback)
+  signPrivateKey?: CryptoKey; // non-extractable Ed25519 CryptoKey
+  boxPrivateKey?: CryptoKey;  // non-extractable X25519 CryptoKey
+  nonExtractable?: boolean;
+  /** When migrating a paired legacy device, holds the target non-extractable identity. */
+  pendingUpgrade?: DeviceIdentity;
   signPubB64: string;
   boxPubB64: string;
   topic: string;

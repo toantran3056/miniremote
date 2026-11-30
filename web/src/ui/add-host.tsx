@@ -14,7 +14,7 @@ import { t } from '../features/i18n';
 import { isStandaloneMode } from '../features/pwa';
 import type { AppSettings } from '../features/settings';
 import { mqttTopicControllerIn, mqttTopicHostIn } from '../signal/defaults';
-import { EnvelopeVerifier, sealEnvelope } from '../signal/envelope';
+import { EnvelopeVerifier, sealEnvelopeAsync } from '../signal/envelope';
 import { SignalMultiplexer } from '../signal/mux';
 
 export interface AddHostScreenProps {
@@ -108,16 +108,18 @@ export function AddHostScreen({ identity, settings, onAdded, onCancel }: AddHost
           nostrSubTopics: [identity.topic],
           mqttSubTopics: [mqttTopicControllerIn(hostTopic, identity.topic)],
           onMessage: (d) => {
-            try {
-              const { plaintext } = verifier.open(d.envelope);
-              const msg = JSON.parse(bytesToUtf8(plaintext)) as { type?: string; ok?: boolean; hostName?: string };
-              if (msg.type === 'paired' && msg.ok) {
-                clearTimeout(timer);
-                resolve(msg.hostName || code.name);
-              }
-            } catch {
-              // ignore unrelated envelopes
-            }
+            void verifier
+              .openAsync(d.envelope)
+              .then(({ plaintext }) => {
+                const msg = JSON.parse(bytesToUtf8(plaintext)) as { type?: string; ok?: boolean; hostName?: string };
+                if (msg.type === 'paired' && msg.ok) {
+                  clearTimeout(timer);
+                  resolve(msg.hostName || code.name);
+                }
+              })
+              .catch(() => {
+                // ignore unrelated envelopes
+              });
           },
         });
         mux.start();
@@ -131,7 +133,7 @@ export function AddHostScreen({ identity, settings, onAdded, onCancel }: AddHost
           ctrlBoxPub: identity.boxPubB64,
         }),
       );
-      const env = sealEnvelope(identity, code.hostSignPub, hostBoxPub, pairPayload, { includeFromBox: true });
+      const env = await sealEnvelopeAsync(identity, code.hostSignPub, hostBoxPub, pairPayload, { includeFromBox: true });
       await mux!.publish(hostTopic, mqttTopicHostIn(hostTopic), env);
       const confirmedName = await pairedPromise;
 
