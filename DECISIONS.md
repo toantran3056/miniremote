@@ -316,3 +316,21 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
 3. **Lọc IPv6 privacy (`host/internal/peer/ice_ipv6_windows.go`) & thứ tự timeout Host > Controller:**
    - Dùng `windows.GetAdaptersAddresses` lọc bỏ địa chỉ RFC 4941 temporary/privacy (`SuffixOrigin == IpSuffixOriginRandom = 5`), giữ tối đa **1 địa chỉ IPv6 global ổn định** + IPv4 (và gắn `se.SetIPFilter`).
    - Đặt Host ICE timeout `15s + 25s` (~40s) + watchdog `32s` + gửi ngay `host_ice_diag` khi nhận `bye`; Controller chờ lần thử 1 là `30s`, các lần sau `25s`, và gửi `bye` khi kết thúc lần thử thất bại. Không tạo lại socket/port trên Host giữa các lần thử.
+
+---
+
+## 2026-12-01 — Quyết định sửa lỗi nghiêm trọng Clipboard Windows & Rà soát bàn giao (v1.2.3)
+
+1. **Nguyên tắc tuyệt đối cho phần mềm chạy ngầm với Clipboard Windows:**
+   - **Phần mềm chạy ngầm không bao giờ được thay đổi, ghi đè, chuẩn hoá hay chiếm giữ clipboard khi người dùng không yêu cầu.** Hành động ghi clipboard duy nhất được phép trên Host là khi nhận nội dung MỚI từ Controller trong một phiên đang kết nối.
+2. **Nguyên nhân gốc làm hỏng clipboard nội bộ (AutoCAD / Blender) trên v1.2.2:**
+   - `clipboard.ReadText()` và `WriteText()` gọi `OpenClipboard` / `CloseClipboard` **không có `runtime.LockOSThread()`**: trên Windows, `OpenClipboard` gắn khoá clipboard vào OS thread hiện tại; khi Go runtime chuyển goroutine sang OS thread khác trước `defer CloseClipboard`, `CloseClipboard` thất bại âm thầm khiến OS thread cũ giữ khoá clipboard vĩnh viễn cho tới khi kill `mrhost.exe`.
+   - `mrhost.exe agent` bật `clipboard.StartWatcher` ngay khi khởi động (24/7 kể cả khi không có phiên điều khiển) và mở clipboard ngay cả khi clipboard không có `CF_UNICODETEXT` (định dạng nhị phân của AutoCAD/Blender).
+   - Phía Controller Windows (`web/src/ui/viewer-screen.tsx`) chạy `setInterval(..., 1000)` đọc clipboard mỗi giây.
+3. **Kiến trúc clipboard an toàn (v1.2.3):**
+   - **Chỉ MỘT tiến trình xử lý clipboard — `mrhost.exe agent`:** vì `agent` chạy trực tiếp trong session desktop của người dùng đang đăng nhập (có quyền truy cập đúng Window Station/Desktop), còn `service` (Session 0) và `tray` tuyệt đối không đụng tới clipboard.
+   - **Chỉ hoạt động khi có phiên kết nối:** `agent` (và `run-console`) chỉ gọi `clipboard.StartWatcher` khi `set_active = true` và gọi `Close()` (gỡ `AddClipboardFormatListener`, huỷ cửa sổ ẩn) ngay khi `set_active = false`. Khi không có phiên, 0 hoạt động clipboard.
+   - **Đọc an toàn & không bao giờ rò khoá:** mọi lệnh `OpenClipboard`/`CloseClipboard` đều bọc `runtime.LockOSThread()` + `defer runtime.UnlockOSThread()` + `defer CloseClipboard()`; kiểm tra `IsClipboardFormatAvailable(CF_UNICODETEXT)` **trước** khi mở (nếu không có văn bản thì bỏ qua hoàn toàn); đợi settle 25ms sau `WM_CLIPBOARDUPDATE` để ứng dụng đa định dạng ghi xong; giữ khoá < 1ms.
+   - **Controller Windows không polling:** bỏ hẳn `setInterval` 1 giây; chỉ đọc clipboard 1 lần khi cửa sổ nhận lại `focus`/`visibilitychange` trong lúc `ctlState === 'open'` hoặc khi người dùng nhấn `Ctrl+V` trong màn điều khiển.
+   - **`selftest clipboard`:** chỉ chạy khi người dùng tự gọi, in cảnh báo trước, sao lưu & khôi phục toàn bộ định dạng (`SnapshotAllFormats` / `RestoreAllFormats`).
+   - **Khoá hồi quy tự động (`host/internal/clipboard/clipboard_windows_test.go`):** chạy bắt buộc trong `tools/check-ci.ps1` (kiểm tra bảo toàn 3 định dạng + `GetClipboardOwner` trong 5s, stress 1000/1000 `OpenClipboard`, và ghi tiếng Việt từ remote không vọng lại).

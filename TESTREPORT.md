@@ -1,6 +1,6 @@
 # MiniRemote — Phase 11 Final Test Report (Checklist)
 
-> **Phiên bản test:** `v1.1.0` (Host `MiniRemote-Setup-1.1.0.exe` + PWA `https://toantran3056.github.io/miniremote/`)  
+> **Phiên bản test:** `v1.2.3` (Host `MiniRemote-Setup-1.2.3.exe` + PWA `https://toantran3056.github.io/miniremote/`)  
 > **Ngày test:** ____ / ____ / 2026  
 > **Người test:** ________________________
 
@@ -10,7 +10,7 @@
 
 | # | Kịch bản | Kết quả | Ghi chú |
 |---|----------|---------|---------|
-| 1.1 | Chạy `MiniRemote-Setup-1.1.0.exe` trên Windows 10/11 x64 sạch (không có Go/Node/MinGW/repo) | [ ] ĐẠT / [ ] LỖI | SmartScreen "More info → Run anyway" hoạt động bình thường |
+| 1.1 | Chạy `MiniRemote-Setup-1.2.3.exe` trên Windows 10/11 x64 sạch (không có Go/Node/MinGW/repo) | [ ] ĐẠT / [ ] LỖI | SmartScreen "More info → Run anyway" hoạt động bình thường |
 | 1.2 | Wizard hiện tiếng Việt, tên máy mặc định = tên Windows, 2 tuỳ chọn mặc định BẬT | [ ] ĐẠT / [ ] LỖI | |
 | 1.3 | Tự tải & xác minh SHA-256 `openh264-2.7.0-win64.dll` từ Cisco (`mrhost.exe status` báo Sẵn sàng) | [ ] ĐẠT / [ ] LỖI | |
 | 1.4 | Hoàn tất cài đặt → tự mở trang quản lý local hiển thị ngay mã QR ghép nối | [ ] ĐẠT / [ ] LỖI | |
@@ -54,6 +54,7 @@ Ghi rõ: **Kết nối được? (ĐẠT/LỖI)**, **Thời gian nối (s)**, **
 | 4.3 | **Bàn phím máy tính**: gõ chữ, số, `Ctrl+C`/`Ctrl+V`, `Alt+Tab`, `Win`, `Esc`, `Backspace` trên cả iOS & Android | [ ] ĐẠT / [ ] LỖI | |
 | 4.4 | **Bàn phím điện thoại**: gõ tiếng Việt Telex có dấu trên iPhone & Android, không che thanh phím phụ | [ ] ĐẠT / [ ] LỖI | |
 | 4.5 | **Clipboard 2 chiều**: Copy PC → dán điện thoại; Copy điện thoại → dán PC (có dấu tiếng Việt) | [ ] ĐẠT / [ ] LỖI | |
+| 4.5b | **Clipboard nội bộ không bị ảnh hưởng (AutoCAD, Blender, Office)**: (1) khi KHÔNG kết nối và (2) khi ĐANG có phiên từ iPhone — `Ctrl+C`/`Ctrl+Shift+C` → `Ctrl+V` trong AutoCAD, copy từ trình duyệt dán vào Blender scripting, copy/dán định dạng trong Word/Excel hoạt động bình thường, không mất định dạng | [ ] ĐẠT / [ ] LỖI | Đã có test tự động bảo toàn đa định dạng + 1000/1000 `OpenClipboard` trong `check-ci` |
 | 4.6 | **Gửi tệp điện thoại → PC**: ảnh PNG/JPG + tệp > 20 MB, khớp SHA-256 trong `Downloads\MiniRemote` | [ ] ĐẠT / [ ] LỖI | |
 | 4.7 | **Lấy tệp PC → điện thoại**: duyệt thư mục Desktop/Documents/Downloads và tải về | [ ] ĐẠT / [ ] LỖI | |
 | 4.8 | **Send to → MiniRemote**: chuột phải tệp trên PC → Send to → điện thoại nhận thông báo tải ngay | [ ] ĐẠT / [ ] LỖI | |

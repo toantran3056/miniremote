@@ -560,8 +560,9 @@ export function ViewerScreen({
     touchCtrlRef.current?.setSensitivity(sensitivity);
   }, [sensitivity]);
 
-  // Near-automatic 2-way clipboard:
-  // - Desktop (Windows Chrome/Edge): auto-read on focus + every 1s while focused.
+  // Event-driven 2-way clipboard (ZERO polling!):
+  // - Desktop (Windows Chrome/Edge): ONLY read once when window regains focus/visibility during an
+  //   active connected session, or when the user presses Ctrl+V inside the viewer.
   // - Mobile (iPhone/Android): write pending Host clip synchronously on next user gesture;
   //   on returning from background, optionally read phone clipboard on first gesture (no auto-paste).
   useEffect(() => {
@@ -662,15 +663,6 @@ export function ViewerScreen({
     window.addEventListener('pageshow', onPageShow);
     window.addEventListener('focus', onFocus);
 
-    let desktopPoll: ReturnType<typeof setInterval> | null = null;
-    if (!mobile) {
-      desktopPoll = setInterval(() => {
-        if (document.hasFocus()) {
-          readAndSendLocalClip('poll', false);
-        }
-      }, 1000);
-    }
-
     return () => {
       document.removeEventListener('touchend', onGestureCapture, true);
       document.removeEventListener('pointerup', onGestureCapture, true);
@@ -678,7 +670,6 @@ export function ViewerScreen({
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('focus', onFocus);
-      if (desktopPoll) clearInterval(desktopPoll);
     };
   }, []);
 
@@ -714,6 +705,29 @@ export function ViewerScreen({
       if (e.code === 'F11') return;
       e.preventDefault();
       if (e.repeat) return;
+      // On desktop Ctrl+V inside an active viewer session: read local clipboard once (no polling)
+      // and sync it to Host right before sending the V keystroke.
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.code === 'KeyV' &&
+        rtcStateRef.current?.ctlState === 'open' &&
+        navigator.clipboard?.readText
+      ) {
+        void navigator.clipboard.readText().then(
+          (text) => {
+            if (text && clipSyncRef.current.acceptLocalRead(text)) {
+              rtcRef.current?.sendClipboard(text);
+              setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
+            }
+            rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
+          },
+          () => {
+            rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
+          },
+        );
+        return;
+      }
       rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
     };
     const onKeyUp = (e: KeyboardEvent) => {

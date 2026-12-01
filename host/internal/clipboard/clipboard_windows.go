@@ -32,6 +32,10 @@ var (
 	procEmptyClipboard             = modUser32.NewProc("EmptyClipboard")
 	procGetClipboardData           = modUser32.NewProc("GetClipboardData")
 	procSetClipboardData           = modUser32.NewProc("SetClipboardData")
+	procIsClipboardFormatAvailable = modUser32.NewProc("IsClipboardFormatAvailable")
+	procEnumClipboardFormats       = modUser32.NewProc("EnumClipboardFormats")
+	procGetClipboardOwner          = modUser32.NewProc("GetClipboardOwner")
+	procRegisterClipboardFormatW   = modUser32.NewProc("RegisterClipboardFormatW")
 	procAddClipboardFormatListener = modUser32.NewProc("AddClipboardFormatListener")
 	procRemClipboardFormatListener = modUser32.NewProc("RemoveClipboardFormatListener")
 	procRegisterClassExW           = modUser32.NewProc("RegisterClassExW")
@@ -114,29 +118,62 @@ func (g *LoopGuard) ShouldForwardLocal(text string, now time.Time) bool {
 	return true
 }
 
+// HasUnicodeText reports whether CF_UNICODETEXT is currently on the clipboard
+// WITHOUT opening or locking the clipboard.
+func HasUnicodeText() bool {
+	r, _, _ := procIsClipboardFormatAvailable.Call(cfUnicodeText)
+	return r != 0
+}
+
 // ReadText reads CF_UNICODETEXT from the Windows clipboard (max 1 MB UTF-8).
+// It NEVER modifies or writes to the clipboard, checks IsClipboardFormatAvailable first,
+// locks the OS thread so OpenClipboard and CloseClipboard ALWAYS execute on the same thread,
+// and closes the clipboard immediately after copying the UTF-16 buffer.
 func ReadText() (string, error) {
-	if !openClipboardWithRetry() {
-		return "", errors.New("OpenClipboard failed")
+	// Fast path: if the clipboard has no CF_UNICODETEXT (e.g. AutoCAD geometry, images, files),
+	// do NOT even open the clipboard!
+	if !HasUnicodeText() {
+		return "", nil
+	}
+
+	u16Copy, err := readUnicodeUnits()
+	if err != nil || len(u16Copy) == 0 {
+		return "", err
+	}
+	s := string(utf16.Decode(u16Copy))
+	if len(s) > MaxTextBytes {
+		return "", errors.New("clipboard text exceeds 1 MB")
+	}
+	return s, nil
+}
+
+func readUnicodeUnits() ([]uint16, error) {
+	// CRITICAL on Windows: OpenClipboard associates the lock with the calling OS thread.
+	// Locking the goroutine to its OS thread guarantees CloseClipboard ALWAYS runs on the
+	// exact same thread and never leaks the clipboard lock.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !openClipboardWithRetry(0) {
+		return nil, errors.New("OpenClipboard failed")
 	}
 	defer procCloseClipboard.Call()
 
 	hMem, _, _ := procGetClipboardData.Call(cfUnicodeText)
 	if hMem == 0 {
-		return "", nil
+		return nil, nil
 	}
 	ptr, _, _ := procGlobalLock.Call(hMem)
 	if ptr == 0 {
-		return "", errors.New("GlobalLock failed")
+		return nil, errors.New("GlobalLock failed")
 	}
 	defer procGlobalUnlock.Call(hMem)
 
 	sz, _, _ := procGlobalSize.Call(hMem)
 	maxUnits := int(sz / 2)
 	if maxUnits <= 0 {
-		return "", nil
+		return nil, nil
 	}
-	// Cap read to avoid excessive allocation if clipboard holds huge text
 	if maxUnits > MaxTextBytes {
 		maxUnits = MaxTextBytes
 	}
@@ -145,14 +182,17 @@ func ReadText() (string, error) {
 	for n < len(u16) && u16[n] != 0 {
 		n++
 	}
-	s := string(utf16.Decode(u16[:n]))
-	if len(s) > MaxTextBytes {
-		return "", errors.New("clipboard text exceeds 1 MB")
+	if n == 0 {
+		return nil, nil
 	}
-	return s, nil
+	out := make([]uint16, n)
+	copy(out, u16[:n])
+	return out, nil
 }
 
 // WriteText writes UTF-8 text as CF_UNICODETEXT (UTF-16LE) to the Windows clipboard.
+// MUST ONLY be called when receiving NEW clipboard text from a remote Controller during
+// an active connected session (or explicit user-invoked selftest).
 func WriteText(text string) error {
 	if len(text) > MaxTextBytes {
 		return errors.New("clipboard text exceeds 1 MB")
@@ -161,6 +201,7 @@ func WriteText(text string) error {
 	u16 = append(u16, 0)
 	byteLen := uintptr(len(u16) * 2)
 
+	// Allocate and fill global memory BEFORE opening the clipboard so the lock is held < 1ms.
 	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, byteLen)
 	if hMem == 0 {
 		return errors.New("GlobalAlloc failed")
@@ -174,7 +215,10 @@ func WriteText(text string) error {
 	copy(dst, u16)
 	procGlobalUnlock.Call(hMem)
 
-	if !openClipboardWithRetry() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !openClipboardWithRetry(0) {
 		procGlobalFree.Call(hMem)
 		return errors.New("OpenClipboard failed")
 	}
@@ -190,24 +234,105 @@ func WriteText(text string) error {
 	return nil
 }
 
-func openClipboardWithRetry() bool {
-	for i := 0; i < 10; i++ {
-		r, _, _ := procOpenClipboard.Call(0)
+// SavedFormat holds one raw clipboard format snapshot for lossless selftest backup/restore.
+type SavedFormat struct {
+	Format uint32
+	Data   []byte
+}
+
+// SnapshotAllFormats captures all memory-backed clipboard formats (for explicit selftest backup).
+func SnapshotAllFormats() []SavedFormat {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !openClipboardWithRetry(0) {
+		return nil
+	}
+	defer procCloseClipboard.Call()
+
+	var out []SavedFormat
+	var fmtID uintptr
+	for {
+		fmtID, _, _ = procEnumClipboardFormats.Call(fmtID)
+		if fmtID == 0 {
+			break
+		}
+		hMem, _, _ := procGetClipboardData.Call(fmtID)
+		if hMem == 0 {
+			continue
+		}
+		sz, _, _ := procGlobalSize.Call(hMem)
+		if sz == 0 || sz > 16*1024*1024 {
+			continue
+		}
+		ptr, _, _ := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			continue
+		}
+		buf := make([]byte, sz)
+		copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), sz))
+		procGlobalUnlock.Call(hMem)
+		out = append(out, SavedFormat{Format: uint32(fmtID), Data: buf})
+	}
+	return out
+}
+
+// RestoreAllFormats restores a snapshot captured by SnapshotAllFormats (used only by explicit selftest).
+func RestoreAllFormats(formats []SavedFormat) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !openClipboardWithRetry(0) {
+		return errors.New("OpenClipboard failed")
+	}
+	defer procCloseClipboard.Call()
+
+	procEmptyClipboard.Call()
+	for _, f := range formats {
+		if len(f.Data) == 0 {
+			continue
+		}
+		hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, uintptr(len(f.Data)))
+		if hMem == 0 {
+			continue
+		}
+		ptr, _, _ := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			procGlobalFree.Call(hMem)
+			continue
+		}
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(f.Data)), f.Data)
+		procGlobalUnlock.Call(hMem)
+		r, _, _ := procSetClipboardData.Call(uintptr(f.Format), hMem)
+		if r == 0 {
+			procGlobalFree.Call(hMem)
+		}
+	}
+	return nil
+}
+
+func openClipboardWithRetry(hwnd uintptr) bool {
+	// Short bounded retry (5 × 5ms = 25ms max) so we never stall or contend aggressively.
+	for i := 0; i < 5; i++ {
+		r, _, _ := procOpenClipboard.Call(hwnd)
 		if r != 0 {
 			return true
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	return false
 }
 
-// Watcher listens for Windows clipboard changes via AddClipboardFormatListener
-// and invokes onChange for non-looped Unicode text updates.
+// Watcher listens for Windows clipboard changes via AddClipboardFormatListener (event-driven,
+// zero polling) and invokes onChange for non-looped Unicode text updates.
+// Callers MUST only run Watcher while at least one remote session is actively connected,
+// and call Close() immediately when the last session disconnects.
 type Watcher struct {
 	guard    LoopGuard
 	onChange func(text string)
 	mu       sync.Mutex
 	hwnd     uintptr
+	closed   bool
 	done     chan struct{}
 }
 
@@ -240,12 +365,24 @@ func (w *Watcher) Close() {
 		return
 	}
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
 	hwnd := w.hwnd
 	w.mu.Unlock()
 	if hwnd != 0 {
 		procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
 	}
 	<-w.done
+}
+
+func (w *Watcher) isClosed() bool {
+	w.mu.Lock()
+	c := w.closed
+	w.mu.Unlock()
+	return c
 }
 
 func (w *Watcher) runLoop(ready chan struct{}) {
@@ -311,8 +448,19 @@ func clipWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		activeWatchersMu.RLock()
 		w := activeWatchers[hwnd]
 		activeWatchersMu.RUnlock()
-		if w != nil && w.onChange != nil {
+		if w != nil && w.onChange != nil && !w.isClosed() {
+			// If clipboard has no CF_UNICODETEXT (e.g. AutoCAD/Blender binary formats),
+			// do NOT open the clipboard at all.
+			if !HasUnicodeText() {
+				return 0
+			}
 			go func() {
+				// Short 25ms settle so multi-format apps (AutoCAD, Office, Blender, browsers)
+				// finish writing all clipboard formats before we perform our read-only peek.
+				time.Sleep(25 * time.Millisecond)
+				if w.isClosed() || !HasUnicodeText() {
+					return
+				}
 				text, err := ReadText()
 				if err != nil || text == "" {
 					return

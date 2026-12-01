@@ -264,3 +264,21 @@
     - `go test -v ./internal/peer -run TestVNet`: **6/6 PASS** — gồm 4 kịch bản cũ (A–D) + **(E1)** 2 lớp NAT cả 2 phía (Deco+Modem ↔ Công ty, 0.85s, xác nhận 0 socket ephemeral) + **(E2)** như E1 có trễ signaling 3 giây (0.85s).
     - Playwright E2E Chromium Test 3 xác nhận tự động `remote host candidates=2 (ports: 44615)` xuất hiện thực tế trong `RTCPeerConnection.getStats()` phía Controller + đồng bộ `v9.8.7` ≤ 10s + `Offline` ≤ 10s (**PASS**).
     - `tools/check-ci.ps1` **PASS 100%** (35/35 Web tests, 12/12 Go packages, `npm audit signatures` 440/440, `govulncheck` 0 lỗ hổng), `dist\MiniRemote-Setup-1.2.2.exe` quét Windows Defender **0 threats**.
+- **Phase 11.5 (v1.2.3) — Sửa triệt để lỗi Clipboard Windows (AutoCAD/Blender) & Rà soát bàn giao:**
+  - **Sửa lỗi gốc (`host/internal/clipboard/clipboard_windows.go`, `agent_windows.go`, `main.go`, `viewer-screen.tsx`):**
+    - Bọc `runtime.LockOSThread()` + `defer UnlockOSThread()` quanh mọi `OpenClipboard`/`CloseClipboard` (chống rò khoá clipboard khi Go scheduler đổi OS thread).
+    - Kiểm tra `IsClipboardFormatAvailable(CF_UNICODETEXT)` trước khi mở clipboard (định dạng nhị phân của AutoCAD/Blender không bao giờ bị đụng tới); giữ khoá < 1ms, settle 25ms sau `WM_CLIPBOARDUPDATE`.
+    - Chỉ duy nhất `agent` xử lý clipboard (`tray`/`service` không đụng); chỉ bật `Watcher` khi có phiên kết nối (`set_active=true`) và gỡ `AddClipboardFormatListener` ngay khi ngắt phiên cuối (`set_active=false`).
+    - Xoá hoàn toàn polling clipboard 1 giây trên Controller Windows (`viewer-screen.tsx`); chỉ đọc 1 lần khi nhận lại focus trong phiên đang mở hoặc khi nhấn `Ctrl+V`.
+    - `selftest clipboard` cảnh báo trước và sao lưu/khôi phục nguyên vẹn mọi định dạng (`SnapshotAllFormats` / `RestoreAllFormats`).
+  - **Test tự động Windows Clipboard (`host/internal/clipboard/clipboard_windows_test.go`, chạy trong `check-ci`):**
+    - `TestClipboardPreservesMultiFormatsAndOwner` (Idle 2.5s + ActiveWatcher 5s): `CF_UNICODETEXT` + `"HTML Format"` + `"AutoCAD.r24.CustomTest"` còn nguyên 100% byte, `GetClipboardOwner` không đổi — **PASS**.
+    - `TestClipboardOpen1000TimesNoContention` (Idle + ActiveWatcher): **1000/1000** `OpenClipboard` thành công — **PASS (0.02s)**.
+    - `TestClipboardWriteFromRemoteVietnamese`: ghi tiếng Việt khớp 100%, `LoopGuard` chặn echo — **PASS**.
+  - **Rà soát trước bàn giao:** mặc định `debug-ice` TẮT, log không ghi nội dung clipboard/phím/file, log xoay vòng `5 MB × 5`, cập nhật [README.md](README.md), [TESTREPORT.md](TESTREPORT.md) và [DECISIONS.md](DECISIONS.md).
+  - **Các giới hạn đã biết (ghi nhận bàn giao):**
+    - **Không có máy chủ trung gian (TURN):** nếu cả 2 đầu đều sau Symmetric NAT khó hoặc tường lửa chặn toàn bộ UDP ra Internet và không có IPv6, kết nối P2P trực tiếp sẽ không thông được.
+    - **iOS Safari / PWA clipboard:** iOS bắt buộc hiện bong bóng xác nhận **"Dán"** của hệ thống khi web app đọc clipboard từ iPhone; không thể tự động hoàn toàn không cần chạm.
+    - **iOS tải tệp lớn:** do giới hạn bộ nhớ Share Sheet trên iOS WebKit, tệp > 200 MB trên iPhone được cảnh báo trước (Windows Chromium hỗ trợ stream trực tiếp 2 GB+).
+    - **Windows SmartScreen:** bộ cài cá nhân chưa ký chứng chỉ thương mại EV/OV nên lần đầu tải có thể hiện cảnh báo SmartScreen (đã hướng dẫn "More info → Run anyway" trong `README.md`).
+  - **Hướng nâng cấp có thể làm sau này:** truyền âm thanh (audio streaming), chọn nhiều màn hình (multi-monitor switcher), Wake-on-LAN từ máy cùng LAN, chứng chỉ ký số code-signing cho `MiniRemote-Setup.exe`.

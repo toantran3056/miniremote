@@ -40,8 +40,8 @@ import (
 	"miniremote/host/internal/winutil"
 )
 
-// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.2".
-var appVersion = "1.2.2"
+// appVersion is overridden at build time via -ldflags "-X main.appVersion=1.2.3".
+var appVersion = "1.2.3"
 
 func main() {
 	service.SetAppVersion(appVersion)
@@ -160,6 +160,9 @@ func runSelftestCmd(args []string) {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "Usage: mrhost selftest <files|clipboard>")
 		os.Exit(1)
+	}
+	if args[0] == "clipboard" {
+		fmt.Println("Cảnh báo: selftest clipboard sẽ tạm ghi chuỗi thử rồi khôi phục lại toàn bộ định dạng clipboard hiện có.")
 	}
 	if err := service.RunSelftest(args[0]); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -881,19 +884,37 @@ func runConsole(args []string) {
 		defer trayIcon.Close()
 	}
 
-	// Phase 7A: Start Windows clipboard listener (loop-guarded, never logs contents)
-	clipWatcher := clipboard.StartWatcher(func(text string) {
-		sessMu.Lock()
-		list := make([]*peer.Session, 0, len(sessions))
-		for _, s := range sessions {
-			list = append(list, s)
+	// Session-only Windows clipboard watcher: NEVER listens or opens clipboard when idle.
+	var clipMu sync.Mutex
+	var clipWatcher *clipboard.Watcher
+	ensureClipWatcher := func() *clipboard.Watcher {
+		clipMu.Lock()
+		defer clipMu.Unlock()
+		if clipWatcher == nil {
+			clipWatcher = clipboard.StartWatcher(func(text string) {
+				sessMu.Lock()
+				list := make([]*peer.Session, 0, len(sessions))
+				for _, s := range sessions {
+					list = append(list, s)
+				}
+				sessMu.Unlock()
+				for _, s := range list {
+					s.SendClipboard(text)
+				}
+			})
 		}
-		sessMu.Unlock()
-		for _, s := range list {
-			s.SendClipboard(text)
+		return clipWatcher
+	}
+	stopClipWatcher := func() {
+		clipMu.Lock()
+		w := clipWatcher
+		clipWatcher = nil
+		clipMu.Unlock()
+		if w != nil {
+			w.Close()
 		}
-	})
-	defer clipWatcher.Close()
+	}
+	defer stopClipWatcher()
 
 	fmt.Println("============================================================")
 	fmt.Printf("MiniRemote Host — %s\n", modeLabel)
@@ -1196,6 +1217,7 @@ func runConsole(args []string) {
 							}{peerPub: pPub, device: devName, connType: connType, startedAt: time.Now()}
 							sessMu.Unlock()
 							config.LogSessionEvent(*dataDir, "connected", devName, connType, 0)
+							ensureClipWatcher()
 							if trayIcon != nil {
 								trayIcon.SetConnected(devName)
 							}
@@ -1241,7 +1263,7 @@ func runConsole(args []string) {
 							return nil
 						},
 						OnClipboardFromRemote: func(text string) {
-							_ = clipWatcher.WriteFromRemote(text)
+							_ = ensureClipWatcher().WriteFromRemote(text)
 						},
 						OnFileReceived: func(savedName, _ string) {
 							logger.Info("file received from controller", "file", savedName)
@@ -1260,6 +1282,9 @@ func runConsole(args []string) {
 							delete(sessions, sid)
 							remaining := len(activeMeta)
 							sessMu.Unlock()
+							if remaining == 0 {
+								stopClipWatcher()
+							}
 							if hadMeta {
 								dur := time.Since(meta.startedAt)
 								config.LogSessionEvent(*dataDir, "disconnected", meta.device, meta.connType, dur)

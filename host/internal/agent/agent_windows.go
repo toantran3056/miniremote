@@ -73,20 +73,39 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 		runInputLoop(runCtx, inputCh, logger)
 	}()
 
-	// 2. Clipboard watcher inside this session (active whenever a remote session is connected).
+	// 2. Clipboard watcher inside this session: ONLY created when a remote session is active
+	// (set_active=true) and destroyed immediately when the last session disconnects (set_active=false).
+	// When no session is connected, agent NEVER registers AddClipboardFormatListener or opens clipboard.
 	var activeMu sync.Mutex
 	active := false
 	var clipWatcher *clipboard.Watcher
-	clipWatcher = clipboard.StartWatcher(func(text string) {
+
+	startClipWatcher := func() {
 		activeMu.Lock()
-		isAct := active
-		activeMu.Unlock()
-		if !isAct {
+		defer activeMu.Unlock()
+		if clipWatcher != nil {
 			return
 		}
-		_ = fc.SendJSON(ipc.MsgClipboard, ipc.ClipboardPayload{Text: text})
-	})
-	defer clipWatcher.Close()
+		clipWatcher = clipboard.StartWatcher(func(text string) {
+			activeMu.Lock()
+			isAct := active
+			activeMu.Unlock()
+			if !isAct {
+				return
+			}
+			_ = fc.SendJSON(ipc.MsgClipboard, ipc.ClipboardPayload{Text: text})
+		})
+	}
+	stopClipWatcher := func() {
+		activeMu.Lock()
+		w := clipWatcher
+		clipWatcher = nil
+		activeMu.Unlock()
+		if w != nil {
+			w.Close()
+		}
+	}
+	defer stopClipWatcher()
 
 	// 3. VideoStreamer lifecycle controlled by service ("set_active").
 	var (
@@ -182,8 +201,14 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 
 		case ipc.MsgClipboard:
 			var cp ipc.ClipboardPayload
-			if json.Unmarshal(payload, &cp) == nil && clipWatcher != nil {
-				_ = clipWatcher.WriteFromRemote(cp.Text)
+			if json.Unmarshal(payload, &cp) == nil {
+				activeMu.Lock()
+				isAct := active
+				w := clipWatcher
+				activeMu.Unlock()
+				if isAct && w != nil {
+					_ = w.WriteFromRemote(cp.Text)
+				}
 			}
 
 		case ipc.MsgControl:
@@ -198,7 +223,9 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 				activeMu.Unlock()
 				if ctrl.Active {
 					startStreamer()
+					startClipWatcher()
 				} else {
+					stopClipWatcher()
 					stopStreamer()
 					select {
 					case inputCh <- ipc.InputPayload{Kind: "release_all"}:
@@ -237,19 +264,27 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 			case "ping":
 				_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{Cmd: "pong"})
 			case "selftest_clipboard":
-				prevText, _ := clipboard.ReadText()
-				if err := clipWatcher.WriteFromRemote(ctrl.Text); err != nil {
+				savedFormats := clipboard.SnapshotAllFormats()
+				var writeErr error
+				activeMu.Lock()
+				w := clipWatcher
+				activeMu.Unlock()
+				if w != nil {
+					writeErr = w.WriteFromRemote(ctrl.Text)
+				} else {
+					writeErr = clipboard.WriteText(ctrl.Text)
+				}
+				if writeErr != nil {
 					_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
 						Cmd:   "selftest_clipboard_res",
 						OK:    false,
-						Error: "WriteFromRemote failed: " + err.Error(),
+						Error: "WriteText failed: " + writeErr.Error(),
 					})
 					continue
 				}
 				got, err := clipboard.ReadText()
-				if prevText != "" {
-					_ = clipWatcher.WriteFromRemote(prevText)
-				}
+				// Always restore ALL original clipboard formats cleanly (zero leftover state).
+				_ = clipboard.RestoreAllFormats(savedFormats)
 				if err != nil {
 					_ = fc.SendJSON(ipc.MsgControl, ipc.ControlPayload{
 						Cmd:   "selftest_clipboard_res",

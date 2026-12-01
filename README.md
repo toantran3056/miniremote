@@ -62,9 +62,14 @@ Khi bạn cài `MiniRemote-Setup` lên máy Windows, trình cài đặt tự t�
 - **Bàn phím máy tính:** Bàn phím ảo đầy đủ (gồm `Esc`, `Tab`, `Ctrl`, `Alt`, `Win`, `F1–F12`, phím mũi tên) gửi mã phím vật lý — dùng tốt cho **gõ mật khẩu ở màn hình đăng nhập/khoá Windows**, phím tắt (`Ctrl+C`, `Alt+Tab`...) và ứng dụng đồ hoạ. Tự động mở khi máy đang ở màn hình khoá/đăng nhập.
 - **Bàn phím điện thoại:** Dùng bàn phím gốc của iOS/Android để gõ tiếng Việt có dấu nhanh (Telex/VNI).
 
-### Clipboard 2 chiều
+### Clipboard 2 chiều (an toàn cho AutoCAD, Blender, Office)
+- **Chỉ hoạt động khi đang có phiên kết nối:** khi không có phiên điều khiển nào, MiniRemote hoàn toàn không mở hay theo dõi clipboard của Windows; khi có phiên, Host chỉ đọc văn bản (`CF_UNICODETEXT`) mà tuyệt đối không ghi đè hay làm mất định dạng gốc của AutoCAD/Blender/Office/HTML.
 - **Máy tính → Điện thoại:** Copy trên máy tính, chạm nhẹ vào màn hình điện thoại là nội dung đã tự vào clipboard điện thoại.
-- **Điện thoại → Máy tính:** Mở nút **📋 Clipboard** để gửi/dán nhanh, hoặc bật tự đồng bộ khi quay lại ứng dụng trong Cài đặt.
+- **Điện thoại → Máy tính:** Chạm nút **Dán** trong menu `⋯` (trên iPhone, iOS bắt buộc hiện bong bóng xác nhận **"Dán"** của hệ thống khi đọc clipboard), hoặc bật tự đồng bộ khi quay lại ứng dụng trong Cài đặt.
+- **Máy Windows → Máy Windows:** Tự đồng bộ một lần khi chuyển cửa sổ lại màn hình điều khiển hoặc khi nhấn `Ctrl+V` (không polling nền).
+
+### Tạm ngưng nhận kết nối
+- Nhấp chuột phải vào biểu tượng **MiniRemote ở khay hệ thống** → chọn **Tạm ngưng nhận kết nối** để tạm chặn mọi kết nối mới (trên điện thoại máy sẽ hiện trạng thái `⏸ Tạm ngưng`), bấm **Tiếp tục nhận kết nối** khi muốn mở lại. Lưu ý: đóng icon khay hệ thống không tắt dịch vụ nền.
 
 ### Truyền tệp 2 chiều (3 cách)
 1. **Gửi từ điện thoại lên máy tính:** Bấm **📁 Tệp** → tab **Gửi lên máy** → chọn ảnh/tệp. Tệp được lưu tự động vào thư mục **`Downloads\MiniRemote`** trên máy tính.
@@ -84,9 +89,19 @@ Khi bạn cài `MiniRemote-Setup` lên máy Windows, trình cài đặt tự t�
 
 ---
 
-## 6. Mẹo mạng để kết nối nhanh nhất
+## 6. Mẹo mạng để kết nối nhanh nhất (bao gồm mạng Deco / 2 lớp NAT)
 
-Nếu máy tính và điện thoại ở hai mạng khác nhau (ví dụ máy ở nhà, điện thoại dùng 4G/5G), MiniRemote tự dùng UPnP/NAT-PMP và STUN để nối trực tiếp P2P; trong mạng công ty có tường lửa quá chặt (Symmetric NAT cả hai đầu), kết nối trực tiếp có thể không thông được.
+- MiniRemote kết nối trực tiếp P2P (không dùng máy chủ trung gian TURN), tận dụng **IPv6 trực tiếp**, **UPnP/NAT-PMP** và **STUN hole-punching** trên 1 cổng UDP cố định.
+- **Nếu nhà dùng bộ phát Mesh/Deco cắm sau modem nhà mạng (2 lớp NAT):**
+  - **Cách tốt nhất:** chuyển Deco sang chế độ **Access Point (AP Mode)** trong ứng dụng Deco, hoặc đặt modem nhà mạng sang **Bridge Mode** (còn 1 lớp NAT) và bật **IPv6** trên router/modem.
+  - Nếu giữ 2 lớp NAT, MiniRemote vẫn đục lỗ trực tiếp khi cả hai lớp NAT là Endpoint-Independent (giữ nguyên cổng).
+- **Mạng công ty / tường lửa chặt:** nếu cả hai đầu đều sau Symmetric NAT và không có IPv6 (hoặc tường lửa chặn toàn bộ UDP ra ngoài), kết nối P2P trực tiếp sẽ không thông vì MiniRemote không sử dụng máy chủ trung gian.
+- **Gỡ lỗi kết nối nâng cao (chỉ bật khi cần chẩn đoán):**
+  ```powershell
+  & "C:\Program Files\MiniRemote\mrhost.exe" debug-ice on
+  # ... thử kết nối rồi xem log bằng mrhost.exe logs ...
+  & "C:\Program Files\MiniRemote\mrhost.exe" debug-ice off
+  ```
 
 ---
 
