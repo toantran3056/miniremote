@@ -20,11 +20,15 @@ export function HostManageModal({ mode, host, identity, settings, onHostUpdated,
   const [invite, setInvite] = useState<InviteResult | null>(null);
   const [copied, setCopied] = useState(false);
   const [peersData, setPeersData] = useState<{ selfPub: string; peers: RemoteTrustedPeer[] } | null>(null);
-  const [updateResult, setUpdateResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [updateResult, setUpdateResult] = useState<{ ok: boolean; msg: string; pending?: boolean; applying?: boolean } | null>(null);
   const [hostVer, setHostVer] = useState<string>(host.hostVersion ?? '');
   const clientRef = useRef<RtcClient | null>(null);
 
-  const runAction = (kind: 'invite' | 'peers' | 'revoke' | 'rename' | 'update', targetPub?: string, newName?: string) => {
+  const runAction = (
+    kind: 'invite' | 'peers' | 'revoke' | 'rename' | 'update' | 'update-force',
+    targetPub?: string,
+    newName?: string,
+  ) => {
     setBusy(true);
     setError('');
     setUpdateResult(null);
@@ -67,6 +71,7 @@ export function HostManageModal({ mode, host, identity, settings, onHostUpdated,
           if (kind === 'invite') client.requestInvite();
           else if (kind === 'peers') client.requestPeersList();
           else if (kind === 'update') client.requestHostUpdate();
+          else if (kind === 'update-force') client.requestHostUpdate(true);
           else if (kind === 'revoke' && targetPub) client.revokePeer(targetPub);
           else if (kind === 'rename' && targetPub && newName) client.renamePeer(targetPub, newName);
         } else if (st.connectPhase === 'failed') {
@@ -122,7 +127,32 @@ export function HostManageModal({ mode, host, identity, settings, onHostUpdated,
             <div style={{ fontWeight: 600, marginBottom: 4 }}>
               {updateResult.ok ? '✓ Phản hồi từ Host' : '⚠ Không cập nhật được'}
             </div>
-            <div>{updateResult.msg || (updateResult.ok ? 'Đã hoàn tất kiểm tra cập nhật.' : 'Lỗi không xác định.')}</div>
+            <div>
+              {updateResult.msg || (updateResult.ok ? 'Đã hoàn tất kiểm tra cập nhật.' : 'Lỗi không xác định.')}
+              {updateResult.ok && updateResult.pending && !updateResult.applying && (
+                <button
+                  type="button"
+                  style={{
+                    marginLeft: 8,
+                    padding: '4px 10px',
+                    borderRadius: 7,
+                    border: '1px solid #38bdf8',
+                    background: 'transparent',
+                    color: '#7dd3fc',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm('Cài bản mới ngay bây giờ? Máy tính sẽ mất kết nối khoảng 1 phút rồi tự trở lại.')) {
+                      runAction('update-force');
+                    }
+                  }}
+                >
+                  Cập nhật ngay
+                </button>
+              )}
+            </div>
           </div>
         )}
 

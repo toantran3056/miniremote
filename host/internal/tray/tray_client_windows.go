@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"miniremote/host/internal/files"
@@ -73,6 +75,14 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 				return resp.URL
 			}
 			return ""
+		},
+		OpenApp: func(tab string) {
+			// Delegate to "mrhost.exe open-app <tab>" so the window logic lives in one place.
+			if exe, err := os.Executable(); err == nil {
+				cmd := exec.Command(exe, "open-app", tab)
+				cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+				_ = cmd.Start()
+			}
 		},
 		DownloadsDir: func() string {
 			return files.DefaultDownloadDir()

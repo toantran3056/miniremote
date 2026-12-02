@@ -33,15 +33,21 @@ import type { EndpointStatus } from './signal/nostr';
 import { AddHostScreen } from './ui/add-host';
 import { HostManageModal } from './ui/host-manage-modal';
 import { SettingsScreen } from './ui/settings-screen';
+import { consumeLaunchParams, ThisPcScreen } from './ui/this-pc-screen';
 import { ViewerScreen } from './ui/viewer-screen';
 
-type Tab = 'hosts' | 'add' | 'settings';
+type Tab = 'thispc' | 'hosts' | 'add' | 'settings';
+
+// Read #mrhost=<token>&tab=<host|host-pair|remote> once at startup (embedded Windows app only).
+const launchParams = isEmbeddedHostApp() ? consumeLaunchParams() : { tab: null };
+const initialTab: Tab = launchParams.tab?.startsWith('host') ? 'thispc' : 'hosts';
+const initialAutoPair = launchParams.tab === 'host-pair';
 
 export function App() {
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
   const [hosts, setHosts] = useState<SavedHost[]>([]);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
-  const [tab, setTab] = useState<Tab>('hosts');
+  const [tab, setTab] = useState<Tab>(initialTab);
   const [activeHost, setActiveHost] = useState<SavedHost | null>(null);
   const [menuHostPub, setMenuHostPub] = useState<string | null>(null);
   const [manageModal, setManageModal] = useState<{ mode: 'invite' | 'peers' | 'update'; host: SavedHost } | null>(null);
@@ -386,9 +392,23 @@ export function App() {
           </div>
         )}
 
+        {/* TAB 0: THIS PC (embedded Windows app only) */}
+        {tab === 'thispc' && embedded && <ThisPcScreen autoPair={initialAutoPair} />}
+
         {/* TAB 1: HOSTS LIST */}
         {tab === 'hosts' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {embedded && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem' }}>Truy cập máy khác</div>
+                  <div style={{ fontSize: '0.82rem', color: '#94a3b8' }}>Chọn máy để điều khiển từ máy tính này.</div>
+                </div>
+                <button type="button" style={{ ...styles.primaryBtn, minHeight: 38, fontSize: '0.84rem' }} onClick={() => setTab('add')}>
+                  ＋ Thêm máy
+                </button>
+              </div>
+            )}
             {hosts.length === 0 ? (
               <div style={styles.emptyCard}>
                 <div style={{ fontSize: '1.05rem', fontWeight: 700, marginBottom: 6 }}>
@@ -621,7 +641,8 @@ export function App() {
       <nav style={styles.navBar}>
         {(
           [
-            { id: 'hosts', icon: '🖥', label: t(settings.lang, 'navHosts') },
+            ...(embedded ? [{ id: 'thispc', icon: '💻', label: 'Máy tính này' }] : []),
+            { id: 'hosts', icon: '🖥', label: embedded ? 'Truy cập máy khác' : t(settings.lang, 'navHosts') },
             { id: 'add', icon: '➕', label: t(settings.lang, 'navAdd') },
             { id: 'settings', icon: '⚙', label: t(settings.lang, 'navSettings') },
           ] as Array<{ id: Tab; icon: string; label: string }>

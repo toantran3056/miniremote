@@ -108,6 +108,12 @@ if (-not $WebOnly) {
         }
         if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 
+        # GUI-subsystem launcher for shortcuts (no console window flash)
+        $env:CGO_ENABLED = "0"
+        go build -buildvcs=false -trimpath -ldflags "-s -w -H windowsgui" -o (Join-Path $outDir "MiniRemote.exe") ./cmd/launcher
+        if ($LASTEXITCODE -ne 0) { throw "go build (launcher) failed with exit code $LASTEXITCODE" }
+        $env:CGO_ENABLED = "1"
+
         Copy-Item $dllPath -Destination (Join-Path $outDir "openh264-2.7.0-win64.dll") -Force
         Write-Host "Host built: $outDir\mrhost.exe (v$Version)" -ForegroundColor Green
     } finally {

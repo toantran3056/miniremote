@@ -34,6 +34,11 @@ type Backend struct {
 	RenamePeer     func(signPub, newName string) error
 	DisconnectNow  func()
 	RenameHost     func(newName string) error
+	// ApplyUpdateNow installs an already-downloaded update immediately (drops active sessions).
+	ApplyUpdateNow func() error
+	// IsPaused / SetPaused control "Cho phép truy cập máy này" (accept remote connections or not).
+	IsPaused  func() bool
+	SetPaused func(paused bool)
 }
 
 // Server serves the local-only management web UI on 127.0.0.1:<random-port>
@@ -44,6 +49,7 @@ type Server struct {
 	ln      net.Listener
 	addr    string
 	srv     *http.Server
+	api     *http.ServeMux
 	mu      sync.Mutex
 }
 
@@ -64,15 +70,21 @@ func Start(backend Backend) (*Server, error) {
 		ln:      ln,
 		addr:    ln.Addr().String(),
 	}
+	api := http.NewServeMux()
+	api.HandleFunc("/api/status", s.handleStatus)
+	api.HandleFunc("/api/pair", s.handlePair)
+	api.HandleFunc("/api/revoke", s.handleRevoke)
+	api.HandleFunc("/api/peer-rename", s.handlePeerRename)
+	api.HandleFunc("/api/disconnect", s.handleDisconnect)
+	api.HandleFunc("/api/rename", s.handleRename)
+	api.HandleFunc("/api/check-update", s.handleCheckUpdate)
+	api.HandleFunc("/api/update-now", s.handleUpdateNow)
+	api.HandleFunc("/api/pause", s.handlePause)
+	s.api = api
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
-	mux.HandleFunc("/api/status", s.handleStatus)
-	mux.HandleFunc("/api/pair", s.handlePair)
-	mux.HandleFunc("/api/revoke", s.handleRevoke)
-	mux.HandleFunc("/api/peer-rename", s.handlePeerRename)
-	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
-	mux.HandleFunc("/api/rename", s.handleRename)
-	mux.HandleFunc("/api/check-update", s.handleCheckUpdate)
+	mux.Handle("/api/", api)
 
 	s.srv = &http.Server{
 		Handler:           s.securityMiddleware(mux),
@@ -87,6 +99,21 @@ func Start(backend Backend) (*Server, error) {
 func (s *Server) Addr() string  { return s.addr }
 func (s *Server) Token() string { return s.token }
 func (s *Server) URL() string   { return fmt.Sprintf("http://%s/?token=%s", s.addr, s.token) }
+
+// APIHandler exposes the management API (paths /api/...) for mounting inside the unified
+// MiniRemote app served by the embedded controller server on 127.0.0.1. The caller is responsible
+// for Host/Origin checks; this handler enforces the per-launch bearer token (X-MR-Token).
+func (s *Server) APIHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTok := r.Header.Get("X-MR-Token")
+		if len(gotTok) == 0 || subtle.ConstantTimeCompare([]byte(gotTok), []byte(s.token)) != 1 {
+			http.Error(w, "Forbidden: invalid token", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		s.api.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -148,7 +175,46 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	if s.backend.UpdateStatus != nil {
 		resp["update"] = s.backend.UpdateStatus()
 	}
+	if s.backend.IsPaused != nil {
+		resp["paused"] = s.backend.IsPaused()
+	}
 	writeJSON(w, resp)
+}
+
+func (s *Server) handleUpdateNow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.backend.ApplyUpdateNow == nil {
+		http.Error(w, "update-now not available", http.StatusNotImplemented)
+		return
+	}
+	if err := s.backend.ApplyUpdateNow(); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.backend.SetPaused == nil {
+		http.Error(w, "pause not available", http.StatusNotImplemented)
+		return
+	}
+	var body struct {
+		Paused bool `json:"paused"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	s.backend.SetPaused(body.Paused)
+	writeJSON(w, map[string]any{"ok": true, "paused": body.Paused})
 }
 
 func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
@@ -383,7 +449,7 @@ async function refresh(){
     infoParts.push('Cập nhật (' + (u.autoUpdate ? 'tự động' : 'thủ công') + '): ' + lastChk);
     const um = document.getElementById('updMsg');
     if(u.state === 'pending_idle' && u.availableVersion){
-      um.textContent = 'Đã tải bản v' + u.availableVersion + ' — sẽ tự cài ngay khi phiên kết thúc.';
+      um.innerHTML = 'Đã tải bản v' + esc(u.availableVersion) + ' — sẽ tự cài khi phiên điều khiển kết thúc. <button id="updNowBtn" onclick="updateNow()" style="margin-left:8px;padding:5px 10px">Cập nhật ngay</button>';
     } else if(u.availableVersion){
       um.textContent = 'Có bản mới v' + u.availableVersion + (u.availableNotes ? (' — ' + u.availableNotes) : '');
     } else if(u.lastError){
@@ -478,6 +544,14 @@ async function checkUpdate(){
   } finally {
     btn.disabled = false;
   }
+}
+async function updateNow(){
+  if(!confirm('Cài bản mới ngay bây giờ? Phiên điều khiển đang mở sẽ bị ngắt trong khoảng 1 phút.')) return;
+  const um = document.getElementById('updMsg');
+  try{
+    const r = await api('/api/update-now','POST');
+    um.textContent = r.ok ? 'Đang cài bản mới... MiniRemote sẽ tự khởi động lại.' : ('Lỗi: ' + (r.error||''));
+  } catch(e){ um.textContent = 'Lỗi: ' + e.message; }
 }
 refresh();
 if(new URLSearchParams(location.search).get('pair') === '1'){ createPair(true); }

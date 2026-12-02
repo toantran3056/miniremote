@@ -282,3 +282,13 @@
     - **iOS tải tệp lớn:** do giới hạn bộ nhớ Share Sheet trên iOS WebKit, tệp > 200 MB trên iPhone được cảnh báo trước (Windows Chromium hỗ trợ stream trực tiếp 2 GB+).
     - **Windows SmartScreen:** bộ cài cá nhân chưa ký chứng chỉ thương mại EV/OV nên lần đầu tải có thể hiện cảnh báo SmartScreen (đã hướng dẫn "More info → Run anyway" trong `README.md`).
   - **Hướng nâng cấp có thể làm sau này:** truyền âm thanh (audio streaming), chọn nhiều màn hình (multi-monitor switcher), Wake-on-LAN từ máy cùng LAN, chứng chỉ ký số code-signing cho `MiniRemote-Setup.exe`.
+
+
+## v1.3.0 — App Windows thống nhất, sửa lỗi mở app, Cập nhật ngay, chẩn đoán kết nối 2 lớp NAT (2026-12-02)
+- **Lỗi "Dịch vụ MiniRemote chưa được cài đặt" dù service đang chạy:** `IsServiceRunning` dùng `mgr.Connect()` (xin SC_MANAGER_ALL_ACCESS) nên thất bại khi chạy quyền thường. Đổi sang `OpenSCManager(SC_MANAGER_CONNECT)` + `SERVICE_QUERY_STATUS`. *Kiểm chứng:* chạy ở Medium integrity (không Admin) → installed=true running=true.
+- **Cửa sổ đen khi mở lối tắt:** thêm launcher GUI `MiniRemote.exe` (`-H windowsgui`) gọi ẩn `mrhost.exe open-app`; `mrhost.exe` không tham số tự ẩn console riêng.
+- **Gộp 2 biểu tượng thành 1 app:** tab **Máy tính này** (cho phép truy cập, mã máy, tạo mã ghép nối QR, thiết bị được phép, phiên bản/cập nhật) + **Truy cập máy khác**. API quản lý local được gắn vào server nhúng tại `/app/host/api/*`, bảo vệ bằng token mỗi lần khởi động (truyền qua `#mrhost=` khi mở từ launcher/tray). Tray: "Mở MiniRemote", "Thêm thiết bị điều khiển (mã QR)", "Truy cập máy khác". Setup chỉ còn 1 lối tắt và xoá lối tắt cũ.
+- **Cập nhật ngay:** `Updater.ApplyPendingNow`; API `/api/update-now`; ctl `update_now {force:true}`; nút "Cập nhật ngay" ở cuối dòng "Đã tải bản mới vX, sẽ cập nhật sau khi phiên này kết thúc." (trang quản lý, app Windows, hộp cập nhật từ xa).
+- **Nút "Xem log"/"Huỷ" không bấm được khi đang kết nối:** khung tiến trình có `pointer-events: none` → đổi thành `auto`.
+- **Deco (2 lớp NAT) → máy công ty:** Host nay trickle lại TOÀN BỘ candidate (kể cả đã nằm trong SDP answer) và gửi lại sau 3 s, 8 s; giữ STUN cho từng phiên để có srflx thật bên cạnh candidate cổng cố định (có thể cũ). Controller ghi log từng candidate nhận được + lỗi addIceCandidate để chẩn đoán chính xác lần sau. Chưa kiểm chứng trên mạng thật.
+- *Kiểm chứng tự động:* `tsc -b`, vitest 35/35, `go test` localui/updater/peer (gồm 6 kịch bản vnet)/service PASS; build Release + Inno Setup `MiniRemote-Setup-1.3.0.exe` OK.

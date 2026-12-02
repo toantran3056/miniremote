@@ -117,7 +117,7 @@ export interface RtcClientOptions {
   onCursorPos?: (x: number, y: number) => void;
   onCursorShape?: (shape: { id: string; vis: boolean; w: number; h: number; hx: number; hy: number; png?: string }) => void;
   onHostVersion?: (version: string) => void;
-  onUpdateResult?: (res: { ok: boolean; msg: string }) => void;
+  onUpdateResult?: (res: { ok: boolean; msg: string; pending?: boolean; applying?: boolean }) => void;
   onStateChange: (state: RtcStateSnapshot) => void;
   onLog: (line: string) => void;
 }
@@ -367,8 +367,8 @@ export class RtcClient {
     this.sendCtl({ t: 'peer_rename', pub, name });
   }
 
-  requestHostUpdate(): void {
-    this.sendCtl({ t: 'update_now' });
+  requestHostUpdate(force = false): void {
+    this.sendCtl(force ? { t: 'update_now', force: true } : { t: 'update_now' });
   }
 
   sendClipboard(text: string): void {
@@ -495,6 +495,7 @@ export class RtcClient {
     this.videoReceiver = null;
     this.remoteDescSet = false;
     this.pendingRemoteCandidates = [];
+    this.seenRemoteCands.clear();
     if (this.ctlDC) {
       try {
         this.ctlDC.close();
@@ -735,6 +736,7 @@ export class RtcClient {
     this.pc = pc;
     this.remoteDescSet = false;
     this.pendingRemoteCandidates = [];
+    this.seenRemoteCands.clear();
 
     if (this.opts.wantVideo) {
       const tr = pc.addTransceiver('video', { direction: 'recvonly' });
@@ -883,7 +885,10 @@ export class RtcClient {
     try {
       await this.pc.setRemoteDescription({ type: 'answer', sdp });
       this.remoteDescSet = true;
-      const sdpCandCount = (sdp.match(/^a=candidate:/gm) ?? []).length;
+      const sdpCandLines = sdp.match(/^a=candidate:.*$/gm) ?? [];
+      const sdpCandCount = sdpCandLines.length;
+      const uniq = [...new Set(sdpCandLines.map((l) => summarizeCandidate(l)))];
+      this.log(`Candidate của Host trong SDP: ${uniq.join(' | ') || '(không có)'}`);
       const queued = this.pendingRemoteCandidates.splice(0);
       let addedQueued = 0;
       for (const c of queued) {
@@ -900,16 +905,24 @@ export class RtcClient {
     }
   }
 
+  private seenRemoteCands = new Set<string>();
+
   private async handleRemoteIce(cand: RTCIceCandidateInit): Promise<void> {
     if (!this.pc || !cand) return;
+    const key = cand.candidate ?? '';
+    const isNew = key !== '' && !this.seenRemoteCands.has(key);
+    if (isNew) {
+      this.seenRemoteCands.add(key);
+      this.log(`Nhận candidate từ Host: ${summarizeCandidate(key)}`);
+    }
     if (!this.remoteDescSet) {
       this.pendingRemoteCandidates.push(cand);
       return;
     }
     try {
       await this.pc.addIceCandidate(cand);
-    } catch {
-      // ignore stale candidate
+    } catch (e) {
+      if (isNew) this.log(`Không thêm được candidate: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
@@ -1043,6 +1056,8 @@ export class RtcClient {
         this.opts.onUpdateResult?.({
           ok: Boolean(msg.ok),
           msg: String(msg.msg ?? ''),
+          pending: Boolean(msg.pending),
+          applying: Boolean(msg.applying),
         });
         break;
       case 'key_rotated': {
@@ -1192,4 +1207,14 @@ export class RtcClient {
 
     return { uploadMbps, downloadMbps, bytesEachWay, uploadMs, downloadMs };
   }
+}
+
+
+/** Short human-readable form of an ICE candidate line: "host udp 192.168.1.5:46651". */
+export function summarizeCandidate(line: string): string {
+  const parts = line.replace(/^a=/, '').replace(/^candidate:/, '').trim().split(/\s+/);
+  // foundation component transport priority address port "typ" type ...
+  if (parts.length < 8) return line.slice(0, 80);
+  const [, , transport, , address, port, , typ] = parts;
+  return `${typ} ${transport.toLowerCase()} ${address}:${port}`;
 }

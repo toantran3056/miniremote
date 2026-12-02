@@ -31,7 +31,9 @@ type Server struct {
 }
 
 // Start starts the loopback-only embedded Controller HTTP server.
-func Start(port int, selfHostSignPub string) (*Server, error) {
+// hostAPI (optional) is the token-protected "this computer" management API (localui.APIHandler),
+// mounted at /app/host/api/... so the unified app can manage the local Host from the same origin.
+func Start(port int, selfHostSignPub string, hostAPI http.Handler) (*Server, error) {
 	if port <= 0 {
 		port = DefaultControllerPort
 	}
@@ -61,6 +63,9 @@ func Start(port int, selfHostSignPub string) (*Server, error) {
 			"hostSignPub": selfHostSignPub,
 		})
 	})
+	if hostAPI != nil {
+		mux.Handle("/app/host/api/", http.StripPrefix("/app/host", hostAPI))
+	}
 	mux.Handle("/app/", fileSrv)
 
 	s := &Server{addr: addr}

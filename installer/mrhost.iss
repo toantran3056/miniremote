@@ -74,12 +74,16 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; Flags: unchecked
 ; IMPORTANT: Do NOT bundle OpenH264 DLL here (Cisco binary license).
 ; mrhost.exe install downloads and SHA-256 verifies it directly from ciscobinary.openh264.org.
 Source: "..\bin\mrhost.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\bin\MiniRemote.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; v1.3.0 merged the two shortcuts into a single "MiniRemote" app window.
+Type: files; Name: "{commonprograms}\MiniRemote – Điều khiển máy khác.lnk"
+Type: files; Name: "{commondesktop}\MiniRemote – Điều khiển máy khác.lnk"
 
 [Icons]
-Name: "{commonprograms}\MiniRemote"; Filename: "{app}\mrhost.exe"; IconFilename: "{app}\mrhost.exe"
-Name: "{commonprograms}\MiniRemote – Điều khiển máy khác"; Filename: "{app}\mrhost.exe"; Parameters: "open-controller"; IconFilename: "{app}\mrhost.exe"
-Name: "{commondesktop}\MiniRemote"; Filename: "{app}\mrhost.exe"; IconFilename: "{app}\mrhost.exe"; Tasks: desktopicon
-Name: "{commondesktop}\MiniRemote – Điều khiển máy khác"; Filename: "{app}\mrhost.exe"; Parameters: "open-controller"; IconFilename: "{app}\mrhost.exe"; Tasks: desktopicon
+Name: "{commonprograms}\MiniRemote"; Filename: "{app}\MiniRemote.exe"; IconFilename: "{app}\mrhost.exe"
+Name: "{commondesktop}\MiniRemote"; Filename: "{app}\MiniRemote.exe"; IconFilename: "{app}\mrhost.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\mrhost.exe"; Parameters: "open-ui --pair --wait 15"; Description: "{cm:OpenQRDesc}"; Flags: runhidden nowait postinstall runasoriginaluser; Check: ShouldOpenLocalUI

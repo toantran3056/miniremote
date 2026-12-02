@@ -10,11 +10,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
+	"unsafe"
 	"text/tabwriter"
 	"time"
 
@@ -47,6 +49,7 @@ func main() {
 	service.SetAppVersion(appVersion)
 	capture.EnablePerMonitorDPIAwareness()
 	if len(os.Args) < 2 {
+		hideOwnConsole()
 		if err := service.HandleDoubleClick(); err != nil {
 			os.Exit(1)
 		}
@@ -87,6 +90,15 @@ func main() {
 		}
 	case "open-ui":
 		runOpenUICmd(os.Args[2:])
+	case "open-app":
+		tab := "host"
+		if len(os.Args) > 2 {
+			tab = os.Args[2]
+		}
+		hideOwnConsole()
+		if err := service.OpenApp(tab); err != nil {
+			os.Exit(1)
+		}
 	case "open-controller":
 		if err := service.OpenEmbeddedController(); err != nil {
 			fmt.Fprintf(os.Stderr, "open-controller error: %v\n", err)
@@ -111,6 +123,23 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
 		printUsage()
 		os.Exit(1)
+	}
+}
+
+// hideOwnConsole detaches from a console window that Windows created just for this process
+// (double-click / shortcut launch), so opening MiniRemote does not flash a black terminal.
+// When started from an existing terminal (PowerShell/cmd), the console is shared and left alone.
+func hideOwnConsole() {
+	k32 := syscall.NewLazyDLL("kernel32.dll")
+	getList := k32.NewProc("GetConsoleProcessList")
+	var pids [4]uint32
+	n, _, _ := getList.Call(uintptr(unsafe.Pointer(&pids[0])), uintptr(len(pids)))
+	if n == 1 { // we are the only process attached → the console exists only for us
+		hwnd, _, _ := k32.NewProc("GetConsoleWindow").Call()
+		if hwnd != 0 {
+			syscall.NewLazyDLL("user32.dll").NewProc("ShowWindow").Call(hwnd, 0) // SW_HIDE
+		}
+		k32.NewProc("FreeConsole").Call()
 	}
 }
 
@@ -1386,7 +1415,11 @@ func runConsole(args []string) {
 	})
 
 	if *ctrlPort > 0 {
-		if ctrlSrv, cErr := webui.Start(*ctrlPort, id.SignPubB64()); cErr != nil {
+		var hostAPI http.Handler
+		if uiSrv != nil {
+			hostAPI = uiSrv.APIHandler()
+		}
+		if ctrlSrv, cErr := webui.Start(*ctrlPort, id.SignPubB64(), hostAPI); cErr != nil {
 			logger.Warn("embedded controller webui failed to start", "err", cErr)
 		} else {
 			defer ctrlSrv.Close()

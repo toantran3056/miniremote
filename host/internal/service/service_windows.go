@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,17 +328,22 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 			return nil
 		},
 		DisconnectNow: r.disconnectAll,
+		ApplyUpdateNow: r.applyUpdateNow,
+		IsPaused:  func() bool { return r.paused.Load() },
+		SetPaused: r.setPaused,
 	})
+	var hostAPI http.Handler
 	if err != nil {
 		r.logger.Warn("local management UI failed to start", "err", err)
 	} else {
 		r.uiSrv = uiSrv
+		hostAPI = uiSrv.APIHandler()
 		defer uiSrv.Close()
 		r.logger.Info("local management UI listening")
 	}
 
-	// Start built-in Windows Controller app on fixed loopback port 127.0.0.1:48765/app/
-	if ctrlSrv, cErr := webui.Start(webui.DefaultControllerPort, r.id.SignPubB64()); cErr != nil {
+	// Start the unified MiniRemote app (controller + "this computer" management) on fixed loopback port 127.0.0.1:48765/app/
+	if ctrlSrv, cErr := webui.Start(webui.DefaultControllerPort, r.id.SignPubB64(), hostAPI); cErr != nil {
 		r.logger.Warn("embedded controller webui failed to start", "err", cErr)
 	} else {
 		defer ctrlSrv.Close()
@@ -595,10 +601,9 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							rtcAPI = buildSessionAPI(pubIP, extPort)
 						}
 						sessAPI = rtcAPI
-						// Fixed UDPMux already advertises LAN IPv4 + 1 stable IPv6 + STUN/UPnP-verified public IPv4
-						// directly on the fixed UDPMux socket: omit per-session STUN servers so Pion does not
-						// open random ephemeral sockets.
-						sessSTUN = nil
+						// v1.3.0: keep per-session STUN servers as well. The fixed-port candidate above can be
+						// stale (it is a cached/startup mapping, and behind 2 layers of NAT the outer port may
+						// differ); real srflx candidates give the controller a second, freshly discovered path.
 					}
 				}
 
@@ -735,6 +740,8 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 						OnUpdateNow: func() (string, error) {
 							return r.triggerUpdateCheck(ctx)
 						},
+						OnApplyUpdateNow: r.applyUpdateNow,
+						HasPendingUpdate: func() bool { return r.upd != nil && r.upd.HasPending() },
 						OnKeyRotate: func(oldSignPub, newSignPub, newBoxPub string) error {
 							devName, err := trustedStore.RotatePeer(oldSignPub, newSignPub, newBoxPub)
 							if err != nil {
@@ -1338,17 +1345,8 @@ func (r *serviceRuntime) handleTrayClient(conn *ipc.PipeConn) {
 			resp.HostName = r.getHostName()
 		case "toggle_pause":
 			next := !r.paused.Load()
-			r.paused.Store(next)
+			r.setPaused(next)
 			resp.Paused = next
-			if next {
-				r.disconnectAll()
-				if r.publishPresFn != nil {
-					go r.publishPresFn("paused")
-				}
-			} else if r.publishPresFn != nil {
-				go r.publishPresFn("online")
-			}
-			r.broadcastTrayEvent(ipc.TrayEvent{Event: "paused", Paused: next})
 		case "get_localui_url":
 			if r.uiSrv != nil {
 				resp.URL = r.uiSrv.URL()
@@ -1664,6 +1662,33 @@ func (r *serviceRuntime) revokeAndDisconnect(targetPub string) error {
 	return nil
 }
 
+// applyUpdateNow installs the downloaded, verified update right away (closing active sessions).
+func (r *serviceRuntime) applyUpdateNow() error {
+	if r.upd == nil || !r.upd.HasPending() {
+		return errors.New("chưa có bản cập nhật nào được tải sẵn")
+	}
+	r.logger.Info("user requested immediate update install; closing active sessions")
+	r.disconnectAll()
+	_, err := r.upd.ApplyPendingNow()
+	return err
+}
+
+// setPaused turns "accept remote connections" off (paused=true) or on, notifying presence and tray.
+func (r *serviceRuntime) setPaused(paused bool) {
+	if r.paused.Swap(paused) == paused {
+		return
+	}
+	if paused {
+		r.disconnectAll()
+		if r.publishPresFn != nil {
+			go r.publishPresFn("paused")
+		}
+	} else if r.publishPresFn != nil {
+		go r.publishPresFn("online")
+	}
+	r.broadcastTrayEvent(ipc.TrayEvent{Event: "paused", Paused: paused})
+}
+
 func (r *serviceRuntime) activeSessionCount() int {
 	r.sessMu.Lock()
 	defer r.sessMu.Unlock()
@@ -1685,7 +1710,7 @@ func (r *serviceRuntime) triggerUpdateCheck(ctx context.Context) (string, error)
 		return fmt.Sprintf("Đang cài đặt bản mới v%s...", st.AvailableVersion), nil
 	}
 	if deferred {
-		return fmt.Sprintf("Đã tải bản mới v%s — sẽ tự cài đặt ngay khi phiên điều khiển kết thúc.", st.AvailableVersion), nil
+		return fmt.Sprintf("Đã tải bản mới v%s, sẽ cập nhật sau khi phiên này kết thúc.", st.AvailableVersion), nil
 	}
 	return fmt.Sprintf("Đang ở phiên bản mới nhất (v%s).", currentAppVersion), nil
 }

@@ -1913,7 +1913,7 @@ export function ViewerScreen({
       )}
 
       {isOpen && rtcState?.desktopSwitching && (
-        <div style={styles.connectingBanner}>Đang chuyển màn hình...</div>
+        <div style={{ ...styles.connectingBanner, pointerEvents: 'none' }}>Đang chuyển màn hình...</div>
       )}
 
       {/* Touch Debug Point Overlay (Cài đặt > Nâng cao > Hiện điểm chạm) */}
@@ -2201,7 +2201,8 @@ const styles: Record<string, Record<string, string | number>> = {
     fontSize: '0.9rem',
     textAlign: 'center',
     zIndex: 500,
-    pointerEvents: 'none',
+    // Must accept clicks: the banner hosts the "Xem log" and "Huỷ" buttons.
+    pointerEvents: 'auto',
   },
   toolbarWrap: {
     position: 'fixed',

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -851,6 +852,12 @@ func copyFile(src, dst string) error {
 }
 
 func copyOpenH264DLLs(srcDir, dstDir string) {
+	// Also ship the GUI launcher used by shortcuts (bin\MiniRemote.exe next to mrhost.exe).
+	if launcher := filepath.Join(srcDir, "MiniRemote.exe"); !strings.EqualFold(srcDir, dstDir) {
+		if _, err := os.Stat(launcher); err == nil {
+			_ = copyFile(launcher, filepath.Join(dstDir, "MiniRemote.exe"))
+		}
+	}
 	copied := map[string]bool{}
 	matches, _ := filepath.Glob(filepath.Join(srcDir, "openh264-*.dll"))
 	for _, m := range matches {
@@ -1102,22 +1109,31 @@ func showYesNoBox(title, text string) bool {
 }
 
 // IsServiceRunning queries SCM to check whether MiniRemote is installed and currently RUNNING.
+//
+// It deliberately requests only SC_MANAGER_CONNECT and SERVICE_QUERY_STATUS: mgr.Connect() asks for
+// SC_MANAGER_ALL_ACCESS, which fails for a normal (non-elevated) user and previously made the desktop
+// shortcut wrongly report "service not installed" while the service was running.
 func IsServiceRunning() (installed bool, running bool) {
-	m, err := mgr.Connect()
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return false, false
 	}
-	defer m.Disconnect()
-	s, err := m.OpenService(ServiceName)
+	defer windows.CloseServiceHandle(scm)
+	name, _ := windows.UTF16PtrFromString(ServiceName)
+	h, err := windows.OpenService(scm, name, windows.SERVICE_QUERY_STATUS)
 	if err != nil {
+		// Access denied means the service exists but we may not query it; treat as installed.
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return true, false
+		}
 		return false, false
 	}
-	defer s.Close()
-	st, err := s.Query()
-	if err != nil {
+	defer windows.CloseServiceHandle(h)
+	var st windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(h, &st); err != nil {
 		return true, false
 	}
-	return true, st.State == svc.Running
+	return true, st.CurrentState == windows.SERVICE_RUNNING
 }
 
 // WaitServiceRunning polls SCM until MiniRemote reaches Running or timeout expires.
@@ -1189,29 +1205,79 @@ func StartServiceAndOpenUI() error {
 	return OpenLocalUI(15*time.Second, false)
 }
 
-// HandleDoubleClick is invoked when the user double-clicks mrhost.exe with no arguments.
-// If the service is running, it opens the Local Management UI; otherwise it offers to restart the service.
+// HandleDoubleClick is invoked when the user opens MiniRemote (desktop/Start Menu shortcut, tray, or
+// double-clicking mrhost.exe with no arguments). If the service is running it opens the unified
+// MiniRemote app; otherwise it explains the problem and offers to start the service.
 func HandleDoubleClick() error {
+	return OpenApp("host")
+}
+
+// OpenApp opens the unified MiniRemote window (tab "host" = Cho phép truy cập máy này,
+// tab "remote" = Truy cập máy khác).
+func OpenApp(tab string) error {
 	installed, running := IsServiceRunning()
-	if running {
-		return OpenLocalUI(10*time.Second, false)
-	}
 	if !installed {
 		showMessageBox("MiniRemote", "Dịch vụ MiniRemote chưa được cài đặt trên máy này.\n\nHãy chạy bộ cài đặt MiniRemote-Setup.exe để cài đặt.")
 		return errors.New("service not installed")
 	}
-	if showYesNoBox(
-		"MiniRemote — Dịch vụ đang dừng",
-		"Dịch vụ nền MiniRemote hiện đang dừng, nên điện thoại chưa thể kết nối tới máy này.\n\nBạn có muốn khởi động lại MiniRemote ngay bây giờ không? (Sẽ hỏi quyền Administrator)",
-	) {
-		return StartServiceAndOpenUI()
+	if !running {
+		if showYesNoBox(
+			"MiniRemote — Dịch vụ đang dừng",
+			"Dịch vụ nền MiniRemote đang dừng, nên máy khác chưa thể truy cập máy này.\n\nBạn có muốn khởi động lại MiniRemote ngay bây giờ không? (Sẽ hỏi quyền Administrator)",
+		) {
+			return StartServiceAndOpenUI()
+		}
+		return nil
 	}
-	return nil
+	token, err := fetchLocalUIToken(10 * time.Second)
+	if err != nil {
+		// The app still works for "Truy cập máy khác" without the management token.
+		token = ""
+	}
+	return openAppWindow(tab, token)
 }
 
-// OpenLocalUI asks the running MiniRemote Service for its local management URL
-// and opens it in the user's default browser. Waits up to waitTimeout for the service pipe to become ready.
-func OpenLocalUI(waitTimeout time.Duration, autoPair bool) error {
+// fetchLocalUIToken asks the running service (tray pipe) for the per-launch management token.
+func fetchLocalUIToken(waitTimeout time.Duration) (string, error) {
+	u, err := fetchLocalUIURL(waitTimeout)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := neturl.Parse(u)
+	if err != nil {
+		return "", err
+	}
+	tok := parsed.Query().Get("token")
+	if tok == "" {
+		return "", errors.New("local UI URL has no token")
+	}
+	return tok, nil
+}
+
+func openAppWindow(tab, token string) error {
+	frag := "tab=" + neturl.QueryEscape(tab)
+	if token != "" {
+		frag += "&mrhost=" + neturl.QueryEscape(token)
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d/app/#%s", 48765, frag)
+	edgePaths := []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+	}
+	for _, ep := range edgePaths {
+		if _, err := os.Stat(ep); err == nil {
+			return exec.Command(ep, "--app="+url, "--window-size=1100,780").Start()
+		}
+	}
+	if p, err := exec.LookPath("msedge.exe"); err == nil {
+		return exec.Command(p, "--app="+url, "--window-size=1100,780").Start()
+	}
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+}
+
+// fetchLocalUIURL asks the running MiniRemote Service for its local management URL.
+// Waits up to waitTimeout for the service pipe to become ready.
+func fetchLocalUIURL(waitTimeout time.Duration) (string, error) {
 	if waitTimeout <= 0 {
 		waitTimeout = 15 * time.Second
 	}
@@ -1226,55 +1292,47 @@ func OpenLocalUI(waitTimeout time.Duration, autoPair bool) error {
 		time.Sleep(350 * time.Millisecond)
 	}
 	if err != nil {
-		return fmt.Errorf("không kết nối được tới MiniRemote Service sau %v: %w", waitTimeout, err)
+		return "", fmt.Errorf("không kết nối được tới MiniRemote Service sau %v: %w", waitTimeout, err)
 	}
 	defer conn.Close()
 	fc := ipc.NewFrameConn(conn)
 	if err := fc.SendJSON(ipc.MsgTrayReq, ipc.TrayRequest{ID: 1, Cmd: "get_localui_url"}); err != nil {
-		return err
+		return "", err
 	}
 	for {
 		mt, payload, err := fc.Recv()
 		if err != nil {
-			return err
+			return "", err
 		}
 		if mt != ipc.MsgTrayResp {
 			continue
 		}
 		var resp ipc.TrayResponse
 		if err := json.Unmarshal(payload, &resp); err != nil {
-			return err
+			return "", err
 		}
 		if !resp.OK || resp.URL == "" {
-			return errors.New("local UI chưa sẵn sàng")
+			return "", errors.New("local UI chưa sẵn sàng")
 		}
-		url := resp.URL
-		if autoPair {
-			if strings.Contains(url, "?") {
-				url += "&pair=1"
-			} else {
-				url += "?pair=1"
-			}
-		}
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+		return resp.URL, nil
 	}
 }
 
-// OpenEmbeddedController launches the built-in Windows Controller app (http://127.0.0.1:48765/app/)
-// using Microsoft Edge in app mode (or falls back to the default browser if Edge is unavailable).
+// OpenLocalUI opens the unified MiniRemote app on the "this computer" tab. With autoPair it
+// immediately shows a pairing QR code (used right after Setup finishes).
+func OpenLocalUI(waitTimeout time.Duration, autoPair bool) error {
+	token, err := fetchLocalUIToken(waitTimeout)
+	if err != nil {
+		return err
+	}
+	tab := "host"
+	if autoPair {
+		tab = "host-pair"
+	}
+	return openAppWindow(tab, token)
+}
+
+// OpenEmbeddedController opens the unified MiniRemote app on the "Truy cập máy khác" tab.
 func OpenEmbeddedController() error {
-	url := fmt.Sprintf("http://127.0.0.1:%d/app/", 48765)
-	edgePaths := []string{
-		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
-		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
-	}
-	for _, ep := range edgePaths {
-		if _, err := os.Stat(ep); err == nil {
-			return exec.Command(ep, "--app="+url).Start()
-		}
-	}
-	if p, err := exec.LookPath("msedge.exe"); err == nil {
-		return exec.Command(p, "--app="+url).Start()
-	}
-	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+	return OpenApp("remote")
 }

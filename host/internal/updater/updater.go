@@ -352,6 +352,39 @@ func (u *Updater) OnSessionEnded() {
 	}()
 }
 
+// HasPending reports whether a verified update is downloaded and waiting for sessions to end.
+func (u *Updater) HasPending() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.pendingManifest != nil && u.pendingPath != ""
+}
+
+// ApplyPendingNow installs a deferred, already-verified update immediately, even while a remote
+// session is active (the caller is expected to have warned the user that the session will drop).
+// Returns false if nothing is pending.
+func (u *Updater) ApplyPendingNow() (bool, error) {
+	u.mu.Lock()
+	m := u.pendingManifest
+	path := u.pendingPath
+	u.pendingManifest = nil
+	u.pendingPath = ""
+	u.mu.Unlock()
+	if m == nil || path == "" {
+		return false, nil
+	}
+	if err := VerifyFileSHA256(path, m.SHA256); err != nil {
+		u.setStatus(func(s *Status) {
+			s.State = "error"
+			s.LastError = err.Error()
+		})
+		return false, err
+	}
+	if err := u.applyVerified(path, m.Version); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (u *Updater) applyVerified(setupPath, version string) error {
 	u.setStatus(func(s *Status) {
 		s.State = "applying"

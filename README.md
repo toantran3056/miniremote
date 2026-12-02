@@ -42,13 +42,13 @@ Cài PWA giúp màn hình điều khiển toàn màn hình, không bị thanh đ
 - **Android (Chrome):** Mở link Controller bằng Chrome → bấm **Cài đặt ứng dụng** (hoặc menu `⋮` → **Thêm vào màn hình chính**).
 - **Windows / macOS (Chrome / Edge):** Bấm biểu tượng **Cài đặt (⊕)** ở cuối thanh địa chỉ.
 
-### Điều khiển từ máy Windows (App tích hợp sẵn — không phụ thuộc GitHub)
+### App MiniRemote trên Windows (một biểu tượng duy nhất, từ v1.3.0)
 
-Khi bạn cài `MiniRemote-Setup` lên máy Windows, trình cài đặt tự tạo thêm lối tắt **Start Menu / Desktop → `MiniRemote – Điều khiển máy khác`**.
-- Ứng dụng điều khiển được nhúng trực tiếp bên trong dịch vụ MiniRemote (`http://127.0.0.1:48765/app/`), tự mở bằng chế độ cửa sổ ứng dụng của Microsoft Edge (hoặc trình duyệt mặc định) mà **không cần truy cập GitHub Pages**.
-- Máy hiện tại được tự động ẩn khỏi danh sách để tránh tự điều khiển chính mình.
-- Để thêm máy tính khác cần điều khiển: bấm **➕ Thêm máy** và dán mã mời `mr1:...` (hoặc quét QR).
-- Ứng dụng nhúng tự cập nhật đồng bộ cùng với dịch vụ MiniRemote trên máy.
+Trên máy Windows đã cài MiniRemote, mở biểu tượng **MiniRemote** (Desktop / Start Menu / bấm đúp icon khay hệ thống). Cửa sổ có 2 phần chính ở thanh dưới:
+- **💻 Máy tính này** — *cho phép máy khác truy cập máy này*: công tắc **Cho phép truy cập máy này** (Bật/Tắt), mã máy, trạng thái (ai đang điều khiển, nút Ngắt kết nối), **Tạo mã ghép nối** (QR + mã chữ, dùng 1 lần, hết hạn 10 phút), danh sách **Thiết bị được phép điều khiển** (đổi tên / thu hồi), phiên bản và **Cập nhật ngay**.
+- **🖥 Truy cập máy khác** — *điều khiển máy khác từ máy này*: danh sách máy đã thêm, nút **＋ Thêm máy** để quét QR hoặc dán mã `mr1:...`.
+- App chạy hoàn toàn trên máy (`http://127.0.0.1:48765/app/`), không phụ thuộc GitHub Pages, và tự cập nhật cùng dịch vụ MiniRemote.
+- Đóng icon khay **không** tắt MiniRemote; muốn chặn truy cập hãy tắt công tắc **Cho phép truy cập máy này**.
 
 ---
 

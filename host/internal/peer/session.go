@@ -227,6 +227,10 @@ type Callbacks struct {
 	OnSAS         func() error
 	FileOpWrapper func(fn func(profileDir string) error) error
 	OnUpdateNow   func() (msg string, err error)
+	// OnApplyUpdateNow installs an already-downloaded update immediately (sessions drop).
+	OnApplyUpdateNow func() error
+	// HasPendingUpdate reports a downloaded update waiting for sessions to end.
+	HasPendingUpdate func() bool
 	OnKeyRotate   func(oldSignPub, newSignPub, newBoxPub string) error
 	OnICEFailed   func(sessionID string, diag map[string]any)
 }
@@ -534,6 +538,7 @@ func (s *Session) handleCtlText(raw []byte) {
 		NewSignPub string   `json:"newSignPub"`
 		NewBoxPub  string   `json:"newBoxPub"`
 		ProofSig   string   `json:"proofSig"`
+		Force      bool     `json:"force"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
@@ -714,6 +719,22 @@ func (s *Session) handleCtlText(raw []byte) {
 			s.cb.OnLatencyMarker(uint32(msg.Ts))
 		}
 	case "update_now":
+		if msg.Force {
+			// "Cập nhật ngay": install the already-downloaded update immediately, dropping sessions.
+			go func() {
+				if s.cb.OnApplyUpdateNow == nil {
+					s.sendCtlJSON(map[string]any{"t": "update_res", "ok": false, "msg": "Host này chưa hỗ trợ cập nhật ngay."})
+					return
+				}
+				s.sendCtlJSON(map[string]any{"t": "update_res", "ok": true, "applying": true,
+					"msg": "Đang cài bản mới. Máy tính sẽ mất kết nối khoảng 1 phút rồi tự trở lại."})
+				time.Sleep(1500 * time.Millisecond) // let the reply reach the controller first
+				if err := s.cb.OnApplyUpdateNow(); err != nil {
+					s.logger.Warn("apply update now failed", "err", err)
+				}
+			}()
+			return
+		}
 		go func() {
 			if s.cb.OnUpdateNow == nil {
 				s.sendCtlJSON(map[string]any{"t": "update_res", "ok": false, "msg": "Host này chưa hỗ trợ cập nhật từ xa (chỉ khả dụng ở chế độ Service)."})
@@ -724,7 +745,8 @@ func (s *Session) handleCtlText(raw []byte) {
 				s.sendCtlJSON(map[string]any{"t": "update_res", "ok": false, "msg": err.Error()})
 				return
 			}
-			s.sendCtlJSON(map[string]any{"t": "update_res", "ok": true, "msg": resMsg})
+			pending := s.cb.HasPendingUpdate != nil && s.cb.HasPendingUpdate()
+			s.sendCtlJSON(map[string]any{"t": "update_res", "ok": true, "msg": resMsg, "pending": pending})
 		}()
 	case "key_rotate":
 		if s.cb.OnKeyRotate == nil || msg.NewSignPub == "" || msg.NewBoxPub == "" || msg.ProofSig == "" {
@@ -1003,14 +1025,50 @@ func (s *Session) HandleOffer(sdp string) error {
 	s.mu.Unlock()
 
 	if s.cb.SendCandidate != nil {
+		// v1.3.0: trickle EVERY local candidate, including those already embedded in the answer SDP.
+		// Field logs showed browsers sometimes ended up with no usable remote candidates when we relied
+		// on SDP-embedded ones only; duplicates are harmless (addIceCandidate ignores them).
 		for _, c := range buffered {
-			if c.Candidate == "" || strings.Contains(finalSDP, c.Candidate) {
+			if c.Candidate == "" {
 				continue
 			}
 			_ = s.cb.SendCandidate(s.ID, c)
 		}
+		// Re-send the full local set twice more in case a public relay dropped a message.
+		go s.resendLocalCandidates([]time.Duration{3 * time.Second, 8 * time.Second})
 	}
 	return nil
+}
+
+// resendLocalCandidates re-trickles all gathered local candidates after the given delays,
+// until ICE connects or the session closes.
+func (s *Session) resendLocalCandidates(delays []time.Duration) {
+	var waited time.Duration
+	for _, d := range delays {
+		time.Sleep(d - waited)
+		waited = d
+		if s.closed.Load() || s.iceConnected.Load() || s.cb.SendCandidate == nil {
+			return
+		}
+		var cands []webrtc.ICECandidateInit
+		if ld := s.pc.LocalDescription(); ld != nil {
+			for _, line := range strings.Split(ld.SDP, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "a=candidate:") {
+					var idx uint16 // bundled: all candidates belong to the first m-section
+					cands = append(cands, webrtc.ICECandidateInit{Candidate: strings.TrimPrefix(line, "a="), SDPMLineIndex: &idx})
+				}
+			}
+		}
+		seen := map[string]bool{}
+		for _, c := range cands {
+			if seen[c.Candidate] {
+				continue
+			}
+			seen[c.Candidate] = true
+			_ = s.cb.SendCandidate(s.ID, c)
+		}
+	}
 }
 
 // AddICECandidate adds a trickle ICE candidate, queueing it if RemoteDescription is not set yet.

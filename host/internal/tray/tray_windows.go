@@ -49,6 +49,7 @@ const (
 	cmdOpenLogs      = 1005
 	cmdCheckUpdate   = 1007
 	cmdTogglePause   = 1008
+	cmdOpenRemote    = 1009
 	cmdQuit          = 1006
 )
 
@@ -125,6 +126,7 @@ type notifyIconDataW struct {
 // Callbacks connects system tray menu actions to the Host process.
 type Callbacks struct {
 	LocalUIURL    func() string
+	OpenApp       func(tab string)
 	DownloadsDir  func() string
 	LogsDir       func() string
 	ActiveDevice  func() string
@@ -322,10 +324,8 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmTrayIcon:
 		if lParam == wmLButtonDblClk {
-			if t != nil && t.cb.LocalUIURL != nil {
-				if u := t.cb.LocalUIURL(); u != "" {
-					openURL(u)
-				}
+			if t != nil {
+				t.openApp("host")
 			}
 			return 0
 		}
@@ -362,8 +362,9 @@ func (t *Tray) showMenu(hwnd uintptr) {
 
 	appendItem(mfString|mfGrayed, 0, "MiniRemote — Dịch vụ đang chạy")
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-	appendItem(mfString, cmdShowPair, "Hiện mã ghép nối")
-	appendItem(mfString, cmdDevices, "Thiết bị tin cậy")
+	appendItem(mfString, cmdDevices, "Mở MiniRemote")
+	appendItem(mfString, cmdShowPair, "Thêm thiết bị điều khiển (mã QR)")
+	appendItem(mfString, cmdOpenRemote, "Truy cập máy khác")
 
 	discFlags := uintptr(mfString)
 	if t.cb.ActiveDevice == nil || t.cb.ActiveDevice() == "" {
@@ -393,13 +394,11 @@ func (t *Tray) showMenu(hwnd uintptr) {
 func (t *Tray) handleCommand(id uint32) {
 	switch id {
 	case cmdShowPair:
-		if t.cb.LocalUIURL != nil {
-			openURL(t.cb.LocalUIURL())
-		}
+		t.openApp("host-pair")
 	case cmdDevices:
-		if t.cb.LocalUIURL != nil {
-			openURL(t.cb.LocalUIURL() + "#devices")
-		}
+		t.openApp("host")
+	case cmdOpenRemote:
+		t.openApp("remote")
 	case cmdDisconnect:
 		if t.cb.OnDisconnect != nil {
 			go t.cb.OnDisconnect()
@@ -436,6 +435,19 @@ func (t *Tray) handleCommand(id uint32) {
 	case cmdQuit:
 		if t.cb.OnQuit != nil {
 			go t.cb.OnQuit()
+		}
+	}
+}
+
+// openApp opens the unified MiniRemote window on the given tab ("host", "host-pair", "remote").
+func (t *Tray) openApp(tab string) {
+	if t.cb.OpenApp != nil {
+		go t.cb.OpenApp(tab)
+		return
+	}
+	if t.cb.LocalUIURL != nil {
+		if u := t.cb.LocalUIURL(); u != "" {
+			openURL(u)
 		}
 	}
 }
