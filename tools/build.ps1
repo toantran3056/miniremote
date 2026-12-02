@@ -24,6 +24,19 @@ foreach ($p in $extraPaths) {
     }
 }
 
+# Keep web/package.json in sync: GitHub Pages CI derives version.json from it.
+Push-Location (Join-Path $Root "web")
+try {
+    $pkgVer = (Get-Content -Raw "package.json" | ConvertFrom-Json).version
+    if ($pkgVer -ne $Version) {
+        npm.cmd version $Version --no-git-tag-version --allow-same-version | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "npm version $Version failed" }
+        Write-Host "web/package.json version: $pkgVer -> $Version" -ForegroundColor Yellow
+    }
+} finally {
+    Pop-Location
+}
+
 if (-not $HostOnly) {
     Write-Host "==> Building Web Controller (PWA v$Version)..." -ForegroundColor Cyan
     Push-Location (Join-Path $Root "web")
