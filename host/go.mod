@@ -19,7 +19,7 @@ require (
 	github.com/pion/webrtc/v4 v4.2.29
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sys v0.50.0
-	golang.org/x/time v0.14.0
+	golang.org/x/time v0.16.0
 	rsc.io/qr v0.2.0
 )
 
