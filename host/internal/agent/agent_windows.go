@@ -244,8 +244,13 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 				streamMu.Lock()
 				st := streamer
 				streamMu.Unlock()
-				if st != nil && ctrl.BitrateBPS > 0 {
-					st.SetEstimatedBitrate(ctrl.BitrateBPS)
+				if st != nil {
+					if ctrl.BitrateBPS > 0 {
+						st.SetEstimatedBitrate(ctrl.BitrateBPS)
+					}
+					if ctrl.TWCCCount > 0 {
+						st.SetTWCCCount(ctrl.TWCCCount)
+					}
 				}
 			case "request_keyframe":
 				streamMu.Lock()

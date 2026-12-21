@@ -7,7 +7,7 @@ import { formatBytes, type HostDirEntry, type TransferItem } from '../features/f
 import { t } from '../features/i18n';
 import { clampFabPosition, getSafeAreaInsets, getViewportSize } from '../features/layout';
 import { isIOSDevice, WakeLockManager } from '../features/pwa';
-import { QUALITY_OPTIONS, type QualityPreset, resolveEffectiveQuality } from '../features/quality';
+import { formatQualityOverlayLabel, QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
 import type { AppSettings } from '../features/settings';
 import { FileTransferController } from '../features/transfer-controller';
 import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
@@ -18,9 +18,11 @@ import {
   type KeyboardMode,
   type KeyboardViewportLayout,
   type ModifierCode,
+  resolvePhysicalKey,
   StickyModManager,
   splitTextToActions,
 } from '../input/virtual-keyboard';
+import { wheelEventToHostDelta } from '../input/wheel';
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
 import { ClipboardPanel } from './clipboard-panel';
 import { FilesPanel } from './files-panel';
@@ -239,6 +241,7 @@ export function ViewerScreen({
   });
   const imeOpenRef = useRef(imeOpen);
   imeOpenRef.current = imeOpen;
+  const imeComposingRef = useRef(false);
   const kbModeRef = useRef(kbMode);
   kbModeRef.current = kbMode;
   const pcStickyMgrRef = useRef(new StickyModManager());
@@ -394,10 +397,9 @@ export function ViewerScreen({
         }
         if (st.ctlState === 'open') {
           setReconnecting(false);
-          const eff = resolveEffectiveQuality(qualityRef.current);
-          if (lastAppliedQualityRef.current !== eff) {
-            client.sendQuality(eff);
-            lastAppliedQualityRef.current = eff;
+          if (lastAppliedQualityRef.current !== qualityRef.current) {
+            client.sendQuality(qualityRef.current);
+            lastAppliedQualityRef.current = qualityRef.current;
           }
         }
       },
@@ -696,13 +698,23 @@ export function ViewerScreen({
     );
   };
 
-  // Desktop keyboard capture & focus release
+  // Physical keyboard capture (including fallback for Android BT keyboards & while hidden IME box is focused)
   useEffect(() => {
-    const isTypingInIme = (e: KeyboardEvent) => e.target === imeInputRef.current;
+    const isOtherEditable = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      if (target === imeInputRef.current) return false;
+      return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+    };
+    const synthesizedCombos = new Set<string>();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTypingInIme(e)) return;
-      if (e.code === 'F11') return;
+      if (isOtherEditable(e.target)) return;
+      const inImeBox = e.target === imeInputRef.current;
+      // The phone-keyboard box has its own text pipeline (Telex/VNI composition, ASCII->scancode);
+      // intercepting keydown here would break iOS soft-keyboard composition.
+      if (inImeBox) return;
+      const resolved = resolvePhysicalKey(e, { inImeBox, imeComposing: imeComposingRef.current });
+      if (!resolved || resolved.code === 'F11') return;
       e.preventDefault();
       if (e.repeat) return;
       // On desktop Ctrl+V inside an active viewer session: read local clipboard once (no polling)
@@ -710,7 +722,7 @@ export function ViewerScreen({
       if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
-        e.code === 'KeyV' &&
+        resolved.code === 'KeyV' &&
         rtcStateRef.current?.ctlState === 'open' &&
         navigator.clipboard?.readText
       ) {
@@ -720,22 +732,35 @@ export function ViewerScreen({
               rtcRef.current?.sendClipboard(text);
               setClipToHost((prev) => [text, ...prev.filter((x) => x !== text)].slice(0, 5));
             }
-            rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
+            rtcRef.current?.sendCtl({ t: 'key', code: resolved.code, d: true });
           },
           () => {
-            rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
+            rtcRef.current?.sendCtl({ t: 'key', code: resolved.code, d: true });
           },
         );
         return;
       }
-      rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: true });
+      if (resolved.shift && !e.shiftKey) {
+        synthesizedCombos.add(resolved.code);
+        rtcRef.current?.sendCtl({ t: 'combo', keys: ['ShiftLeft', resolved.code] });
+        return;
+      }
+      rtcRef.current?.sendCtl({ t: 'key', code: resolved.code, d: true });
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (isTypingInIme(e)) return;
+      if (isOtherEditable(e.target)) return;
+      const inImeBox = e.target === imeInputRef.current;
+      // The phone-keyboard box has its own text pipeline (Telex/VNI composition, ASCII->scancode);
+      // intercepting keydown here would break iOS soft-keyboard composition.
+      if (inImeBox) return;
+      const resolved = resolvePhysicalKey(e, { inImeBox, imeComposing: imeComposingRef.current });
+      if (!resolved || resolved.code === 'F11') return;
       e.preventDefault();
-      rtcRef.current?.sendCtl({ t: 'key', code: e.code, d: false });
+      if (synthesizedCombos.delete(resolved.code)) return;
+      rtcRef.current?.sendCtl({ t: 'key', code: resolved.code, d: false });
     };
     const onBlur = () => {
+      synthesizedCombos.clear();
       rtcRef.current?.sendCtl({ t: 'release' });
     };
     const onFullscreenChange = () => {
@@ -747,13 +772,13 @@ export function ViewerScreen({
       }
     };
 
-    window.addEventListener('keydown', onKeyDown, { passive: false });
-    window.addEventListener('keyup', onKeyUp, { passive: false });
+    window.addEventListener('keydown', onKeyDown, { capture: true, passive: false });
+    window.addEventListener('keyup', onKeyUp, { capture: true, passive: false });
     window.addEventListener('blur', onBlur);
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
+      window.removeEventListener('keyup', onKeyUp, { capture: true });
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
     };
@@ -829,6 +854,9 @@ export function ViewerScreen({
     if (!imeInputRef.current) return;
     const el = imeInputRef.current;
     const detach = attachMobileIme(el, {
+      onComposingChange: (c) => {
+        imeComposingRef.current = c;
+      },
       onText: (text) => {
         if (!imeOpenRef.current || kbModeRef.current !== 'mobile') return;
         const activeMods = Object.entries(stickyModsRef.current)
@@ -997,9 +1025,8 @@ export function ViewerScreen({
     setQualityMenuOpen(false);
     onChangeQuality(preset);
     void saveHost({ ...host, qualityPreset: preset });
-    const eff = resolveEffectiveQuality(preset);
-    rtcRef.current?.sendQuality(eff);
-    lastAppliedQualityRef.current = eff;
+    rtcRef.current?.sendQuality(preset);
+    lastAppliedQualityRef.current = preset;
     const opt = QUALITY_OPTIONS.find((o) => o.id === preset);
     if (opt) {
       showToast(`${t(settings.lang, 'quality')}: ${settings.lang === 'en' ? opt.labelEn : opt.labelVi}`);
@@ -1007,6 +1034,7 @@ export function ViewerScreen({
   };
 
   const handleDisconnect = () => {
+    setShowOverlay(false);
     setLatencyActive(false);
     setImeOpen(false);
     clearStickyMods();
@@ -1088,7 +1116,10 @@ export function ViewerScreen({
   };
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
-    rtcRef.current?.sendCtl({ t: 'wh', dx: e.deltaX, dy: e.deltaY });
+    const { dx, dy } = wheelEventToHostDelta(e);
+    if (dx !== 0 || dy !== 0) {
+      rtcRef.current?.sendCtl({ t: 'wh', dx, dy });
+    }
   };
 
   const mapTouches = (tl: TouchList): SimpleTouch[] => {
@@ -1791,23 +1822,14 @@ export function ViewerScreen({
               <button
                 type="button"
                 style={{ ...styles.tbBtn, background: showOverlay ? '#0284c7' : '#334155' }}
-                onClick={() => setShowOverlay((v) => !v)}
+                onClick={() => {
+                  const next = !showOverlay;
+                  setShowOverlay(next);
+                  setLatencyActive(next);
+                }}
                 title="Thông số"
               >
-                ⓘ
-              </button>
-
-              <button
-                type="button"
-                style={{ ...styles.tbBtn, background: latencyActive ? '#0284c7' : '#334155' }}
-                onClick={() => {
-                  const next = !latencyActive;
-                  setLatencyActive(next);
-                  if (next) setShowOverlay(true);
-                }}
-                title="Đo độ trễ"
-              >
-                ⏱
+                Thông số
               </button>
 
               <button type="button" style={styles.tbBtn} onClick={() => void toggleFullscreen()} title="Toàn màn hình">
@@ -2080,6 +2102,9 @@ export function ViewerScreen({
             </strong>
             {' · '}
             {vStats?.width ? `${vStats.width}×${vStats.height}` : 'đang chờ hình...'}
+          </div>
+          <div style={{ color: '#93c5fd' }}>
+            {formatQualityOverlayLabel(quality, rtcState?.hostStats?.height || vStats?.height, settings.lang)}
           </div>
           <div>
             FPS: <strong>{vStats?.fps ?? 0}</strong>

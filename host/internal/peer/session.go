@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"container/list"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -9,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
+	"math"
 	"net"
 	"os"
 	"strings"
@@ -23,6 +27,7 @@ import (
 	"github.com/pion/interceptor/pkg/gcc"
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5"
 	"github.com/pion/webrtc/v4"
@@ -46,11 +51,242 @@ func NewAPI(cfg *config.Config) *webrtc.API {
 	return NewAPIWithOptions(cfg, nil, "", true)
 }
 
+const (
+	bweInitialBitrate  = 2_000_000
+	bweMinBitrate      = 300_000
+	bweMaxBitrate      = 12_000_000
+	bweLANFloorBps     = 1_500_000
+	pacerMaxPacketAge  = 200 * time.Millisecond
+	pacerMaxQueueItems = 512
+	pacerBurstFactor   = 1.25
+)
+
+type pacerItem struct {
+	header     *rtp.Header
+	payload    *[]byte
+	attributes interceptor.Attributes
+	enqueuedAt time.Time
+}
+
+// adaptivePacer implements gcc.Pacer with:
+// 1. An adjustable minimum bitrate floor so pacer never paces slower than the encoder (1.25x headroom).
+// 2. Bounded queue size (pacerMaxQueueItems) and max packet age (200ms) so stale packets are dropped instead of accumulating delay.
+type adaptivePacer struct {
+	minBitrate atomic.Int64
+	lastTarget atomic.Int64
+	dropped    atomic.Uint64
+
+	pacingInterval time.Duration
+	maxAge         time.Duration
+	maxQueue       int
+	nowFn          func() time.Time
+
+	qLock sync.Mutex
+	queue *list.List
+	done  chan struct{}
+
+	writerLock   sync.RWMutex
+	ssrcToWriter map[uint32]interceptor.RTPWriter
+
+	pool *sync.Pool
+}
+
+func newAdaptivePacer(initialBps int) *adaptivePacer {
+	p := &adaptivePacer{
+		pacingInterval: 5 * time.Millisecond,
+		maxAge:         pacerMaxPacketAge,
+		maxQueue:       pacerMaxQueueItems,
+		nowFn:          time.Now,
+		queue:          list.New(),
+		done:           make(chan struct{}),
+		ssrcToWriter:   make(map[uint32]interceptor.RTPWriter),
+		pool: &sync.Pool{
+			New: func() any {
+				b := make([]byte, 1460)
+				return &b
+			},
+		},
+	}
+	p.minBitrate.Store(bweMinBitrate)
+	p.lastTarget.Store(int64(initialBps))
+	go p.run()
+	return p
+}
+
+func (p *adaptivePacer) AddStream(ssrc uint32, writer interceptor.RTPWriter) {
+	p.writerLock.Lock()
+	p.ssrcToWriter[ssrc] = writer
+	p.writerLock.Unlock()
+}
+
+func (p *adaptivePacer) Write(header *rtp.Header, payload []byte, attributes interceptor.Attributes) (int, error) {
+	if header == nil {
+		return 0, errors.New("pacer: nil rtp header")
+	}
+	p.qLock.Lock()
+	defer p.qLock.Unlock()
+	select {
+	case <-p.done:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+
+	for p.queue.Len() >= p.maxQueue {
+		front := p.queue.Front()
+		if front == nil {
+			break
+		}
+		p.queue.Remove(front)
+		if old, ok := front.Value.(*pacerItem); ok {
+			p.pool.Put(old.payload)
+		}
+		p.dropped.Add(1)
+	}
+
+	buf, _ := p.pool.Get().(*[]byte)
+	*buf = append((*buf)[:0], payload...)
+	hdr := header.Clone()
+	p.queue.PushBack(&pacerItem{
+		header:     &hdr,
+		payload:    buf,
+		attributes: maps.Clone(attributes),
+		enqueuedAt: p.nowFn(),
+	})
+	return header.MarshalSize() + len(payload), nil
+}
+
+func (p *adaptivePacer) SetTargetBitrate(bps int) {
+	p.lastTarget.Store(int64(bps))
+}
+
+func (p *adaptivePacer) SetMinBitrate(minBps int) {
+	p.minBitrate.Store(int64(minBps))
+}
+
+// EffectiveBitrate returns the active pacing rate (always >= max(lastTarget, minBitrate)).
+func (p *adaptivePacer) EffectiveBitrate() int {
+	t := int(p.lastTarget.Load())
+	m := int(p.minBitrate.Load())
+	if t < m {
+		return m
+	}
+	return t
+}
+
+// DroppedCount returns the number of packets dropped due to exceeding maxPacketAge or maxQueue.
+func (p *adaptivePacer) DroppedCount() uint64 {
+	return p.dropped.Load()
+}
+
+func (p *adaptivePacer) run() {
+	ticker := time.NewTicker(p.pacingInterval)
+	defer ticker.Stop()
+
+	lastSent := p.nowFn()
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-ticker.C:
+			now := p.nowFn()
+			elapsedMs := now.Sub(lastSent).Milliseconds()
+			if elapsedMs <= 0 {
+				elapsedMs = p.pacingInterval.Milliseconds()
+			}
+			if elapsedMs > 50 {
+				elapsedMs = 50
+			}
+			rate := p.EffectiveBitrate()
+			budget := int(float64(elapsedMs) * float64(rate) / 8000.0)
+			if budget <= 0 && rate > 0 {
+				budget = int(float64(p.pacingInterval.Milliseconds()) * float64(rate) / 8000.0)
+			}
+			lastSent = now // budget is per elapsed tick, also while idle
+
+			p.qLock.Lock()
+			for p.queue.Len() > 0 {
+				front := p.queue.Front()
+				it, ok := front.Value.(*pacerItem)
+				if !ok {
+					p.queue.Remove(front)
+					continue
+				}
+				if now.Sub(it.enqueuedAt) > p.maxAge {
+					p.queue.Remove(front)
+					p.pool.Put(it.payload)
+					p.dropped.Add(1)
+					continue
+				}
+				if budget <= 0 {
+					break
+				}
+				p.queue.Remove(front)
+				p.qLock.Unlock()
+
+				n := p.writeItem(it)
+				p.pool.Put(it.payload)
+				if n > 0 {
+					budget -= n
+				}
+
+				p.qLock.Lock()
+			}
+			p.qLock.Unlock()
+		}
+	}
+}
+
+func (p *adaptivePacer) writeItem(it *pacerItem) int {
+	p.writerLock.RLock()
+	writer, ok := p.ssrcToWriter[it.header.SSRC]
+	p.writerLock.RUnlock()
+	if !ok {
+		return 0
+	}
+	n, err := writer.Write(it.header, *it.payload, it.attributes)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (p *adaptivePacer) Close() error {
+	p.qLock.Lock()
+	select {
+	case <-p.done:
+	default:
+		close(p.done)
+	}
+	q := p.queue
+	p.queue = list.New()
+	p.qLock.Unlock()
+
+	for elem := q.Front(); elem != nil; elem = elem.Next() {
+		if it, ok := elem.Value.(*pacerItem); ok {
+			p.pool.Put(it.payload)
+		}
+	}
+	return nil
+}
+
+type trackedBWE struct {
+	cc.BandwidthEstimator
+	pacer *adaptivePacer
+}
+
+type bweBinding struct {
+	est    cc.BandwidthEstimator
+	pacer  *adaptivePacer
+	rawBWE atomic.Int64
+	onRaw  func(bps int)
+}
+
 // Global BWE listener registry so TWCC+GCC target bitrate updates can be routed to active sessions.
 var (
-	bweSubMu  sync.RWMutex
-	bweSubFns = map[uint64]func(bps int){}
-	bweNextID atomic.Uint64
+	bweSubMu    sync.RWMutex
+	bweSubFns   = map[uint64]func(bps int){}
+	bweNextID   atomic.Uint64
+	bweBindings = map[string]*bweBinding{}
 )
 
 func subscribeBWE(fn func(bps int)) func() {
@@ -75,6 +311,28 @@ func notifyBWE(bps int) {
 	for _, fn := range fns {
 		fn(bps)
 	}
+}
+
+func registerBWEBinding(pcID string, b *bweBinding) {
+	bweSubMu.Lock()
+	bweBindings[pcID] = b
+	bweSubMu.Unlock()
+}
+
+func getBWEBinding(pcID string) *bweBinding {
+	bweSubMu.RLock()
+	b := bweBindings[pcID]
+	bweSubMu.RUnlock()
+	return b
+}
+
+func removeBWEBinding(pcID string) {
+	if pcID == "" {
+		return
+	}
+	bweSubMu.Lock()
+	delete(bweBindings, pcID)
+	bweSubMu.Unlock()
 }
 
 // APIOptions configures a Pion WebRTC API for both production Host and virtual-network (vnet) tests.
@@ -120,7 +378,9 @@ func NewAPIWithConfig(optsCfg APIOptions) *webrtc.API {
 	// 15s disconnected + 25s failed (~40s) keeps ICE alive until Controller nominates or sends bye.
 	se.SetICETimeouts(15*time.Second, 25*time.Second, 2*time.Second)
 
-	if optsCfg.Net != nil {
+	if observedNet, nErr := NewStunObservingNet(optsCfg.Net, optsCfg.Logger); nErr == nil {
+		se.SetNet(observedNet)
+	} else if optsCfg.Net != nil {
 		se.SetNet(optsCfg.Net)
 	}
 	if optsCfg.Config != nil {
@@ -182,14 +442,38 @@ func NewAPIWithConfig(optsCfg APIOptions) *webrtc.API {
 
 		ir := &interceptor.Registry{}
 		if bweFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
-			return gcc.NewSendSideBWE(
-				gcc.SendSideBWEInitialBitrate(2_000_000),
-				gcc.SendSideBWEMinBitrate(300_000),
-				gcc.SendSideBWEMaxBitrate(8_000_000),
+			pacer := newAdaptivePacer(bweInitialBitrate)
+			est, err := gcc.NewSendSideBWE(
+				gcc.SendSideBWEInitialBitrate(bweInitialBitrate),
+				gcc.SendSideBWEMinBitrate(bweMinBitrate),
+				gcc.SendSideBWEMaxBitrate(bweMaxBitrate),
+				gcc.SendSideBWEPacer(pacer),
 			)
+			if err != nil {
+				_ = pacer.Close()
+				return nil, err
+			}
+			return &trackedBWE{BandwidthEstimator: est, pacer: pacer}, nil
 		}); err == nil {
-			bweFactory.OnNewPeerConnection(func(_ string, est cc.BandwidthEstimator) {
-				est.OnTargetBitrateChange(func(bps int) {
+			bweFactory.OnNewPeerConnection(func(pcID string, est cc.BandwidthEstimator) {
+				var pacer *adaptivePacer
+				innerEst := est
+				if tb, ok := est.(*trackedBWE); ok {
+					pacer = tb.pacer
+					innerEst = tb.BandwidthEstimator
+				}
+				binding := &bweBinding{est: innerEst, pacer: pacer}
+				binding.rawBWE.Store(bweInitialBitrate)
+				registerBWEBinding(pcID, binding)
+				innerEst.OnTargetBitrateChange(func(bps int) {
+					binding.rawBWE.Store(int64(bps))
+					bweSubMu.RLock()
+					fn := binding.onRaw
+					bweSubMu.RUnlock()
+					if fn != nil {
+						fn(bps)
+						return
+					}
 					notifyBWE(bps)
 				})
 			})
@@ -209,9 +493,10 @@ type Callbacks struct {
 	SendAnswer      func(sessionID, sdp string) error
 	SendCandidate   func(sessionID string, cand webrtc.ICECandidateInit) error
 	OnConnected     func(sessionID, peerPub, connType string)
-	OnPLI                 func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
-	OnBitrateEstimate     func(bps int)
-	OnLatencyMarker       func(ts uint32)
+	OnPLI             func() // called when Controller requests keyframe via RTCP PLI/FIR or ctl {"t":"kf"}
+	OnBitrateEstimate func(bps int)
+	OnTWCCFeedback    func(total uint64)
+	OnLatencyMarker   func(ts uint32)
 	OnQuality       func(preset string)
 	OnInvite        func(peerPub string) (code string, exp int64, qrSvg string, err error)
 	OnPeersList     func() []config.TrustedPeer
@@ -290,8 +575,18 @@ type Session struct {
 	filePriority     atomic.Bool
 	videoUnderTarget atomic.Bool
 
-	stopStats chan struct{}
-	unsubBWE  func()
+	stopStats        chan struct{}
+	unsubBWE         func()
+	pcID             string
+	bwe              *bweBinding
+	twccRecvTotal    atomic.Uint64
+	bweFloorBps      atomic.Int64
+	lastNotifiedBWE  atomic.Int64
+	manualMode       atomic.Bool
+	presetBitrateBps atomic.Int64
+	encoderBitrateBps atomic.Int64
+	cleanBWESec      int
+	boostedBWE       int
 }
 
 // NewSession creates a new Pion PeerConnection as Answerer for the given sessionID.
@@ -342,10 +637,28 @@ func NewSession(
 
 	s.wireHandlers()
 	go s.iceDiagWatchdog()
-	if cb.OnBitrateEstimate != nil {
+
+	// Bind per-PeerConnection GCC BandwidthEstimator + adaptivePacer
+	for _, st := range pc.GetStats() {
+		if pcs, ok := st.(webrtc.PeerConnectionStats); ok && pcs.ID != "" {
+			s.pcID = pcs.ID
+			s.bwe = getBWEBinding(pcs.ID)
+			break
+		}
+	}
+	s.bweFloorBps.Store(bweMinBitrate)
+	if s.bwe != nil {
+		bweSubMu.Lock()
+		s.bwe.onRaw = func(rawBps int) {
+			if !s.closed.Load() {
+				s.emitEffectiveBWE(s.applyBWEFloorAndBoost(rawBps))
+			}
+		}
+		bweSubMu.Unlock()
+	} else if cb.OnBitrateEstimate != nil {
 		s.unsubBWE = subscribeBWE(func(bps int) {
 			if !s.closed.Load() {
-				cb.OnBitrateEstimate(bps)
+				s.emitEffectiveBWE(s.applyBWEFloorAndBoost(bps))
 			}
 		})
 	}
@@ -525,8 +838,9 @@ func (s *Session) handleCtlText(raw []byte) {
 		Code   string   `json:"code"`
 		S      string   `json:"s"`
 		Keys   []string `json:"keys"`
-		Preset  string   `json:"preset"`
-		Pub     string   `json:"pub"`
+		Preset     string   `json:"preset"`
+		Ceiling    string   `json:"ceiling"`
+		Pub        string   `json:"pub"`
 		Name    string   `json:"name"`
 		Text    string   `json:"text"`
 		Path    string   `json:"path"`
@@ -603,8 +917,13 @@ func (s *Session) handleCtlText(raw []byte) {
 			})
 		}
 	case "quality":
+		p := msg.Preset
+		if p == "auto" && msg.Ceiling != "" {
+			p = "auto:" + msg.Ceiling
+		}
+		s.SetQualityHint(p)
 		if s.cb.OnQuality != nil {
-			s.cb.OnQuality(msg.Preset)
+			s.cb.OnQuality(p)
 		}
 	case "invite":
 		if s.cb.OnInvite != nil {
@@ -873,25 +1192,43 @@ func (s *Session) BuildHostDiag() map[string]any {
 	gotBind := s.receivedBinding
 	s.mu.Unlock()
 
-	if !gotBind && s.pc != nil {
+	var statsChecksSent, statsBindingsRecv, statsRespsRecv int64
+	if s.pc != nil {
 		for _, stat := range s.pc.GetStats() {
 			if cp, ok := stat.(webrtc.ICECandidatePairStats); ok {
+				statsChecksSent += int64(cp.RequestsSent)
+				statsBindingsRecv += int64(cp.RequestsReceived)
+				statsRespsRecv += int64(cp.ResponsesReceived)
 				if cp.RequestsReceived > 0 || cp.ResponsesReceived > 0 {
 					gotBind = true
-					break
 				}
 			}
 		}
 	}
 	cSent, bRecv, rRecv := ICEPacketCounters()
+	checksSent := cSent - s.baseChecksSent
+	if statsChecksSent > checksSent {
+		checksSent = statsChecksSent
+	}
+	bindingsRecv := bRecv - s.baseBindingsRecv
+	if statsBindingsRecv > bindingsRecv {
+		bindingsRecv = statsBindingsRecv
+	}
+	respsRecv := rRecv - s.baseRespsRecv
+	if statsRespsRecv > respsRecv {
+		respsRecv = statsRespsRecv
+	}
+	if bindingsRecv > 0 || respsRecv > 0 {
+		gotBind = true
+	}
 	return map[string]any{
 		"localCandidates":     cands,
 		"hasSrflx":            hasSrflx,
 		"remoteCandCount":     remCnt,
 		"receivedStunBinding": gotBind,
-		"checksSent":          cSent - s.baseChecksSent,
-		"bindingsRecv":        bRecv - s.baseBindingsRecv,
-		"responsesRecv":       rRecv - s.baseRespsRecv,
+		"checksSent":          checksSent,
+		"bindingsRecv":        bindingsRecv,
+		"responsesRecv":       respsRecv,
 	}
 }
 
@@ -1050,16 +1387,11 @@ func (s *Session) resendLocalCandidates(delays []time.Duration) {
 		if s.closed.Load() || s.iceConnected.Load() || s.cb.SendCandidate == nil {
 			return
 		}
-		var cands []webrtc.ICECandidateInit
-		if ld := s.pc.LocalDescription(); ld != nil {
-			for _, line := range strings.Split(ld.SDP, "\n") {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "a=candidate:") {
-					var idx uint16 // bundled: all candidates belong to the first m-section
-					cands = append(cands, webrtc.ICECandidateInit{Candidate: strings.TrimPrefix(line, "a="), SDPMLineIndex: &idx})
-				}
-			}
+		ld := s.pc.LocalDescription()
+		if ld == nil || ld.SDP == "" {
+			continue
 		}
+		cands := extractLocalCandidatesFromSDP(ld.SDP)
 		seen := map[string]bool{}
 		for _, c := range cands {
 			if seen[c.Candidate] {
@@ -1069,6 +1401,77 @@ func (s *Session) resendLocalCandidates(delays []time.Duration) {
 			_ = s.cb.SendCandidate(s.ID, c)
 		}
 	}
+}
+
+// extractLocalCandidatesFromSDP parses m-sections, BUNDLE master mid, and per-section sdpMid/sdpMLineIndex
+// so re-trickled candidates carry accurate sdpMid + sdpMLineIndex (and skip redundant component 2 under rtcp-mux).
+func extractLocalCandidatesFromSDP(sdpText string) []webrtc.ICECandidateInit {
+	type mSection struct {
+		idx      uint16
+		mid      string
+		rtcpMux  bool
+		rawCands []string
+	}
+	var bundleMasterMid string
+	var sections []*mSection
+	var cur *mSection
+
+	for _, rawLine := range strings.Split(sdpText, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if cur == nil && strings.HasPrefix(line, "a=group:BUNDLE ") {
+			fields := strings.Fields(strings.TrimPrefix(line, "a=group:BUNDLE "))
+			if len(fields) > 0 {
+				bundleMasterMid = fields[0]
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "m=") {
+			cur = &mSection{idx: uint16(len(sections))}
+			sections = append(sections, cur)
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "a=mid:"):
+			cur.mid = strings.TrimSpace(strings.TrimPrefix(line, "a=mid:"))
+		case line == "a=rtcp-mux":
+			cur.rtcpMux = true
+		case strings.HasPrefix(line, "a=candidate:"):
+			cur.rawCands = append(cur.rawCands, strings.TrimPrefix(line, "a="))
+		}
+	}
+
+	var out []webrtc.ICECandidateInit
+	for _, sec := range sections {
+		mid := sec.mid
+		if mid == "" && bundleMasterMid != "" {
+			mid = bundleMasterMid
+		}
+		idx := sec.idx
+		for _, cand := range sec.rawCands {
+			if sec.rtcpMux {
+				fields := strings.Fields(cand)
+				if len(fields) >= 2 && fields[1] == "2" {
+					continue
+				}
+			}
+			init := webrtc.ICECandidateInit{
+				Candidate:     cand,
+				SDPMLineIndex: &idx,
+			}
+			if mid != "" {
+				mCopy := mid
+				init.SDPMid = &mCopy
+			}
+			out = append(out, init)
+		}
+	}
+	return out
 }
 
 // AddICECandidate adds a trickle ICE candidate, queueing it if RemoteDescription is not set yet.
@@ -1152,16 +1555,214 @@ func (s *Session) verifyDTLSFingerprint() {
 	s.logger.Info("DTLS remote certificate fingerprint verified against signed SDP", "session", s.ID)
 }
 
+func (s *Session) applyBWEFloorAndBoost(rawBps int) int {
+	eff := rawBps
+	floor := int(s.bweFloorBps.Load())
+	if floor < bweMinBitrate {
+		floor = bweMinBitrate
+	}
+	if eff < floor {
+		eff = floor
+	}
+	return eff
+}
+
+func (s *Session) emitEffectiveBWE(bps int) {
+	if s.closed.Load() || s.cb.OnBitrateEstimate == nil {
+		return
+	}
+	prev := int(s.lastNotifiedBWE.Swap(int64(bps)))
+	if prev != bps {
+		s.cb.OnBitrateEstimate(bps)
+	}
+}
+
+func (s *Session) measureRTMsAndLink() (rttMs float64, hasRTT bool) {
+	if s.pc == nil {
+		return -1, false
+	}
+	for _, st := range s.pc.GetStats() {
+		if cp, ok := st.(webrtc.ICECandidatePairStats); ok {
+			if cp.Nominated && cp.State == webrtc.StatsICECandidatePairStateSucceeded && cp.ResponsesReceived > 0 && cp.CurrentRoundTripTime > 0 {
+				return cp.CurrentRoundTripTime * 1000.0, true
+			}
+		}
+	}
+	for _, st := range s.pc.GetStats() {
+		if ri, ok := st.(webrtc.RemoteInboundRTPStreamStats); ok && ri.RoundTripTime > 0 {
+			return ri.RoundTripTime * 1000.0, true
+		}
+	}
+	return -1, false
+}
+
 func (s *Session) statsLoop() {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var tickCount int
+	var prevTWCC uint64
+	var prevLogTWCC uint64
 	for {
 		select {
 		case <-s.stopStats:
 			return
 		case <-ticker.C:
-			s.checkSelectedPairAndNotify()
+			tickCount++
+			s.updateBWESupervisor(tickCount, &prevTWCC, &prevLogTWCC)
+			if tickCount%2 == 0 {
+				s.checkSelectedPairAndNotify()
+			}
 		}
+	}
+}
+
+// SetQualityHint updates Session's awareness of manual vs auto quality mode and preset ceiling
+// so the pacer floor immediately tracks presetBitrate * 1.25 in manual mode.
+func (s *Session) SetQualityHint(mode string) {
+	uq, want, _ := parseQualityMode(mode)
+	isManual := uq != "auto"
+	s.manualMode.Store(isManual)
+	if isManual {
+		s.presetBitrateBps.Store(int64(want.BitrateBPS))
+		if int(s.encoderBitrateBps.Load()) < want.BitrateBPS {
+			s.encoderBitrateBps.Store(int64(want.BitrateBPS))
+		}
+	} else {
+		s.presetBitrateBps.Store(int64(want.BitrateBPS))
+	}
+	s.syncPacerMinBitrate()
+}
+
+// UpdateEncoderState updates the actual bitrate currently applied to the video encoder
+// and refreshes the pacer floor invariant (pacer >= 1.25 * encoderBitrate).
+func (s *Session) UpdateEncoderState(presetTag string, appliedBps int) {
+	if presetTag != "" {
+		uq, want, _ := parseQualityMode(strings.SplitN(presetTag, ":", 2)[0])
+		s.manualMode.Store(uq != "auto")
+		if uq != "auto" {
+			s.presetBitrateBps.Store(int64(want.BitrateBPS))
+		}
+	}
+	if appliedBps > 0 {
+		s.encoderBitrateBps.Store(int64(appliedBps))
+	}
+	s.syncPacerMinBitrate()
+}
+
+func (s *Session) computePacerMinBitrate() int {
+	linkFloor := int(s.bweFloorBps.Load())
+	if linkFloor < bweMinBitrate {
+		linkFloor = bweMinBitrate
+	}
+	encBps := int(s.encoderBitrateBps.Load())
+	if s.manualMode.Load() {
+		presetBps := int(s.presetBitrateBps.Load())
+		base := max(presetBps, encBps)
+		if base <= 0 {
+			base = bweInitialBitrate
+		}
+		return int(math.Ceil(float64(base) * pacerBurstFactor))
+	}
+	encFloor := 0
+	if encBps > 0 {
+		encFloor = int(math.Ceil(float64(encBps) * pacerBurstFactor))
+	}
+	return max(linkFloor, encFloor)
+}
+
+func (s *Session) syncPacerMinBitrate() {
+	if s.bwe != nil && s.bwe.pacer != nil {
+		s.bwe.pacer.SetMinBitrate(s.computePacerMinBitrate())
+	}
+}
+
+func (s *Session) computeBWEStep(rawBWE int, usageStr string, avgLoss, rttMs float64, hasRTT bool, twcc1s uint64) (eff int, isLAN bool) {
+	// LAN rule: RTT < 30 ms and loss < 1% -> bitrate floor >= 1.5 Mbps
+	isLAN = hasRTT && rttMs < 30.0 && avgLoss < 0.01
+	floor := bweMinBitrate
+	if isLAN {
+		floor = bweLANFloorBps
+	}
+	s.bweFloorBps.Store(int64(floor))
+
+	// Escape GCC's 1.5*latestReceivedRate lock-in when network is clean (no overuse, loss < 1%).
+	eff = max(rawBWE, floor)
+	if usageStr == "overuse" || avgLoss >= 0.01 {
+		s.cleanBWESec = 0
+		s.boostedBWE = 0
+	} else if twcc1s > 0 {
+		s.cleanBWESec++
+		if s.cleanBWESec >= 2 && eff < bweMaxBitrate {
+			base := s.boostedBWE
+			if base < eff {
+				base = eff
+			}
+			next := int(float64(base) * 1.45)
+			if next < base+400_000 {
+				next = base + 400_000
+			}
+			if next > bweMaxBitrate {
+				next = bweMaxBitrate
+			}
+			s.boostedBWE = next
+			eff = next
+		} else if s.boostedBWE > eff {
+			eff = s.boostedBWE
+		}
+	} else if s.boostedBWE > eff {
+		eff = s.boostedBWE
+	}
+
+	if s.bwe != nil && s.bwe.pacer != nil {
+		s.bwe.pacer.SetMinBitrate(s.computePacerMinBitrate())
+		if s.boostedBWE > rawBWE {
+			s.bwe.pacer.SetTargetBitrate(eff)
+		}
+	}
+	s.emitEffectiveBWE(eff)
+	return eff, isLAN
+}
+
+func (s *Session) updateBWESupervisor(tickCount int, prevTWCC, prevLogTWCC *uint64) {
+	curTWCC := s.twccRecvTotal.Load()
+	twcc1s := curTWCC - *prevTWCC
+	*prevTWCC = curTWCC
+	if s.cb.OnTWCCFeedback != nil && twcc1s > 0 {
+		s.cb.OnTWCCFeedback(curTWCC)
+	}
+
+	rttMs, hasRTT := s.measureRTMsAndLink()
+	rawBWE := bweInitialBitrate
+	avgLoss := 0.0
+	usageStr := "normal"
+	if s.bwe != nil {
+		rawBWE = int(s.bwe.rawBWE.Load())
+		if s.bwe.est != nil {
+			stats := s.bwe.est.GetStats()
+			if l, ok := stats["averageLoss"].(float64); ok {
+				avgLoss = l
+			}
+			if u, ok := stats["usage"]; ok {
+				usageStr = fmt.Sprint(u)
+			}
+		}
+	}
+
+	eff, isLAN := s.computeBWEStep(rawBWE, usageStr, avgLoss, rttMs, hasRTT, twcc1s)
+
+	if tickCount%5 == 0 {
+		twcc5s := curTWCC - *prevLogTWCC
+		*prevLogTWCC = curTWCC
+		s.logger.Info("session BWE status (5s)",
+			"session", s.ID,
+			"rawBweBps", rawBWE,
+			"effBweBps", eff,
+			"rttMs", fmt.Sprintf("%.1f", rttMs),
+			"lossPct", fmt.Sprintf("%.2f", avgLoss*100),
+			"usage", usageStr,
+			"isLAN", isLAN,
+			"twcc5s", twcc5s,
+		)
 	}
 }
 
@@ -1215,6 +1816,7 @@ func (s *Session) Close() {
 	if s.unsubBWE != nil {
 		s.unsubBWE()
 	}
+	removeBWEBinding(s.pcID)
 	close(s.stopStats)
 	_ = s.pc.Close()
 	if s.cb.OnClosed != nil {
@@ -1281,6 +1883,8 @@ func (s *Session) AttachVideoTrack(track *webrtc.TrackLocalStaticSample) error {
 					if s.cb.OnPLI != nil {
 						s.cb.OnPLI()
 					}
+				case *rtcp.TransportLayerCC:
+					s.twccRecvTotal.Add(1)
 				}
 			}
 		}
@@ -1290,6 +1894,9 @@ func (s *Session) AttachVideoTrack(track *webrtc.TrackLocalStaticSample) error {
 
 // SendHostStats sends per-second Host capture/convert/encode telemetry over the ctl DataChannel.
 func (s *Session) SendHostStats(st HostPipelineStats) {
+	if st.AppliedBitrateKbps > 0 || st.Preset != "" {
+		s.UpdateEncoderState(st.Preset, st.AppliedBitrateKbps*1000)
+	}
 	s.sendCtlJSON(map[string]any{
 		"t":        "hstats",
 		"capMs":    st.CapMs,
@@ -1305,8 +1912,12 @@ func (s *Session) SendHostStats(st HostPipelineStats) {
 		"encReason": st.EncReason,
 		"width":     st.Width,
 		"height":    st.Height,
-		"desktop":   st.Desktop,
-		"estKbps":   st.EstBitrateKbps,
+		"desktop":      st.Desktop,
+		"estKbps":      st.EstBitrateKbps,
+		"appliedKbps":  st.AppliedBitrateKbps,
+		"preset":       st.Preset,
+		"ladderIdx":    st.LadderIdx,
+		"capTargetFps": st.CapTargetFPS,
 	})
 }
 

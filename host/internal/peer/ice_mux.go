@@ -28,6 +28,16 @@ var (
 	iceRespsRecv    atomic.Int64
 )
 
+// UDPMuxStatus reports whether the fixed-port DualStackUDPMux initialized cleanly or fell back to ephemeral ports.
+type UDPMuxStatus struct {
+	Active            bool     `json:"active"`
+	Port              int      `json:"port"`
+	Error             string   `json:"error,omitempty"`
+	IPv4Sockets       int      `json:"ipv4Sockets,omitempty"`
+	IPv6Sockets       int      `json:"ipv6Sockets,omitempty"`
+	PartialBindErrors []string `json:"partialBindErrors,omitempty"`
+}
+
 // SetICEDebug dynamically enables or disables verbose ICE packet/candidate logging without restart.
 func SetICEDebug(enabled bool) {
 	iceDebugEnabled.Store(enabled)
@@ -94,47 +104,169 @@ func formatMaskedAddr(addr net.Addr) string {
 	return addr.String()
 }
 
+func observeIncomingSTUN(b []byte, addr net.Addr, logger *slog.Logger, localPort int) {
+	if len(b) < 20 {
+		return
+	}
+	switch classifySTUNPacket(b) {
+	case 0x0001: // STUN Binding Request
+		iceBindingsRecv.Add(1)
+		if iceDebugEnabled.Load() && logger != nil {
+			logger.Info("ICE STUN binding request received", "from", formatMaskedAddr(addr), "localPort", localPort)
+		}
+	case 0x0101: // STUN Binding Success Response
+		iceRespsRecv.Add(1)
+		if iceDebugEnabled.Load() && logger != nil {
+			logger.Info("ICE STUN binding response received", "from", formatMaskedAddr(addr), "localPort", localPort)
+		}
+	}
+}
+
+func observeOutgoingSTUN(b []byte, addr net.Addr, logger *slog.Logger, localPort int) {
+	if len(b) >= 20 && classifySTUNPacket(b) == 0x0001 {
+		iceChecksSent.Add(1)
+		if iceDebugEnabled.Load() && logger != nil {
+			logger.Info("ICE connectivity check sent", "localPort", localPort, "to", formatMaskedAddr(addr))
+		}
+	}
+}
+
+func portFromAddr(addr net.Addr) int {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		return ua.Port
+	}
+	return 0
+}
+
 func (c *stunObservingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if err == nil && n >= 20 {
-		switch classifySTUNPacket(p[:n]) {
-		case 0x0001: // STUN Binding Request
-			iceBindingsRecv.Add(1)
-			if iceDebugEnabled.Load() && c.logger != nil {
-				c.logger.Info("ICE STUN binding request received", "from", formatMaskedAddr(addr), "localPort", c.localPort)
-			}
-		case 0x0101: // STUN Binding Success Response
-			iceRespsRecv.Add(1)
-			if iceDebugEnabled.Load() && c.logger != nil {
-				c.logger.Info("ICE STUN binding response received", "from", formatMaskedAddr(addr), "localPort", c.localPort)
-			}
-		}
+		observeIncomingSTUN(p[:n], addr, c.logger, c.localPort)
 	}
 	return n, addr, err
 }
 
 func (c *stunObservingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if len(p) >= 20 && classifySTUNPacket(p) == 0x0001 {
-		iceChecksSent.Add(1)
-		if iceDebugEnabled.Load() && c.logger != nil {
-			c.logger.Info("ICE connectivity check sent", "localPort", c.localPort, "to", formatMaskedAddr(addr))
+	observeOutgoingSTUN(p, addr, c.logger, c.localPort)
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+// stunObservingUDPConn wraps transport.UDPConn so ephemeral (non-UDPMux) UDP sockets
+// also record wire-level STUN checks/bindings/responses across ReadFrom*/WriteTo*.
+type stunObservingUDPConn struct {
+	transport.UDPConn
+	logger    *slog.Logger
+	localPort int
+}
+
+func (c *stunObservingUDPConn) Read(b []byte) (int, error) {
+	n, err := c.UDPConn.Read(b)
+	if err == nil && n >= 20 {
+		observeIncomingSTUN(b[:n], c.UDPConn.RemoteAddr(), c.logger, c.localPort)
+	}
+	return n, err
+}
+
+func (c *stunObservingUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.UDPConn.ReadFrom(p)
+	if err == nil && n >= 20 {
+		observeIncomingSTUN(p[:n], addr, c.logger, c.localPort)
+	}
+	return n, addr, err
+}
+
+func (c *stunObservingUDPConn) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
+	n, addr, err := c.UDPConn.ReadFromUDP(b)
+	if err == nil && n >= 20 {
+		observeIncomingSTUN(b[:n], addr, c.logger, c.localPort)
+	}
+	return n, addr, err
+}
+
+func (c *stunObservingUDPConn) ReadMsgUDP(b, oob []byte) (int, int, int, *net.UDPAddr, error) {
+	n, oobn, flags, addr, err := c.UDPConn.ReadMsgUDP(b, oob)
+	if err == nil && n >= 20 {
+		observeIncomingSTUN(b[:n], addr, c.logger, c.localPort)
+	}
+	return n, oobn, flags, addr, err
+}
+
+func (c *stunObservingUDPConn) Write(b []byte) (int, error) {
+	observeOutgoingSTUN(b, c.UDPConn.RemoteAddr(), c.logger, c.localPort)
+	return c.UDPConn.Write(b)
+}
+
+func (c *stunObservingUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	observeOutgoingSTUN(p, addr, c.logger, c.localPort)
+	return c.UDPConn.WriteTo(p, addr)
+}
+
+func (c *stunObservingUDPConn) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
+	observeOutgoingSTUN(b, addr, c.logger, c.localPort)
+	return c.UDPConn.WriteToUDP(b, addr)
+}
+
+func (c *stunObservingUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
+	observeOutgoingSTUN(b, addr, c.logger, c.localPort)
+	return c.UDPConn.WriteMsgUDP(b, oob, addr)
+}
+
+// stunObservingNet wraps transport.Net so all Pion ICE UDP sockets (including ephemeral fallback sockets)
+// are wrapped with wire-level STUN counters.
+type stunObservingNet struct {
+	transport.Net
+	logger *slog.Logger
+}
+
+// NewStunObservingNet wraps inner (or stdnet.NewNet() when nil) to count STUN checks on all UDP sockets.
+func NewStunObservingNet(inner transport.Net, logger *slog.Logger) (transport.Net, error) {
+	if inner == nil {
+		var err error
+		inner, err = stdnet.NewNet()
+		if err != nil {
+			return nil, err
 		}
 	}
-	return c.PacketConn.WriteTo(p, addr)
+	return &stunObservingNet{Net: inner, logger: logger}, nil
+}
+
+func (n *stunObservingNet) ListenPacket(network, address string) (net.PacketConn, error) {
+	pc, err := n.Net.ListenPacket(network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &stunObservingPacketConn{
+		PacketConn: pc,
+		logger:     n.logger,
+		localPort:  portFromAddr(pc.LocalAddr()),
+	}, nil
+}
+
+func (n *stunObservingNet) ListenUDP(network string, locAddr *net.UDPAddr) (transport.UDPConn, error) {
+	uc, err := n.Net.ListenUDP(network, locAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &stunObservingUDPConn{
+		UDPConn:   uc,
+		logger:    n.logger,
+		localPort: portFromAddr(uc.LocalAddr()),
+	}, nil
 }
 
 // DualStackUDPMux holds a per-interface IPv4 + 1-stable-IPv6 MultiUDPMux on a fixed port.
 // IPv4 sockets use UniversalUDPMuxDefault so STUN reflexive discovery (DiscoverPublicIPv4)
 // runs directly over the EXACT SAME fixed UDP port socket used for ICE traffic.
 type DualStackUDPMux struct {
-	Mux            ice.UDPMux
-	Port           int
-	IPv4Conns      []net.PacketConn
-	IPv6Conns      []net.PacketConn
-	IPv4UnivMuxes  []*ice.UniversalUDPMuxDefault
-	SelectedIPv6   string
-	AllowedIPMap   map[string]bool
-	tNet           transport.Net
+	Mux               ice.UDPMux
+	Port              int
+	IPv4Conns         []net.PacketConn
+	IPv6Conns         []net.PacketConn
+	IPv4UnivMuxes     []*ice.UniversalUDPMuxDefault
+	SelectedIPv6      string
+	AllowedIPMap      map[string]bool
+	PartialBindErrors []string
+	tNet              transport.Net
 }
 
 // Close closes the underlying MultiUDPMux and all bound sockets.
@@ -272,6 +404,11 @@ func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, l
 		tNet:         tNet,
 	}
 	var muxes []ice.UDPMux
+	var bindErrs []string
+
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("no usable non-ignored IPv4/IPv6 addresses found across %d interface(s) for UDP port %d", len(ifaces), port)
+	}
 
 	for _, e := range selected {
 		network := "udp4"
@@ -280,8 +417,10 @@ func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, l
 		}
 		rawConn, lErr := tNet.ListenUDP(network, &net.UDPAddr{IP: e.ip, Port: port})
 		if lErr != nil {
+			errDesc := fmt.Sprintf("%s %s (%s): %v", network, maskCandidateIP(e.ip.String()), e.iface, lErr)
+			bindErrs = append(bindErrs, errDesc)
 			if logger != nil {
-				logger.Debug("skipping ICE UDPMux bind on address", "iface", e.iface, "addr", maskCandidateIP(e.ip.String()), "port", port, "err", lErr)
+				logger.Warn("ICE UDPMux bind failed on address", "net", network, "iface", e.iface, "addr", maskCandidateIP(e.ip.String()), "port", port, "err", lErr)
 			}
 			continue
 		}
@@ -315,8 +454,9 @@ func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, l
 		}
 	}
 
+	res.PartialBindErrors = bindErrs
 	if len(muxes) == 0 {
-		return nil, fmt.Errorf("no usable network interfaces bound on UDP port %d", port)
+		return nil, fmt.Errorf("bind UDP port %d failed on all %d selected address(es): %s", port, len(selected), strings.Join(bindErrs, "; "))
 	}
 	if len(muxes) == 1 {
 		res.Mux = muxes[0]

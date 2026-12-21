@@ -264,6 +264,193 @@ export function asciiCharToKeySpec(ch: string): AsciiKeySpec | null {
   return ASCII_MAP[ch] ?? null;
 }
 
+const KNOWN_W3C_CODES = new Set<string>([
+  ...Object.values(ASCII_MAP).map((s) => s.code),
+  ...PC_KEYBOARD_ROWS.flat().map((k) => k.code),
+  ...PC_EXTRA_ROW.filter((k) => !k.isSas && !k.combo).map((k) => k.code),
+  'IntlBackslash',
+  'MetaRight',
+  'ContextMenu',
+  'ScrollLock',
+  'Pause',
+  'NumLock',
+  'NumpadDivide',
+  'NumpadMultiply',
+  'NumpadSubtract',
+  'NumpadAdd',
+  'NumpadEnter',
+  'NumpadDecimal',
+  'Numpad0',
+  'Numpad1',
+  'Numpad2',
+  'Numpad3',
+  'Numpad4',
+  'Numpad5',
+  'Numpad6',
+  'Numpad7',
+  'Numpad8',
+  'Numpad9',
+  'AudioVolumeMute',
+  'AudioVolumeDown',
+  'AudioVolumeUp',
+  'MediaTrackNext',
+  'MediaTrackPrevious',
+  'MediaStop',
+  'MediaPlayPause',
+]);
+
+const KEY_NAME_TO_CODE: Record<string, string> = {
+  Enter: 'Enter',
+  Backspace: 'Backspace',
+  Tab: 'Tab',
+  Escape: 'Escape',
+  Esc: 'Escape',
+  ArrowUp: 'ArrowUp',
+  ArrowDown: 'ArrowDown',
+  ArrowLeft: 'ArrowLeft',
+  ArrowRight: 'ArrowRight',
+  Delete: 'Delete',
+  Del: 'Delete',
+  Insert: 'Insert',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  CapsLock: 'CapsLock',
+  Shift: 'ShiftLeft',
+  Control: 'ControlLeft',
+  Alt: 'AltLeft',
+  Meta: 'MetaLeft',
+  OS: 'MetaLeft',
+  ContextMenu: 'ContextMenu',
+  PrintScreen: 'PrintScreen',
+  ScrollLock: 'ScrollLock',
+  Pause: 'Pause',
+  NumLock: 'NumLock',
+  F1: 'F1',
+  F2: 'F2',
+  F3: 'F3',
+  F4: 'F4',
+  F5: 'F5',
+  F6: 'F6',
+  F7: 'F7',
+  F8: 'F8',
+  F9: 'F9',
+  F10: 'F10',
+  F11: 'F11',
+  F12: 'F12',
+  AudioVolumeMute: 'AudioVolumeMute',
+  AudioVolumeDown: 'AudioVolumeDown',
+  AudioVolumeUp: 'AudioVolumeUp',
+  MediaTrackNext: 'MediaTrackNext',
+  MediaTrackPrevious: 'MediaTrackPrevious',
+  MediaStop: 'MediaStop',
+  MediaPlayPause: 'MediaPlayPause',
+};
+
+const KEYCODE_TO_CODE: Record<number, string> = {
+  8: 'Backspace',
+  9: 'Tab',
+  13: 'Enter',
+  16: 'ShiftLeft',
+  17: 'ControlLeft',
+  18: 'AltLeft',
+  19: 'Pause',
+  20: 'CapsLock',
+  27: 'Escape',
+  32: 'Space',
+  33: 'PageUp',
+  34: 'PageDown',
+  35: 'End',
+  36: 'Home',
+  37: 'ArrowLeft',
+  38: 'ArrowUp',
+  39: 'ArrowRight',
+  40: 'ArrowDown',
+  44: 'PrintScreen',
+  45: 'Insert',
+  46: 'Delete',
+  91: 'MetaLeft',
+  92: 'MetaRight',
+  93: 'ContextMenu',
+  106: 'NumpadMultiply',
+  107: 'NumpadAdd',
+  109: 'NumpadSubtract',
+  110: 'NumpadDecimal',
+  111: 'NumpadDivide',
+  144: 'NumLock',
+  145: 'ScrollLock',
+  186: 'Semicolon',
+  187: 'Equal',
+  188: 'Comma',
+  189: 'Minus',
+  190: 'Period',
+  191: 'Slash',
+  192: 'Backquote',
+  219: 'BracketLeft',
+  220: 'Backslash',
+  221: 'BracketRight',
+  222: 'Quote',
+};
+
+for (let d = 0; d <= 9; d++) {
+  KEYCODE_TO_CODE[48 + d] = `Digit${d}`;
+  KEYCODE_TO_CODE[96 + d] = `Numpad${d}`;
+}
+for (let c = 65; c <= 90; c++) {
+  KEYCODE_TO_CODE[c] = `Key${String.fromCharCode(c)}`;
+}
+for (let f = 1; f <= 12; f++) {
+  KEYCODE_TO_CODE[111 + f] = `F${f}`;
+}
+
+export interface KeyboardEventLike {
+  code?: string;
+  key?: string;
+  keyCode?: number;
+  isComposing?: boolean;
+  shiftKey?: boolean;
+}
+
+export interface ResolvedKey {
+  code: string;
+  shift: boolean;
+}
+
+/**
+ * Resolves a KeyboardEvent to a W3C KeyboardEvent.code scancode.
+ * When e.code is empty, "Unidentified", or unrecognized (common on Android Bluetooth keyboards),
+ * falls back to e.key via asciiCharToKeySpec / named keys and then e.keyCode.
+ * Returns null when an IME is actively composing or inputting non-ASCII text inside the IME box.
+ */
+export function resolvePhysicalKey(
+  e: KeyboardEventLike,
+  options?: { inImeBox?: boolean; imeComposing?: boolean },
+): ResolvedKey | null {
+  if (e.isComposing || options?.imeComposing || e.key === 'Process' || e.keyCode === 229) {
+    return null;
+  }
+  if (options?.inImeBox && e.key && e.key.length === 1 && e.key.charCodeAt(0) > 127) {
+    return null;
+  }
+  if (e.code && e.code !== 'Unidentified' && KNOWN_W3C_CODES.has(e.code)) {
+    return { code: e.code, shift: Boolean(e.shiftKey) };
+  }
+  if (e.key) {
+    if (e.key.length === 1) {
+      const spec = asciiCharToKeySpec(e.key);
+      if (spec) return { code: spec.code, shift: spec.shift };
+    }
+    const named = KEY_NAME_TO_CODE[e.key];
+    if (named) return { code: named, shift: Boolean(e.shiftKey) };
+  }
+  if (typeof e.keyCode === 'number' && e.keyCode > 0) {
+    const byKeyCode = KEYCODE_TO_CODE[e.keyCode];
+    if (byKeyCode) return { code: byKeyCode, shift: Boolean(e.shiftKey) };
+  }
+  return null;
+}
+
 export type InputAction =
   | { kind: 'key'; code: string; shift: boolean }
   | { kind: 'text'; text: string };

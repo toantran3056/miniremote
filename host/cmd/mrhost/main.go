@@ -664,6 +664,41 @@ func runRTCDiag(dataDir string) {
 	default:
 		fmt.Printf("Kết luận: IPv4: 2 lớp NAT / chiều vào bị chặn và không có IPv6 – kết nối P2P từ ngoài có thể thất bại.\n")
 	}
+	fmt.Printf("\n=== Fixed ICE UDPMux (UDP %d) ===\n", icePort)
+	liveReported := false
+	httpClient := &http.Client{Timeout: 500 * time.Millisecond}
+	if resp, hErr := httpClient.Get(fmt.Sprintf("http://127.0.0.1:%d/app/api/self-host", webui.DefaultControllerPort)); hErr == nil {
+		var body struct {
+			UDPMux *peer.UDPMuxStatus `json:"udpMux"`
+		}
+		if dErr := json.NewDecoder(resp.Body).Decode(&body); dErr == nil && body.UDPMux != nil {
+			liveReported = true
+			if body.UDPMux.Active {
+				fmt.Printf("Service : OK (cổng cố định UDP %d, IPv4=%d, IPv6=%d)\n",
+					body.UDPMux.Port, body.UDPMux.IPv4Sockets, body.UDPMux.IPv6Sockets)
+				if len(body.UDPMux.PartialBindErrors) > 0 {
+					fmt.Printf("Cảnh báo: %s\n", strings.Join(body.UDPMux.PartialBindErrors, "; "))
+				}
+			} else {
+				fmt.Printf("Service : THẤT BẠI trên cổng %d — %s (Host đang rơi về cổng ngẫu nhiên)\n",
+					body.UDPMux.Port, body.UDPMux.Error)
+			}
+		}
+		_ = resp.Body.Close()
+	}
+	if !liveReported {
+		if dm, dmErr := peer.NewDualStackUDPMux(icePort, cfg, nil, nil); dmErr != nil {
+			fmt.Printf("UDPMux  : THẤT BẠI trên cổng %d — %v (Host sẽ rơi về cổng ngẫu nhiên)\n", icePort, dmErr)
+		} else {
+			fmt.Printf("UDPMux  : OK (cổng cố định UDP %d, IPv4=%d, IPv6=%d)\n",
+				dm.Port, len(dm.IPv4Conns), len(dm.IPv6Conns))
+			if len(dm.PartialBindErrors) > 0 {
+				fmt.Printf("Cảnh báo: %s\n", strings.Join(dm.PartialBindErrors, "; "))
+			}
+			_ = dm.Close()
+		}
+	}
+
 	service.PrintFirewallDiag()
 }
 
@@ -863,10 +898,23 @@ func runConsole(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var (
+		udpMuxStatMu sync.RWMutex
+		udpMuxStat   *peer.UDPMuxStatus
+	)
+
 	// B5: Start Local Management UI (127.0.0.1 random port + bearer token)
 	uiSrv, err := localui.Start(localui.Backend{
 		HostName:      getHostName,
 		HostID:        func() string { return id.HostID() },
+		UDPMuxStatus: func() any {
+			udpMuxStatMu.RLock()
+			defer udpMuxStatMu.RUnlock()
+			if udpMuxStat == nil {
+				return nil
+			}
+			return *udpMuxStat
+		},
 		ActiveDevice:  activeDeviceName,
 		ListPeers:     func() []config.TrustedPeer { return trustedStore.List() },
 		RecentLogs:    func() []string { return config.ReadRecentSessionLogs(*dataDir, 40) },
@@ -972,9 +1020,11 @@ func runConsole(args []string) {
 		udpMux         ice.UDPMux
 		portMapping    *netmap.Mapping
 		mappedPublicIP string
+		muxStatus      = peer.UDPMuxStatus{Port: icePort}
 	)
 	if !*signalOnly && icePort > 0 {
-		if probeConn, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); err == nil {
+		var probeErr error
+		if probeConn, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
 			stunVerify := netmap.MakeSTUNVerifier(probeConn, cfg.Network.STUNServers)
 			portMapping = netmap.MapUDP(ctx, icePort, stunVerify, logger)
 			_ = probeConn.Close()
@@ -983,14 +1033,32 @@ func runConsole(args []string) {
 				portMapping.StartRenew(ctx)
 				logger.Info("UPnP/NAT-PMP mapped for ICE UDPMux", "localPort", icePort)
 			}
+		} else {
+			probeErr = lErr
+			logger.Warn("UPnP probe socket bind failed on ICE port", "port", icePort, "err", lErr)
 		}
 		if dm, dmErr := peer.NewDualStackUDPMux(icePort, cfg, nil, logger); dmErr == nil {
 			dualMux = dm
 			udpMux = dm.Mux
+			muxStatus.Active = true
+			muxStatus.IPv4Sockets = len(dm.IPv4Conns)
+			muxStatus.IPv6Sockets = len(dm.IPv6Conns)
+			muxStatus.PartialBindErrors = dm.PartialBindErrors
 		} else {
-			logger.Warn("failed to bind dual-stack ICE UDPMux; falling back to ephemeral ports", "port", icePort, "err", dmErr)
+			if probeErr != nil {
+				muxStatus.Error = fmt.Sprintf("%v (probe: %v)", dmErr, probeErr)
+			} else {
+				muxStatus.Error = dmErr.Error()
+			}
+			logger.Warn("failed to bind dual-stack ICE UDPMux; falling back to ephemeral ports", "port", icePort, "err", muxStatus.Error)
 		}
+	} else if !*signalOnly {
+		muxStatus.Error = fmt.Sprintf("invalid icePort=%d", icePort)
 	}
+	udpMuxStatMu.Lock()
+	muxStatusCopy := muxStatus
+	udpMuxStat = &muxStatusCopy
+	udpMuxStatMu.Unlock()
 	defer func() {
 		if portMapping != nil {
 			portMapping.Close()
@@ -1261,6 +1329,11 @@ func runConsole(args []string) {
 								streamer.SetEstimatedBitrate(bps)
 							}
 						},
+						OnTWCCFeedback: func(total uint64) {
+							if streamer != nil {
+								streamer.SetTWCCCount(total)
+							}
+						},
 						OnLatencyMarker: func(ts uint32) {
 							if streamer != nil {
 								streamer.SetLatencyMarker(ts)
@@ -1301,6 +1374,22 @@ func runConsole(args []string) {
 							}
 						},
 						FileDownloadDir: files.DefaultDownloadDir(),
+						OnICEFailed: func(sid string, diag map[string]any) {
+							hasSrflx, _ := diag["hasSrflx"].(bool)
+							diag["udpBlocked"] = !hasSrflx
+							diag["udpMuxActive"] = muxStatus.Active
+							diag["udpMuxPort"] = muxStatus.Port
+							diag["ephemeralFallback"] = !muxStatus.Active
+							if muxStatus.Error != "" {
+								diag["udpMuxError"] = muxStatus.Error
+							}
+							logger.Warn("ICE failed; sending host diagnostics to controller", "session", sid, "diag", diag)
+							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+								"type":      "host_ice_diag",
+								"sessionId": sid,
+								"diag":      diag,
+							})
+						},
 						OnClosed: func(sid string) {
 							if streamer != nil {
 								streamer.Stop()
@@ -1422,6 +1511,7 @@ func runConsole(args []string) {
 		if ctrlSrv, cErr := webui.Start(*ctrlPort, id.SignPubB64(), hostAPI); cErr != nil {
 			logger.Warn("embedded controller webui failed to start", "err", cErr)
 		} else {
+			ctrlSrv.SetUDPMuxStatus(muxStatus)
 			defer ctrlSrv.Close()
 			logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
 		}

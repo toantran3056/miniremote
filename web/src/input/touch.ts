@@ -1,4 +1,5 @@
 import { clientToVideoNorm, type RectLike } from './coords';
+import { domScrollToHostWheel } from './wheel';
 
 export type TouchMode = 'trackpad' | 'direct' | 'zoom';
 
@@ -239,8 +240,9 @@ export class TouchGestureController {
       this.movedDist += Math.hypot(dx, dy);
 
       if (this.movedDist > 8) {
-        // Natural-feeling scroll scaled to Windows WHEEL_DELTA (120 per notch)
-        this.cb.onWheel(dx * 3, dy * 3);
+        // Natural scrolling: dragging 2 fingers down (dy > 0) pulls content down -> scroll UP (DOM scrollY < 0)
+        const wheel = domScrollToHostWheel(dx * 3, -dy * 3);
+        this.cb.onWheel(wheel.dx, wheel.dy);
       }
     }
   }

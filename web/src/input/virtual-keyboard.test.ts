@@ -4,6 +4,7 @@ import {
   computeKeyboardLayout,
   PC_EXTRA_ROW,
   PC_KEYBOARD_ROWS,
+  resolvePhysicalKey,
   StickyModManager,
   splitTextToActions,
 } from './virtual-keyboard';
@@ -88,5 +89,33 @@ describe('Virtual PC Keyboard, ASCII->Scancode, Sticky Mods, visualViewport layo
     const iosLayout = computeKeyboardLayout(500, 20, 844, 42);
     expect(iosLayout.barTopPx).toBe(478);
     expect(iosLayout.stageHeightPx).toBe(458);
+  });
+
+  it('resolves physical Bluetooth keyboard digits 1-0 when KeyboardEvent.code is empty or Unidentified', () => {
+    // Exact scenario from Android Bluetooth keyboard: code="", key="1", keyCode=49
+    expect(resolvePhysicalKey({ code: '', key: '1', keyCode: 49 })).toEqual({ code: 'Digit1', shift: false });
+    expect(resolvePhysicalKey({ code: 'Unidentified', key: '0', keyCode: 48 })).toEqual({
+      code: 'Digit0',
+      shift: false,
+    });
+    // Fallback purely from keyCode when both code and key are Unidentified
+    expect(resolvePhysicalKey({ code: '', key: 'Unidentified', keyCode: 53 })).toEqual({
+      code: 'Digit5',
+      shift: false,
+    });
+    // Physical key still resolves to scancode even when hidden IME textarea is focused
+    expect(resolvePhysicalKey({ code: '', key: '1', keyCode: 49 }, { inImeBox: true })).toEqual({
+      code: 'Digit1',
+      shift: false,
+    });
+    // Shifted symbol without separate Shift
+    expect(resolvePhysicalKey({ code: '', key: '!', keyCode: 49, shiftKey: false })).toEqual({
+      code: 'Digit1',
+      shift: true,
+    });
+    // IME active composition or non-ASCII character inside IME box returns null so IME handles it
+    expect(resolvePhysicalKey({ code: '', key: 'Unidentified', keyCode: 229 }, { inImeBox: true })).toBeNull();
+    expect(resolvePhysicalKey({ code: '', key: 'a', keyCode: 65, isComposing: true }, { inImeBox: true })).toBeNull();
+    expect(resolvePhysicalKey({ code: '', key: 'ệ', keyCode: 0 }, { inImeBox: true })).toBeNull();
   });
 });

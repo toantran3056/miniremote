@@ -6,7 +6,8 @@ import { sealEnvelope } from '../signal/envelope';
 import { formatUnixTimestamp, suggestDeviceName } from './device-name';
 import { clampFabPosition } from './layout';
 import { PRESENCE_OFFLINE_MS, PresenceTracker, verifyPresenceEnvelope, verifyPresenceEvent } from './presence';
-import { buildQualityCommand, isQualityPreset, QUALITY_OPTIONS, resolveEffectiveQuality } from './quality';
+import { buildQualityCommand, formatQualityOverlayLabel, isQualityPreset, QUALITY_OPTIONS, resolveEffectiveQuality } from './quality';
+import { JitterRecoveryTracker } from '../rtc/jitter-recovery';
 
 // Minimal in-memory IndexedDB mock so store.ts CRUD can be tested in Node Vitest.
 function installMemoryIndexedDB(): void {
@@ -194,7 +195,38 @@ describe('Quality preset switching', () => {
     expect(resolveEffectiveQuality('auto', 820)).toBe('balanced');
     expect(resolveEffectiveQuality('auto', 1440)).toBe('sharp');
     expect(buildQualityCommand('fast')).toEqual({ t: 'quality', preset: 'fast' });
+    expect(buildQualityCommand('auto', 390)).toEqual({ t: 'quality', preset: 'auto', ceiling: 'fast' });
+    expect(buildQualityCommand('auto', 820)).toEqual({ t: 'quality', preset: 'auto', ceiling: 'balanced' });
+    expect(buildQualityCommand('auto', 1440)).toEqual({ t: 'quality', preset: 'auto', ceiling: 'sharp' });
+    expect(formatQualityOverlayLabel('sharp', 1080, 'vi')).toBe('Thủ công: 1080p30 · 4 Mbps');
+    expect(formatQualityOverlayLabel('auto', 720, 'vi')).toBe('Tự động: đang ở 720p');
     expect(isQualityPreset('bogus')).toBe(false);
+  });
+});
+
+describe('JitterRecoveryTracker rate limiting', () => {
+  it('enforces max 1 recovery per 5s, avoids repeated keyframes, and triggers ICE restart after >6s', () => {
+    const tr = new JitterRecoveryTracker();
+    // 1s high JB -> wait for 2nd consecutive sample
+    expect(tr.step(200, true, 1000)).toBe('none');
+    // 2s high JB -> reset + keyframe
+    expect(tr.step(200, true, 2000)).toBe('reset_with_keyframe');
+    // 3s..6s within 5s cooldown -> none
+    expect(tr.step(220, true, 3000)).toBe('none');
+    expect(tr.step(220, true, 4000)).toBe('none');
+    expect(tr.step(220, true, 5000)).toBe('none');
+    expect(tr.step(220, true, 6000)).toBe('none');
+    // 7s (>= 5s cooldown and >= 6s since 1000ms) -> ice_restart
+    expect(tr.step(220, true, 7000)).toBe('ice_restart');
+    // Static screen (hasNewFrames=false) must not trigger
+    expect(tr.step(220, false, 15000)).toBe('none');
+    // New episode: keyframe still rate-limited within 15s of t=2000ms
+    expect(tr.step(200, true, 13000)).toBe('none');
+    expect(tr.step(200, true, 14000)).toBe('reset_only');
+    // After recovery to normal jitter, a new episode >15s after t=2000ms allows keyframe again
+    expect(tr.step(25, true, 18000)).toBe('none');
+    expect(tr.step(200, true, 19000)).toBe('none');
+    expect(tr.step(200, true, 20000)).toBe('reset_with_keyframe');
   });
 });
 

@@ -7,6 +7,7 @@
 export interface ImeHandlers {
   onText: (text: string) => void;
   onKey: (code: string) => void;
+  onComposingChange?: (composing: boolean) => void;
 }
 
 const SENTINEL = ' ';
@@ -26,10 +27,12 @@ export function attachMobileIme(el: HTMLTextAreaElement, handlers: ImeHandlers):
 
   const onCompStart = () => {
     composing = true;
+    handlers.onComposingChange?.(true);
   };
 
   const onCompEnd = (e: CompositionEvent) => {
     composing = false;
+    handlers.onComposingChange?.(false);
     const committed = e.data || el.value.replace(SENTINEL, '');
     if (committed) {
       handlers.onText(committed);
@@ -74,7 +77,7 @@ export function attachMobileIme(el: HTMLTextAreaElement, handlers: ImeHandlers):
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (composing) return;
+    if (e.defaultPrevented || composing) return;
     if (e.key === 'Backspace') {
       e.preventDefault();
       handlers.onKey('Backspace');

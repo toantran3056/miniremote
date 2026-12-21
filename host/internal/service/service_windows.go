@@ -184,6 +184,7 @@ type serviceRuntime struct {
 	portMapping *netmap.Mapping
 	udpConn     net.PacketConn
 	mux         *mrsig.Multiplexer
+	udpMuxStat  atomic.Pointer[peer.UDPMuxStatus]
 
 	paused         atomic.Bool
 	publishPresFn  func(state string)
@@ -295,6 +296,12 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 			}
 			return "Chưa tải (tạm dùng MF HW, sẽ tự tải lại)"
 		},
+		UDPMuxStatus: func() any {
+			if st := r.udpMuxStat.Load(); st != nil {
+				return *st
+			}
+			return nil
+		},
 		UpdateStatus: func() any {
 			return r.upd.Status()
 		},
@@ -343,9 +350,11 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	}
 
 	// Start the unified MiniRemote app (controller + "this computer" management) on fixed loopback port 127.0.0.1:48765/app/
-	if ctrlSrv, cErr := webui.Start(webui.DefaultControllerPort, r.id.SignPubB64(), hostAPI); cErr != nil {
+	var ctrlSrv *webui.Server
+	if cs, cErr := webui.Start(webui.DefaultControllerPort, r.id.SignPubB64(), hostAPI); cErr != nil {
 		r.logger.Warn("embedded controller webui failed to start", "err", cErr)
 	} else {
+		ctrlSrv = cs
 		defer ctrlSrv.Close()
 		r.logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
 	}
@@ -368,12 +377,20 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 	// Fixed UDP port: first run UPnP/NAT-PMP + STUN verification on a temporary udp4 socket,
 	// close it cleanly, then bind per-interface dual-stack IPv4 + IPv6 MultiUDPMux on icePort
 	// (avoids Pion's unspecified [::] UDPMux clobbering IPv4 addresses on Windows IPV6_V6ONLY).
-	icePort, _ := config.EnsureICEPort(r.dataDir, cfg)
+	icePort, icePortErr := config.EnsureICEPort(r.dataDir, cfg)
 	var udpMux ice.UDPMux
 	var dualMux *peer.DualStackUDPMux
 	var mappedPublicIP string
 	upnpSummary := "unavailable"
-	if icePort > 0 {
+	muxStatus := peer.UDPMuxStatus{Port: icePort}
+	if icePortErr != nil {
+		r.logger.Warn("could not persist icePort", "port", icePort, "err", icePortErr)
+	}
+	if icePort <= 0 {
+		muxStatus.Error = fmt.Sprintf("không chọn được cổng UDP cố định (%v)", icePortErr)
+		r.logger.Warn("fixed ICE UDPMux skipped: invalid icePort; falling back to ephemeral ports", "port", icePort, "err", icePortErr)
+	} else {
+		var probeErr error
 		if probeConn, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
 			stunVerify := netmap.MakeSTUNVerifier(probeConn, cfg.Network.STUNServers)
 			pm := netmap.MapUDP(ctx, icePort, stunVerify, r.logger)
@@ -390,17 +407,34 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 					upnpSummary = pm.Res.Note
 				}
 			}
+		} else {
+			probeErr = lErr
+			r.logger.Warn("UPnP probe socket bind failed on ICE port", "port", icePort, "err", lErr)
 		}
 		dm, dmErr := peer.NewDualStackUDPMux(icePort, cfg, nil, r.logger)
 		if dmErr != nil {
-			r.logger.Warn("dual-stack ICE UDPMux failed; falling back to ephemeral ports", "port", icePort, "err", dmErr)
+			if probeErr != nil {
+				muxStatus.Error = fmt.Sprintf("%v (probe: %v)", dmErr, probeErr)
+			} else {
+				muxStatus.Error = dmErr.Error()
+			}
+			r.logger.Warn("dual-stack ICE UDPMux failed; falling back to ephemeral ports", "port", icePort, "err", muxStatus.Error)
 		} else {
 			dualMux = dm
 			udpMux = dm.Mux
 			defer dualMux.Close()
+			muxStatus.Active = true
+			muxStatus.IPv4Sockets = len(dm.IPv4Conns)
+			muxStatus.IPv6Sockets = len(dm.IPv6Conns)
+			muxStatus.PartialBindErrors = dm.PartialBindErrors
+			if len(dm.PartialBindErrors) > 0 {
+				r.logger.Warn("dual-stack ICE UDPMux partial bind warnings", "port", icePort, "errors", dm.PartialBindErrors)
+			}
 			r.logger.Info("dual-stack ICE UDPMux ready", "port", icePort, "ipv4Sockets", len(dm.IPv4Conns), "ipv6Sockets", len(dm.IPv6Conns))
 		}
 	}
+	r.udpMuxStat.Store(&muxStatus)
+	ctrlSrv.SetUDPMuxStatus(muxStatus)
 
 	var allowedIPs map[string]bool
 	mappedExtPort := icePort
@@ -682,6 +716,9 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 						OnBitrateEstimate: func(bps int) {
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "set_bwe", BitrateBPS: bps})
 						},
+						OnTWCCFeedback: func(total uint64) {
+							r.sendAgentControl(ipc.ControlPayload{Cmd: "set_bwe", TWCCCount: total})
+						},
 						OnLatencyMarker: func(ts uint32) {
 							r.sendAgentControl(ipc.ControlPayload{Cmd: "latency_marker", MarkerTS: ts})
 						},
@@ -756,6 +793,12 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							diag["stunServers"] = cfg.Network.STUNServers
 							hasSrflx, _ := diag["hasSrflx"].(bool)
 							diag["udpBlocked"] = !hasSrflx
+							diag["udpMuxActive"] = muxStatus.Active
+							diag["udpMuxPort"] = muxStatus.Port
+							diag["ephemeralFallback"] = !muxStatus.Active
+							if muxStatus.Error != "" {
+								diag["udpMuxError"] = muxStatus.Error
+							}
 							r.logger.Warn("ICE failed; sending host diagnostics to controller", "session", sid, "diag", diag)
 							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
 								"type":      "host_ice_diag",

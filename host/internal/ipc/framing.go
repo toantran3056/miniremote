@@ -56,6 +56,7 @@ type ControlPayload struct {
 	Active     bool   `json:"active,omitempty"`
 	Preset     string `json:"preset,omitempty"`
 	BitrateBPS int    `json:"bitrate_bps,omitempty"`
+	TWCCCount  uint64 `json:"twcc_count,omitempty"`
 	MarkerTS   uint32 `json:"marker_ts,omitempty"`
 	Text       string `json:"text,omitempty"`
 	OK         bool   `json:"ok,omitempty"`

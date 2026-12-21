@@ -84,21 +84,25 @@ func ComputeSampleDuration(prevCap, curCap time.Time, targetFPS int) time.Durati
 
 // HostPipelineStats is sent to Controller every second over the ctl DataChannel.
 type HostPipelineStats struct {
-	CapMs     float64 `json:"capMs"`
-	ConvMs    float64 `json:"convMs"`
-	EncMs     float64 `json:"encMs"`
-	WriteMs   float64 `json:"writeMs"`
-	AvgBytes  int     `json:"avgBytes"`
-	CapFPS    int     `json:"capFps"`
-	EncFPS    int     `json:"encFps"`
-	Dropped   int     `json:"dropped"`
-	Backend   string  `json:"backend"`
-	Encoder   string  `json:"encoder"`
-	EncReason string  `json:"encReason,omitempty"`
-	Width          int     `json:"width"`
-	Height         int     `json:"height"`
-	Desktop        string  `json:"desktop,omitempty"`
-	EstBitrateKbps int     `json:"estKbps,omitempty"`
+	CapMs              float64 `json:"capMs"`
+	ConvMs             float64 `json:"convMs"`
+	EncMs              float64 `json:"encMs"`
+	WriteMs            float64 `json:"writeMs"`
+	AvgBytes           int     `json:"avgBytes"`
+	CapFPS             int     `json:"capFps"`
+	EncFPS             int     `json:"encFps"`
+	Dropped            int     `json:"dropped"`
+	Backend            string  `json:"backend"`
+	Encoder            string  `json:"encoder"`
+	EncReason          string  `json:"encReason,omitempty"`
+	Width              int     `json:"width"`
+	Height             int     `json:"height"`
+	Desktop            string  `json:"desktop,omitempty"`
+	EstBitrateKbps     int     `json:"estKbps,omitempty"`
+	AppliedBitrateKbps int     `json:"appliedKbps,omitempty"`
+	Preset             string  `json:"preset,omitempty"`
+	LadderIdx          int     `json:"ladderIdx"`
+	CapTargetFPS       int     `json:"capTargetFps,omitempty"`
 }
 
 // VideoStreamer runs capture and encode on 2 separate goroutines connected by a
@@ -116,15 +120,21 @@ type VideoStreamer struct {
 	logger          *slog.Logger
 
 	// Control state
-	ctrlMu        sync.Mutex
-	preset        VideoPreset
-	userQuality   string // "auto", "ultra", "fast", "balanced", "sharp"
-	presetChanged bool
-	forceKey      bool
-	markerActive  bool
-	markerTS      uint32
-	capTargetFPS  atomic.Int32
-	estBitrateBPS atomic.Int64 // TWCC+GCC estimated bandwidth (bps); 0 = not yet reported
+	ctrlMu            sync.Mutex
+	preset            VideoPreset
+	userQuality       string // "auto", "ultra", "fast", "balanced", "sharp"
+	baseLadderIdx     int
+	presetChanged     bool
+	forceKey          bool
+	markerActive      bool
+	markerTS          uint32
+	capTargetFPS      atomic.Int32
+	estBitrateBPS     atomic.Int64 // TWCC+GCC estimated bandwidth (bps); 0 = not yet reported
+	twccTotal         atomic.Uint64
+	curLadderIdx      atomic.Int32
+	curAppliedBitrate atomic.Int64
+	statsInterval     time.Duration
+	encoderFactory    func(encode.Config, encode.EncoderChoice) (encode.Encoder, encode.EncoderChoice, error)
 
 	// Single-slot latest-frame-wins handoff between capture and encode
 	slotMu         sync.Mutex
@@ -177,10 +187,15 @@ func NewVideoStreamer(
 		logger:          logger,
 		preset:          preset,
 		userQuality:     "fast",
+		baseLadderIdx:   2,
 		forceKey:        true,
 		wakeCh:          make(chan struct{}, 1),
+		statsInterval:   time.Second,
+		encoderFactory:  encode.NewBestEncoderWithCache,
 	}
 	vs.capTargetFPS.Store(int32(preset.FPS))
+	vs.curLadderIdx.Store(2)
+	vs.curAppliedBitrate.Store(int64(preset.BitrateBPS))
 	return vs, nil
 }
 
@@ -230,40 +245,56 @@ func (vs *VideoStreamer) Stop() {
 	}
 }
 
-func (vs *VideoStreamer) applyPresetLocked() {
-	var want VideoPreset
-	switch vs.userQuality {
+func parseQualityMode(mode string) (userQuality string, want VideoPreset, baseIdx int) {
+	switch mode {
 	case "ultra":
-		want = PresetUltra540p60
+		return "ultra", PresetUltra540p60, 3
 	case "fast", "smooth":
-		want = PresetFast720p60
+		return "fast", PresetFast720p60, 2
 	case "balanced":
-		want = PresetBalanced900p
+		return "balanced", PresetBalanced900p, 1
 	case "sharp":
-		want = PresetSharp1080p
+		return "sharp", PresetSharp1080p, 0
+	case "auto", "auto:sharp":
+		return "auto", PresetSharp1080p, 0
+	case "auto:balanced":
+		return "auto", PresetBalanced900p, 1
+	case "auto:fast", "auto:smooth":
+		return "auto", PresetFast720p60, 2
+	case "auto:ultra":
+		return "auto", PresetUltra540p60, 3
 	default:
-		want = PresetFast720p60
+		return "fast", PresetFast720p60, 2
 	}
-	if vs.preset.Name != want.Name {
+}
+
+func (vs *VideoStreamer) applyPresetLocked(rawMode string) {
+	uq, want, baseIdx := parseQualityMode(rawMode)
+	prevQuality := vs.userQuality
+	vs.userQuality = uq
+	vs.baseLadderIdx = baseIdx
+	if vs.preset.Name != want.Name || prevQuality != uq {
 		vs.preset = want
 		vs.presetChanged = true
 		vs.forceKey = true
 		vs.capTargetFPS.Store(int32(want.FPS))
-		vs.logger.Info("switching video preset", "mode", vs.userQuality, "preset", want.Name, "maxW", want.MaxW, "fps", want.FPS, "bitrate", want.BitrateBPS)
+		if uq != "auto" {
+			vs.curLadderIdx.Store(int32(baseIdx))
+		}
+		vs.logger.Info("switching video preset", "mode", uq, "preset", want.Name, "maxW", want.MaxW, "fps", want.FPS, "bitrate", want.BitrateBPS)
 	}
 }
 
-// SetQualityPreset switches the target quality mode ("ultra", "fast", "balanced", "sharp", "auto").
+// SetQualityPreset switches the target quality mode ("ultra", "fast", "balanced", "sharp", "auto", or "auto:<ceiling>").
 func (vs *VideoStreamer) SetQualityPreset(mode string) {
-	switch mode {
-	case "ultra", "fast", "balanced", "sharp", "auto", "smooth":
-	default:
-		mode = "fast"
-	}
 	vs.ctrlMu.Lock()
-	vs.userQuality = mode
-	vs.applyPresetLocked()
+	vs.applyPresetLocked(mode)
 	vs.ctrlMu.Unlock()
+}
+
+// SetTWCCCount records the cumulative number of RTCP TWCC feedback packets received by the session.
+func (vs *VideoStreamer) SetTWCCCount(total uint64) {
+	vs.twccTotal.Store(total)
 }
 
 func (vs *VideoStreamer) ForceKeyframe() {
@@ -490,32 +521,217 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 	}
 }
 
+type adaptState struct {
+	appliedBitrate int
+	lowBweSec      int
+	highBweSec     int
+	lastBitrateSet time.Time
+	ladderIdx      int
+	overBudgetS    int
+	underBudgetS   int
+	tickCount      int
+	lastLoggedTWCC uint64
+}
+
+func clampAutoTargetBitrate(estBps, maxBitrateBPS int) int {
+	targetBps := int(float64(estBps) * 0.85)
+	if targetBps > maxBitrateBPS {
+		targetBps = maxBitrateBPS
+	}
+	if targetBps < 300_000 {
+		targetBps = 300_000
+	}
+	return targetBps
+}
+
+func (vs *VideoStreamer) stepAdaptation(st *adaptState, enc encode.Encoder, avgConv, avgEnc float64, encC, drops int, now time.Time) (preset VideoPreset, userQuality string, estBps int) {
+	vs.ctrlMu.Lock()
+	preset = vs.preset
+	userQuality = vs.userQuality
+	baseIdx := vs.baseLadderIdx
+	vs.ctrlMu.Unlock()
+
+	isAuto := userQuality == "auto"
+	estBps = int(vs.estBitrateBPS.Load())
+
+	if !isAuto {
+		// Manual preset: resolution, FPS, and bitrate stay strictly fixed to the chosen preset.
+		// If the encoder falls behind, latest-frame-wins naturally drops unconsumed frames without changing resolution.
+		st.ladderIdx = baseIdx
+		st.overBudgetS = 0
+		st.underBudgetS = 0
+		st.lowBweSec = 0
+		st.highBweSec = 0
+		vs.capTargetFPS.Store(int32(preset.FPS))
+		if st.appliedBitrate != preset.BitrateBPS {
+			if enc != nil {
+				if err := enc.SetBitrate(preset.BitrateBPS); err == nil {
+					st.appliedBitrate = preset.BitrateBPS
+					st.lastBitrateSet = now
+				}
+			} else {
+				st.appliedBitrate = preset.BitrateBPS
+				st.lastBitrateSet = now
+			}
+		}
+	} else {
+		if st.ladderIdx < baseIdx {
+			st.ladderIdx = baseIdx
+		}
+		if st.ladderIdx >= len(resLadder) {
+			st.ladderIdx = len(resLadder) - 1
+		}
+
+		targetBps := preset.BitrateBPS
+		if estBps > 0 {
+			targetBps = clampAutoTargetBitrate(estBps, preset.BitrateBPS)
+		}
+
+		// 1. Adaptive resolution & capture FPS throttling when encoder cannot keep up
+		budgetMs := 1000.0 / float64(preset.FPS)
+		if encC >= 3 {
+			if avgEnc+avgConv > budgetMs || drops >= 3 {
+				st.overBudgetS++
+				st.underBudgetS = 0
+				if st.overBudgetS >= 2 {
+					st.overBudgetS = 0
+					if st.ladderIdx < len(resLadder)-1 {
+						st.ladderIdx++
+						vs.logger.Info("auto-stepping down resolution due to encode load",
+							"encMs", avgEnc, "convMs", avgConv, "drops", drops, "target", resLadder[st.ladderIdx])
+					} else {
+						cur := int(vs.capTargetFPS.Load())
+						if cur > 15 {
+							vs.capTargetFPS.Store(int32(cur - 5))
+						}
+					}
+				}
+			} else if avgEnc+avgConv < budgetMs*0.55 && drops == 0 && (estBps == 0 || targetBps > 1_200_000) {
+				st.underBudgetS++
+				st.overBudgetS = 0
+				if st.underBudgetS >= 3 {
+					st.underBudgetS = 0
+					if int(vs.capTargetFPS.Load()) < preset.FPS {
+						vs.capTargetFPS.Store(int32(preset.FPS))
+					} else if st.ladderIdx > baseIdx {
+						st.ladderIdx--
+						vs.logger.Info("auto-stepping up resolution (encode headroom available)",
+							"encMs", avgEnc, "target", resLadder[st.ladderIdx])
+					}
+				}
+			} else {
+				st.overBudgetS = 0
+				st.underBudgetS = 0
+			}
+		}
+
+		// 2. Adaptive bitrate (TWCC+GCC) + FPS + resolution degradation/recovery ladder (Auto mode only)
+		if estBps > 0 {
+			diff := targetBps - st.appliedBitrate
+			if diff < 0 {
+				diff = -diff
+			}
+			cooldown := 500 * time.Millisecond
+			if vs.statsInterval > 0 && vs.statsInterval/2 < cooldown {
+				cooldown = vs.statsInterval / 2
+			}
+			if st.appliedBitrate == 0 || (now.Sub(st.lastBitrateSet) >= cooldown && diff*10 >= st.appliedBitrate) {
+				if enc != nil {
+					if err := enc.SetBitrate(targetBps); err == nil {
+						st.appliedBitrate = targetBps
+						st.lastBitrateSet = now
+					}
+				} else {
+					st.appliedBitrate = targetBps
+					st.lastBitrateSet = now
+				}
+			}
+			if targetBps < 700_000 {
+				st.lowBweSec++
+				st.highBweSec = 0
+				if st.lowBweSec >= 2 {
+					cur := int(vs.capTargetFPS.Load())
+					if cur > 15 {
+						nextFPS := cur / 2
+						if nextFPS < 15 {
+							nextFPS = 15
+						}
+						vs.capTargetFPS.Store(int32(nextFPS))
+					}
+					if targetBps < 450_000 && st.ladderIdx < len(resLadder)-1 {
+						st.ladderIdx++
+					}
+				}
+			} else if targetBps > 1_200_000 {
+				st.highBweSec++
+				st.lowBweSec = 0
+				stepTicks := 2
+				if targetBps >= preset.BitrateBPS*3/4 {
+					stepTicks = 1
+				}
+				if st.highBweSec >= stepTicks {
+					st.highBweSec = 0
+					if int(vs.capTargetFPS.Load()) < preset.FPS {
+						vs.capTargetFPS.Store(int32(preset.FPS))
+					}
+					if st.ladderIdx > baseIdx {
+						st.ladderIdx--
+					}
+				}
+			} else {
+				st.lowBweSec = 0
+				st.highBweSec = 0
+			}
+		}
+	}
+
+	vs.curLadderIdx.Store(int32(st.ladderIdx))
+	vs.curAppliedBitrate.Store(int64(st.appliedBitrate))
+
+	st.tickCount++
+	if st.tickCount%5 == 0 {
+		curTWCC := vs.twccTotal.Load()
+		twccDelta := curTWCC - st.lastLoggedTWCC
+		st.lastLoggedTWCC = curTWCC
+		vs.logger.Info("video streamer 5s stats",
+			"estBps", estBps,
+			"appliedBitrate", st.appliedBitrate,
+			"preset", userQuality+":"+preset.Name,
+			"ladderIdx", st.ladderIdx,
+			"capTargetFPS", int(vs.capTargetFPS.Load()),
+			"twccFeedbacks", twccDelta,
+		)
+	}
+	return preset, userQuality, estBps
+}
+
 func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 	var (
-		enc             encode.Encoder
-		encName         = "none"
-		encW, encH      int
-		pool            encode.I420Pool
-		appliedBitrate  int
-		lowBweSec       int
-		highBweSec      int
-		lastBitrateSet  time.Time
+		enc         encode.Encoder
+		encName     = "none"
+		encW, encH  int
+		pool        encode.I420Pool
 		workBGRA    []byte
 		ptsBase     = time.Now()
 		prevCapTime time.Time
-
-		// Resolution adaptation state (0=1080p, 1=900p, 2=720p)
-		ladderIdx    = 0
-		overBudgetS  = 0
-		underBudgetS = 0
+		adapt       adaptState
 	)
+	vs.ctrlMu.Lock()
+	adapt.ladderIdx = vs.baseLadderIdx
+	adapt.appliedBitrate = vs.preset.BitrateBPS
+	vs.ctrlMu.Unlock()
+
 	defer func() {
 		if enc != nil {
 			_ = enc.Close()
 		}
 	}()
 
-	statsTicker := time.NewTicker(time.Second)
+	interval := vs.statsInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	statsTicker := time.NewTicker(interval)
 	defer statsTicker.Stop()
 
 	for {
@@ -523,7 +739,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 
-		case <-statsTicker.C:
+		case now := <-statsTicker.C:
 			vs.statMu.Lock()
 			capBackend := vs.capBackend
 			deskName := vs.desktopName
@@ -553,120 +769,29 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 				avgBytes = int(bSum / int64(encC))
 			}
 
-			// Adaptive resolution & capture FPS throttling when encoder cannot keep up
-			vs.ctrlMu.Lock()
-			preset := vs.preset
-			vs.ctrlMu.Unlock()
-			budgetMs := 1000.0 / float64(preset.FPS)
-
-			if encC >= 3 {
-				if avgEnc+avgConv > budgetMs || drops >= 3 {
-					overBudgetS++
-					underBudgetS = 0
-					if overBudgetS >= 2 {
-						overBudgetS = 0
-						if ladderIdx < len(resLadder)-1 {
-							ladderIdx++
-							vs.logger.Info("auto-stepping down resolution due to encode load",
-								"encMs", avgEnc, "convMs", avgConv, "drops", drops, "target", resLadder[ladderIdx])
-						} else {
-							// Already at 720p: throttle capture FPS so latency never builds up
-							cur := int(vs.capTargetFPS.Load())
-							if cur > 15 {
-								vs.capTargetFPS.Store(int32(cur - 5))
-							}
-						}
-					}
-				} else if avgEnc+avgConv < budgetMs*0.55 && drops == 0 {
-					underBudgetS++
-					overBudgetS = 0
-					if underBudgetS >= 5 {
-						underBudgetS = 0
-						if int(vs.capTargetFPS.Load()) < preset.FPS {
-							vs.capTargetFPS.Store(int32(preset.FPS))
-						} else if ladderIdx > 0 {
-							ladderIdx--
-							vs.logger.Info("auto-stepping up resolution (encode headroom available)",
-								"encMs", avgEnc, "target", resLadder[ladderIdx])
-						}
-					}
-				} else {
-					overBudgetS = 0
-					underBudgetS = 0
-				}
-			}
-
-			// Adaptive bitrate (TWCC+GCC) + FPS + resolution degradation ladder:
-			// Preset is the ceiling; when network degrades -> reduce bitrate first, then FPS, then resolution.
-			estBps := int(vs.estBitrateBPS.Load())
-			if enc != nil && estBps > 0 {
-				targetBps := int(float64(estBps) * 0.85)
-				if targetBps > preset.BitrateBPS {
-					targetBps = preset.BitrateBPS
-				}
-				if targetBps < 300_000 {
-					targetBps = 300_000
-				}
-				diff := targetBps - appliedBitrate
-				if diff < 0 {
-					diff = -diff
-				}
-				if appliedBitrate == 0 || (time.Since(lastBitrateSet) >= 500*time.Millisecond && diff*10 >= appliedBitrate) {
-					if err := enc.SetBitrate(targetBps); err == nil {
-						appliedBitrate = targetBps
-						lastBitrateSet = time.Now()
-					}
-				}
-				if targetBps < 700_000 {
-					lowBweSec++
-					highBweSec = 0
-					if lowBweSec >= 2 {
-						cur := int(vs.capTargetFPS.Load())
-						if cur > 15 {
-							nextFPS := cur / 2
-							if nextFPS < 15 {
-								nextFPS = 15
-							}
-							vs.capTargetFPS.Store(int32(nextFPS))
-						} else if targetBps < 450_000 && lowBweSec >= 3 && ladderIdx < len(resLadder)-1 {
-							ladderIdx++
-							lowBweSec = 0
-						}
-					}
-				} else if targetBps > 1_200_000 {
-					highBweSec++
-					lowBweSec = 0
-					if highBweSec >= 4 {
-						highBweSec = 0
-						if int(vs.capTargetFPS.Load()) < preset.FPS {
-							vs.capTargetFPS.Store(int32(preset.FPS))
-						} else if ladderIdx > 0 {
-							ladderIdx--
-						}
-					}
-				} else {
-					lowBweSec = 0
-					highBweSec = 0
-				}
-			}
+			preset, userQuality, estBps := vs.stepAdaptation(&adapt, enc, avgConv, avgEnc, encC, drops, now)
 
 			if vs.onStats != nil {
 				vs.onStats(HostPipelineStats{
-					CapMs:          round1(avgCap),
-					ConvMs:         round1(avgConv),
-					EncMs:          round1(avgEnc),
-					WriteMs:        round1(avgWrite),
-					AvgBytes:       avgBytes,
-					CapFPS:         capC,
-					EncFPS:         encC,
-					Dropped:        drops,
-					Backend:        capBackend,
-					Encoder:        encName,
-					EncReason:      vs.encChoice.Reason,
-					Width:          encW,
-					Height:         encH,
-					Desktop:        deskName,
-					EstBitrateKbps: estBps / 1000,
+					CapMs:              round1(avgCap),
+					ConvMs:             round1(avgConv),
+					EncMs:              round1(avgEnc),
+					WriteMs:            round1(avgWrite),
+					AvgBytes:           avgBytes,
+					CapFPS:             capC,
+					EncFPS:             encC,
+					Dropped:            drops,
+					Backend:            capBackend,
+					Encoder:            encName,
+					EncReason:          vs.encChoice.Reason,
+					Width:              encW,
+					Height:             encH,
+					Desktop:            deskName,
+					EstBitrateKbps:     estBps / 1000,
+					AppliedBitrateKbps: adapt.appliedBitrate / 1000,
+					Preset:             userQuality + ":" + preset.Name,
+					LadderIdx:          adapt.ladderIdx,
+					CapTargetFPS:       int(vs.capTargetFPS.Load()),
 				})
 			}
 
@@ -688,26 +813,48 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 
 			vs.ctrlMu.Lock()
 			preset := vs.preset
+			userQuality := vs.userQuality
+			baseIdx := vs.baseLadderIdx
 			reconfig := vs.presetChanged
 			vs.presetChanged = false
 			markerOn := vs.markerActive
 			markerTS := vs.markerTS
 			vs.ctrlMu.Unlock()
 
-			maxW := min(preset.MaxW, resLadder[ladderIdx][0])
-			maxH := min(preset.MaxH, resLadder[ladderIdx][1])
+			if userQuality != "auto" {
+				adapt.ladderIdx = baseIdx
+			} else if adapt.ladderIdx < baseIdx {
+				adapt.ladderIdx = baseIdx
+			}
+			if adapt.ladderIdx >= len(resLadder) {
+				adapt.ladderIdx = len(resLadder) - 1
+			}
+			vs.curLadderIdx.Store(int32(adapt.ladderIdx))
+
+			maxW := min(preset.MaxW, resLadder[adapt.ladderIdx][0])
+			maxH := min(preset.MaxH, resLadder[adapt.ladderIdx][1])
 			dstW, dstH := encode.TargetSize(srcW, srcH, maxW, maxH)
 
 			if enc == nil || encW != dstW || encH != dstH || reconfig {
+				initBps := preset.BitrateBPS
+				if userQuality == "auto" {
+					if eb := int(vs.estBitrateBPS.Load()); eb > 0 {
+						initBps = clampAutoTargetBitrate(eb, preset.BitrateBPS)
+					}
+				}
 				if enc != nil {
 					_ = enc.Close()
 					enc = nil
 				}
-				newEnc, choice, err := encode.NewBestEncoderWithCache(encode.Config{
+				factory := vs.encoderFactory
+				if factory == nil {
+					factory = encode.NewBestEncoderWithCache
+				}
+				newEnc, choice, err := factory(encode.Config{
 					Width:      dstW,
 					Height:     dstH,
 					FPS:        preset.FPS,
-					BitrateBPS: preset.BitrateBPS,
+					BitrateBPS: initBps,
 				}, vs.encChoice)
 				if err != nil {
 					vs.logger.Error("video encoder init failed", "err", err)
@@ -725,8 +872,11 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 				enc = newEnc
 				encName = enc.Name()
 				encW, encH = dstW, dstH
+				adapt.appliedBitrate = initBps
+				adapt.lastBitrateSet = time.Now()
+				vs.curAppliedBitrate.Store(int64(initBps))
 				vs.logger.Info("video encoder ready", "encoder", encName, "reason", vs.encChoice.Reason,
-					"src", [2]int{srcW, srcH}, "dst", [2]int{dstW, dstH}, "fps", preset.FPS, "bitrate", preset.BitrateBPS)
+					"mode", userQuality, "src", [2]int{srcW, srcH}, "dst", [2]int{dstW, dstH}, "fps", preset.FPS, "bitrate", initBps)
 			}
 
 			if forceKey {

@@ -125,8 +125,10 @@ export async function collectIceDiagnostics(
         const dDelay = jbDelay - prevVideo.jitterBufferDelayTotal;
         const dCount = jbEmitted - prevVideo.jitterBufferEmittedTotal;
         jitterBufferMs = Number(((dDelay / dCount) * 1000).toFixed(1));
-      } else if (jbEmitted > 0) {
+      } else if (!prevVideo && jbEmitted > 0) {
         jitterBufferMs = Number(((jbDelay / jbEmitted) * 1000).toFixed(1));
+      } else if (prevVideo) {
+        jitterBufferMs = prevVideo.jitterBufferMs;
       }
       video = {
         fps: Number(stat.framesPerSecond ?? 0),

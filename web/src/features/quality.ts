@@ -75,6 +75,36 @@ export function resolveEffectiveQuality(
 export function buildQualityCommand(
   preset: QualityPreset,
   screenWidth?: number,
-): { t: 'quality'; preset: Exclude<QualityPreset, 'auto'> } {
-  return { t: 'quality', preset: resolveEffectiveQuality(preset, screenWidth) };
+): { t: 'quality'; preset: QualityPreset; ceiling?: Exclude<QualityPreset, 'auto'> } {
+  if (preset === 'auto') {
+    return { t: 'quality', preset: 'auto', ceiling: resolveEffectiveQuality('auto', screenWidth) };
+  }
+  return { t: 'quality', preset };
+}
+
+const MANUAL_OVERLAY_DESC: Record<Exclude<QualityPreset, 'auto'>, string> = {
+  ultra: '540p60 · 1.2 Mbps',
+  fast: '720p60 · 2 Mbps',
+  balanced: '900p45 · 3 Mbps',
+  sharp: '1080p30 · 4 Mbps',
+};
+
+const PRESET_HEIGHT_MAP: Record<Exclude<QualityPreset, 'auto'>, number> = {
+  ultra: 540,
+  fast: 720,
+  balanced: 900,
+  sharp: 1080,
+};
+
+export function formatQualityOverlayLabel(
+  preset: QualityPreset,
+  activeHeight: number | undefined,
+  lang: 'vi' | 'en' = 'vi',
+): string {
+  if (preset !== 'auto') {
+    const spec = MANUAL_OVERLAY_DESC[preset];
+    return lang === 'en' ? `Manual: ${spec}` : `Thủ công: ${spec}`;
+  }
+  const h = activeHeight && activeHeight > 0 ? activeHeight : PRESET_HEIGHT_MAP[resolveEffectiveQuality('auto')];
+  return lang === 'en' ? `Auto: currently ${h}p` : `Tự động: đang ở ${h}p`;
 }

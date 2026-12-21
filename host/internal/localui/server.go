@@ -24,6 +24,7 @@ type Backend struct {
 	HostID         func() string
 	Version        func() string
 	OpenH264Status func() string
+	UDPMuxStatus   func() any
 	UpdateStatus   func() any
 	CheckUpdate    func() (any, error)
 	ActiveDevice   func() string
@@ -171,6 +172,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	if s.backend.OpenH264Status != nil {
 		resp["openh264"] = s.backend.OpenH264Status()
+	}
+	if s.backend.UDPMuxStatus != nil {
+		resp["udpMux"] = s.backend.UDPMuxStatus()
 	}
 	if s.backend.UpdateStatus != nil {
 		resp["update"] = s.backend.UpdateStatus()
@@ -443,6 +447,13 @@ async function refresh(){
   }
   const infoParts = [];
   if(st.openh264) infoParts.push('OpenH264: ' + st.openh264);
+  if(st.udpMux){
+    if(st.udpMux.active){
+      infoParts.push('UDP cố định: cổng ' + st.udpMux.port);
+    } else {
+      infoParts.push('⚠ UDP cố định cổng ' + (st.udpMux.port || '?') + ' lỗi (' + (st.udpMux.error || 'không rõ') + ') — dùng cổng ngẫu nhiên');
+    }
+  }
   if(st.update){
     const u = st.update;
     const lastChk = u.lastCheckUnix ? fmtTs(u.lastCheckUnix) : 'chưa kiểm tra';

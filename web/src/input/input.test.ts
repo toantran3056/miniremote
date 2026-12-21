@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { clientToVideoNorm, computeContainedBox } from './coords';
 import { TouchGestureController } from './touch';
+import { wheelEventToHostDelta } from './wheel';
 
 describe('Video coordinate mapping (letterbox + zoom/pan)', () => {
   it('computes contained box for portrait phone showing 16:9 video', () => {
@@ -186,5 +187,54 @@ describe('TouchGestureController state machine', () => {
     expect(Math.abs(lX - lY)).toBeLessThan(2);
     expect(Math.abs(pX - lX)).toBeLessThan(2);
     expect(Math.abs(pY - lY)).toBeLessThan(2);
+  });
+
+  it('wheelEventToHostDelta: converts DOM deltaY sign and normalizes deltaMode (pixel/line/page)', () => {
+    // Physical mouse wheel down -> DOM deltaY > 0 -> Host dy < 0 (Windows WHEEL_DELTA negative = scroll down)
+    expect(wheelEventToHostDelta({ deltaX: 0, deltaY: 100, deltaMode: 0 })).toEqual({ dx: 0, dy: -120 });
+    expect(wheelEventToHostDelta({ deltaX: 0, deltaY: -100, deltaMode: 0 })).toEqual({ dx: 0, dy: 120 });
+    // Horizontal scroll right -> positive dx
+    expect(wheelEventToHostDelta({ deltaX: 50, deltaY: 0, deltaMode: 0 })).toEqual({ dx: 60, dy: 0 });
+    // Line mode (3 lines = 120 WHEEL_DELTA)
+    expect(wheelEventToHostDelta({ deltaX: 0, deltaY: 3, deltaMode: 1 })).toEqual({ dx: 0, dy: -120 });
+    expect(wheelEventToHostDelta({ deltaX: 0, deltaY: -3, deltaMode: 1 })).toEqual({ dx: 0, dy: 120 });
+    // Page mode
+    expect(wheelEventToHostDelta({ deltaX: 0, deltaY: 1, deltaMode: 2 })).toEqual({ dx: 0, dy: -360 });
+  });
+
+  it('touch 2-finger drag uses shared wheel sign convention (swipe up -> scroll down < 0, drag down -> scroll up > 0)', () => {
+    const wheels: Array<[number, number]> = [];
+    const ctrl = new TouchGestureController(
+      {
+        onMove: () => {},
+        onButton: () => {},
+        onWheel: (dx, dy) => wheels.push([dx, dy]),
+        onZoomPan: () => {},
+      },
+      'trackpad',
+    );
+
+    // Swipe 2 fingers UP (y: 230 -> 200) -> natural scroll DOWN (Host dy < 0)
+    ctrl.onStart(
+      [
+        { id: 1, clientX: 100, clientY: 230 },
+        { id: 2, clientX: 150, clientY: 230 },
+      ],
+      stage,
+      1920,
+      1080,
+    );
+    ctrl.onMove(
+      [
+        { id: 1, clientX: 100, clientY: 200 },
+        { id: 2, clientX: 150, clientY: 200 },
+      ],
+      stage,
+      1920,
+      1080,
+    );
+    ctrl.onEnd([]);
+    expect(wheels.length).toBe(1);
+    expect(wheels[0][1]).toBe(-90);
   });
 });

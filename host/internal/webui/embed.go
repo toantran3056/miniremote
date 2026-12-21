@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,8 +27,10 @@ var embeddedFS embed.FS
 
 // Server serves the embedded Web Controller at http://127.0.0.1:<port>/app/ (loopback only).
 type Server struct {
-	addr string
-	srv  *http.Server
+	addr     string
+	srv      *http.Server
+	mu       sync.RWMutex
+	udpMuxSt any
 }
 
 // Start starts the loopback-only embedded Controller HTTP server.
@@ -57,18 +60,25 @@ func Start(port int, selfHostSignPub string, hostAPI http.Handler) (*Server, err
 		}
 		http.NotFound(w, r)
 	})
+	s := &Server{addr: addr}
 	mux.HandleFunc("/app/api/self-host", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(map[string]string{
+		resp := map[string]any{
 			"hostSignPub": selfHostSignPub,
-		})
+		}
+		s.mu.RLock()
+		st := s.udpMuxSt
+		s.mu.RUnlock()
+		if st != nil {
+			resp["udpMux"] = st
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 	if hostAPI != nil {
 		mux.Handle("/app/host/api/", http.StripPrefix("/app/host", hostAPI))
 	}
 	mux.Handle("/app/", fileSrv)
 
-	s := &Server{addr: addr}
 	s.srv = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Strict Host header check (prevents DNS rebinding)
@@ -97,6 +107,16 @@ func Start(port int, selfHostSignPub string, hostAPI http.Handler) (*Server, err
 
 func (s *Server) Addr() string { return s.addr }
 func (s *Server) URL() string  { return fmt.Sprintf("http://%s/app/", s.addr) }
+
+// SetUDPMuxStatus updates the live fixed-UDPMux status reported on /app/api/self-host.
+func (s *Server) SetUDPMuxStatus(st any) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.udpMuxSt = st
+	s.mu.Unlock()
+}
 
 func (s *Server) Close() {
 	if s == nil || s.srv == nil {

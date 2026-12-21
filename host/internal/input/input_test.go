@@ -105,3 +105,37 @@ func TestUnicodeSurrogatePairsAndReleaseAll(t *testing.T) {
 		}
 	}
 }
+
+func TestMouseWheelSignAndAccumulation(t *testing.T) {
+	inj := &mockInjector{
+		metrics: ScreenMetrics{PrimW: 1920, PrimH: 1080, VirtW: 1920, VirtH: 1080},
+	}
+	ctrl := NewController(inj)
+
+	// Negative dy -> scroll DOWN on Windows (mouseData = uint32(int32(-120)))
+	ctrl.MouseWheel(0, -120)
+	// Positive dy -> scroll UP on Windows (mouseData = 120)
+	ctrl.MouseWheel(0, 120)
+	// Positive dx -> horizontal scroll RIGHT
+	ctrl.MouseWheel(60, 0)
+	// Fractional accumulation: 0.4 + 0.4 + 0.4 -> emits 1 on 3rd call
+	ctrl.MouseWheel(0, 0.4)
+	ctrl.MouseWheel(0, 0.4)
+	ctrl.MouseWheel(0, 0.4)
+
+	if len(inj.events) != 4 {
+		t.Fatalf("expected 4 mouse wheel events, got %d: %+v", len(inj.events), inj.events)
+	}
+	if inj.events[0].flags != mouseEventWheel || int32(inj.events[0].data) != -120 {
+		t.Fatalf("expected scroll down (-120), got %+v (signed=%d)", inj.events[0], int32(inj.events[0].data))
+	}
+	if inj.events[1].flags != mouseEventWheel || int32(inj.events[1].data) != 120 {
+		t.Fatalf("expected scroll up (+120), got %+v (signed=%d)", inj.events[1], int32(inj.events[1].data))
+	}
+	if inj.events[2].flags != mouseEventHWheel || int32(inj.events[2].data) != 60 {
+		t.Fatalf("expected hwheel right (+60), got %+v", inj.events[2])
+	}
+	if inj.events[3].flags != mouseEventWheel || int32(inj.events[3].data) != 1 {
+		t.Fatalf("expected accumulated fractional wheel (+1), got %+v", inj.events[3])
+	}
+}

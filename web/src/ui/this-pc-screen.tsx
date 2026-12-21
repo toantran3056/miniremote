@@ -47,12 +47,22 @@ type UpdateStatus = {
   autoUpdate?: boolean;
 };
 
+type UDPMuxStatus = {
+  active: boolean;
+  port?: number;
+  error?: string;
+  ipv4Sockets?: number;
+  ipv6Sockets?: number;
+  partialBindErrors?: string[];
+};
+
 type HostStatus = {
   hostName: string;
   hostId: string;
   activeDevice: string;
   peers: Peer[] | null;
   version?: string;
+  udpMux?: UDPMuxStatus;
   update?: UpdateStatus;
   paused?: boolean;
 };
@@ -269,7 +279,35 @@ export function ThisPcScreen(props: { autoPair?: boolean }) {
               </button>
             )}
           </div>
+          {st.udpMux && (
+            <>
+              <div style={s.infoLabel}>Cổng P2P</div>
+              <div style={{ color: st.udpMux.active ? '#86efac' : '#fbbf24', fontSize: '0.84rem' }}>
+                {st.udpMux.active
+                  ? `UDP cố định ${st.udpMux.port ?? '?'} (IPv4: ${st.udpMux.ipv4Sockets ?? 0}, IPv6: ${st.udpMux.ipv6Sockets ?? 0})`
+                  : `⚠ Không mở được cổng UDP cố định ${st.udpMux.port ?? '?'} — đang dùng cổng ngẫu nhiên (${st.udpMux.error ?? 'lỗi không xác định'})`}
+              </div>
+            </>
+          )}
         </div>
+        {st.udpMux && !st.udpMux.active && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: '#451a03',
+              border: '1px solid #b45309',
+              color: '#fde68a',
+              fontSize: '0.82rem',
+              lineHeight: 1.45,
+            }}
+          >
+            <strong>Cảnh báo mạng:</strong> Cổng UDP cố định ({st.udpMux.port ?? '?'}) không khởi tạo được nên Host
+            đang dùng cổng ngẫu nhiên. Kết nối từ thiết bị Android/ngoài mạng có thể không ổn định. Lý do:{' '}
+            <code>{st.udpMux.error ?? 'không xác định'}</code>
+          </div>
+        )}
       </div>
 
       {/* Pair a new device */}

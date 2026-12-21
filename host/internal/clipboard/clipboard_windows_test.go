@@ -281,3 +281,69 @@ func TestClipboardWriteFromRemoteVietnamese(t *testing.T) {
 type errTest string
 
 func (e errTest) Error() string { return string(e) }
+
+func TestClipboardBinaryOnlyFormatSkipped(t *testing.T) {
+	saved := SnapshotAllFormats()
+	t.Cleanup(func() { _ = RestoreAllFormats(saved) })
+
+	fmtCAD := registerTestFormat(t, "AutoCAD.r24.BinaryOnlyTest")
+	cadBytes := []byte{0x41, 0x43, 0x31, 0x30, 0x33, 0x32, 0x00, 0xFF, 0xAA, 0x55}
+
+	var mu sync.Mutex
+	var forwarded []string
+	watcher := StartWatcher(func(txt string) {
+		mu.Lock()
+		forwarded = append(forwarded, txt)
+		mu.Unlock()
+	})
+	defer watcher.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		ownerHWND, cleanup := createTestOwnerWindow(t)
+		defer cleanup()
+
+		if !openClipboardWithRetry(ownerHWND) {
+			errCh <- errTest("OpenClipboard(ownerHWND) failed")
+			return
+		}
+		procEmptyClipboard.Call()
+		setGlobalFormat(t, fmtCAD, cadBytes)
+		procCloseClipboard.Call()
+
+		origOwner, _, _ := procGetClipboardOwner.Call()
+		time.Sleep(150 * time.Millisecond)
+		afterOwner, _, _ := procGetClipboardOwner.Call()
+		if afterOwner != origOwner {
+			errCh <- errTest("clipboard owner changed for binary-only format")
+			return
+		}
+		if HasUnicodeText() {
+			errCh <- errTest("expected HasUnicodeText() == false for binary-only clipboard")
+			return
+		}
+		t0 := time.Now()
+		txt, err := ReadText()
+		if err != nil || txt != "" {
+			errCh <- errTest("expected empty ReadText() with nil error for binary-only clipboard")
+			return
+		}
+		if time.Since(t0) > 5*time.Millisecond {
+			errCh <- errTest("ReadText() fast-path took longer than 5ms")
+			return
+		}
+		errCh <- nil
+	}()
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	n := len(forwarded)
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("expected 0 forwarded items for binary-only clipboard, got %d", n)
+	}
+}

@@ -13,6 +13,7 @@ func TestLocalUISecurityAndEndpoints(t *testing.T) {
 	srv, err := Start(Backend{
 		HostName:      func() string { return "TestPC" },
 		HostID:        func() string { return "123 456 789" },
+		UDPMuxStatus:  func() any { return map[string]any{"active": false, "port": 45678, "error": "port busy"} },
 		ActiveDevice:  func() string { return "" },
 		ListPeers:     func() []config.TrustedPeer { return nil },
 		RecentLogs:    func() []string { return nil },
@@ -82,5 +83,20 @@ func TestLocalUISecurityAndEndpoints(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || revokedPub != "peer-1" {
 		t.Fatalf("valid revoke: status=%d revoked=%q", resp.StatusCode, revokedPub)
+	}
+
+	// 6. Status endpoint exposes udpMux status when fixed UDPMux fails
+	req, _ = http.NewRequest("GET", "http://"+srv.Addr()+"/api/status", nil)
+	req.Header.Set("X-MR-Token", srv.Token())
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 4096)
+	n, _ := resp.Body.Read(buf)
+	body := string(buf[:n])
+	if !strings.Contains(body, `"udpMux"`) || !strings.Contains(body, "port busy") {
+		t.Fatalf("expected /api/status to include udpMux failure info, got: %s", body)
 	}
 }

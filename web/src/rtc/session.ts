@@ -2,7 +2,9 @@ import { bytesToUtf8, toBase64Url, utf8ToBytes } from '../crypto/encoding';
 import { decodePubKey32, type DeviceIdentity, topicFromPubB64 } from '../crypto/identity';
 import { markHostKeyRotated, type SavedHost } from '../crypto/store';
 import { signDetachedAsync } from '../crypto/webcrypto';
+import { buildQualityCommand, type QualityPreset } from '../features/quality';
 import { APP_VERSION } from '../features/version';
+import { JitterRecoveryTracker } from './jitter-recovery';
 import {
   DEFAULT_MQTT_BROKERS,
   DEFAULT_NOSTR_RELAYS,
@@ -44,6 +46,10 @@ export interface HostPipelineStats {
   height: number;
   desktop?: string;
   estKbps?: number;
+  appliedKbps?: number;
+  preset?: string;
+  ladderIdx?: number;
+  capTargetFps?: number;
 }
 
 export interface RemoteTrustedPeer {
@@ -146,6 +152,16 @@ export class RtcClient {
   private lastOfferSdp = '';
   private remoteDescSet = false;
   private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+  private localOfferPromise: Promise<void> | null = null;
+  private remoteUfrag: string | null = null;
+  private sdpBundledMid: string | null = null;
+  private addedRemoteCandKeys = new Set<string>();
+  private bestAttemptDiag: {
+    localCandidates: CandidateInfo[];
+    remoteCandidates: CandidateInfo[];
+    candidatePairs: CandidatePairRow[];
+    activePair: CandidatePairStats | null;
+  } | null = null;
 
   private tStart = 0;
   private tWelcome = 0;
@@ -161,7 +177,8 @@ export class RtcClient {
   private pingSeq = 0;
   private pingSentAt = new Map<number, number>();
   private videoReceiver: RTCRtpReceiver | null = null;
-  private highJbConsecutiveSec = 0;
+  private jbTracker = new JitterRecoveryTracker();
+  private lastJbEmitted = 0;
   private attemptSnapshots: Array<{
     attempt: number;
     reason: string;
@@ -347,8 +364,8 @@ export class RtcClient {
     this.sendCtl({ t: 'kf' });
   }
 
-  sendQuality(preset: 'auto' | 'ultra' | 'fast' | 'balanced' | 'sharp'): void {
-    this.sendCtl({ t: 'quality', preset });
+  sendQuality(preset: QualityPreset): void {
+    this.sendCtl(buildQualityCommand(preset));
   }
 
   requestInvite(): void {
@@ -493,9 +510,16 @@ export class RtcClient {
       this.statsTimer = null;
     }
     this.videoReceiver = null;
+    this.jbTracker.reset();
+    this.lastJbEmitted = 0;
     this.remoteDescSet = false;
     this.pendingRemoteCandidates = [];
     this.seenRemoteCands.clear();
+    this.addedRemoteCandKeys.clear();
+    this.remoteUfrag = null;
+    this.sdpBundledMid = null;
+    this.localOfferPromise = null;
+    this.bestAttemptDiag = null;
     if (this.ctlDC) {
       try {
         this.ctlDC.close();
@@ -585,13 +609,25 @@ export class RtcClient {
     if (this.pc) {
       try {
         const diag = await collectIceDiagnostics(this.pc);
-        this.state.candidatePair = diag.activePair;
-        this.state.localCandidates = diag.localCandidates;
-        this.state.remoteCandidates = diag.remoteCandidates;
-        this.state.candidatePairs = diag.candidatePairs;
+        const pruned = diag.remoteCandidates.length === 0 && (this.bestAttemptDiag?.remoteCandidates.length ?? 0) > 0;
+        this.state.candidatePair = diag.activePair ?? (pruned ? this.bestAttemptDiag!.activePair : null);
+        this.state.localCandidates =
+          diag.localCandidates.length > 0 ? diag.localCandidates : (this.bestAttemptDiag?.localCandidates ?? []);
+        this.state.remoteCandidates = pruned ? this.bestAttemptDiag!.remoteCandidates : diag.remoteCandidates;
+        this.state.candidatePairs = pruned ? this.bestAttemptDiag!.candidatePairs : diag.candidatePairs;
+        if (pruned) {
+          this.log(
+            `Lưu ý chẩn đoán: trình duyệt đã xoá remote/pair khỏi getStats khi ICE ${this.state.iceState}; giữ lại snapshot gần nhất lúc checking (${this.state.remoteCandidates.length} remote, ${this.state.candidatePairs.length} pairs).`,
+          );
+        }
       } catch {
         // ignore stats collection error on closing pc
       }
+    } else if (this.bestAttemptDiag) {
+      this.state.candidatePair = this.bestAttemptDiag.activePair;
+      this.state.localCandidates = this.bestAttemptDiag.localCandidates;
+      this.state.remoteCandidates = this.bestAttemptDiag.remoteCandidates;
+      this.state.candidatePairs = this.bestAttemptDiag.candidatePairs;
     }
     this.attemptSnapshots.push({
       attempt: this.attempt,
@@ -737,6 +773,10 @@ export class RtcClient {
     this.remoteDescSet = false;
     this.pendingRemoteCandidates = [];
     this.seenRemoteCands.clear();
+    this.addedRemoteCandKeys.clear();
+    this.remoteUfrag = null;
+    this.sdpBundledMid = null;
+    this.bestAttemptDiag = null;
 
     if (this.opts.wantVideo) {
       const tr = pc.addTransceiver('video', { direction: 'recvonly' });
@@ -773,10 +813,27 @@ export class RtcClient {
         this.applyLowLatencyJitterTarget();
       }
       this.emitState();
+      void this.pollStats();
       if (st === 'failed' && this.ctlDC?.readyState !== 'open') {
         this.handleAttemptFailure('ICE failed');
       }
     };
+
+    pc.onconnectionstatechange = () => {
+      const cst = pc.connectionState;
+      if (cst === 'failed' && this.answerReceived && this.ctlDC?.readyState !== 'open') {
+        void this.pollStats().finally(() => {
+          this.handleAttemptFailure('WebRTC connection failed');
+        });
+      }
+    };
+
+    // Poll getStats() during ICE checking as well so we preserve remote candidates and candidate pairs
+    // before Chromium prunes them on disconnected/failed transitions (~15s).
+    if (this.statsTimer) clearInterval(this.statsTimer);
+    this.statsTimer = setInterval(() => {
+      void this.pollStats();
+    }, 1000);
 
     const ctl = pc.createDataChannel('ctl', { ordered: true });
     this.ctlDC = ctl;
@@ -846,15 +903,23 @@ export class RtcClient {
       }
     };
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    this.lastOfferSdp = offer.sdp ?? '';
+    let resolveLocalOffer!: () => void;
+    this.localOfferPromise = new Promise<void>((r) => {
+      resolveLocalOffer = r;
+    });
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.lastOfferSdp = offer.sdp ?? '';
+    } finally {
+      resolveLocalOffer();
+    }
+    this.log('Đã gửi SDP offer.');
     await this.sendSignal({
       type: 'offer',
       sessionId: this.sessionId,
       sdp: this.lastOfferSdp,
     });
-    this.log('Đã gửi SDP offer.');
   }
 
   private async triggerIceRestart(): Promise<void> {
@@ -882,10 +947,26 @@ export class RtcClient {
       this.stop();
       return;
     }
+    if (this.localOfferPromise) {
+      await this.localOfferPromise;
+    }
+    if (!this.pc || this.stopped) return;
+    if (this.pc.signalingState !== 'have-local-offer') {
+      this.log(`Bỏ qua SDP answer vì signalingState=${this.pc.signalingState} (chưa ở trạng thái have-local-offer).`);
+      return;
+    }
     try {
+      const ufragMatch = sdp.match(/^a=ice-ufrag:([^\r\n]+)/m);
+      this.remoteUfrag = ufragMatch ? ufragMatch[1].trim() : null;
+      const bundleMatch = sdp.match(/^a=group:BUNDLE\s+(\S+)/m);
+      this.sdpBundledMid = bundleMatch ? bundleMatch[1].trim() : null;
+
       await this.pc.setRemoteDescription({ type: 'answer', sdp });
       this.remoteDescSet = true;
       const sdpCandLines = sdp.match(/^a=candidate:.*$/gm) ?? [];
+      for (const line of sdpCandLines) {
+        this.addedRemoteCandKeys.add(line.replace(/^a=/, '').trim());
+      }
       const sdpCandCount = sdpCandLines.length;
       const uniq = [...new Set(sdpCandLines.map((l) => summarizeCandidate(l)))];
       this.log(`Candidate của Host trong SDP: ${uniq.join(' | ') || '(không có)'}`);
@@ -893,13 +974,15 @@ export class RtcClient {
       let addedQueued = 0;
       for (const c of queued) {
         try {
-          await this.pc.addIceCandidate(c);
-          addedQueued++;
+          if (await this.applyRemoteCandidate(c)) {
+            addedQueued++;
+          }
         } catch (ce) {
           this.log(`Bỏ qua remote candidate lỗi: ${ce instanceof Error ? ce.message : String(ce)}`);
         }
       }
       this.log(`Đã áp dụng SDP answer (có ${sdpCandCount} candidate trong SDP, thêm ${addedQueued}/${queued.length} candidate chờ).`);
+      void this.pollStats();
     } catch (e) {
       this.log(`Áp dụng answer lỗi: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -907,9 +990,32 @@ export class RtcClient {
 
   private seenRemoteCands = new Set<string>();
 
+  private async applyRemoteCandidate(cand: RTCIceCandidateInit): Promise<boolean> {
+    if (!this.pc) return false;
+    const key = (cand.candidate ?? '').trim();
+    if (key !== '') {
+      if (this.addedRemoteCandKeys.has(key)) {
+        return false;
+      }
+      const candUfragMatch = key.match(/\bufrag\s+(\S+)/);
+      const candUfrag = cand.usernameFragment ?? candUfragMatch?.[1] ?? null;
+      if (this.remoteUfrag && candUfrag && candUfrag !== this.remoteUfrag) {
+        this.log(`Bỏ qua candidate lệch ufrag (${candUfrag} != ${this.remoteUfrag}): ${summarizeCandidate(key)}`);
+        return false;
+      }
+      this.addedRemoteCandKeys.add(key);
+    }
+    const normalized: RTCIceCandidateInit =
+      cand.sdpMid == null && cand.sdpMLineIndex == null && this.sdpBundledMid
+        ? { ...cand, sdpMid: this.sdpBundledMid }
+        : cand;
+    await this.pc.addIceCandidate(normalized);
+    return true;
+  }
+
   private async handleRemoteIce(cand: RTCIceCandidateInit): Promise<void> {
     if (!this.pc || !cand) return;
-    const key = cand.candidate ?? '';
+    const key = (cand.candidate ?? '').trim();
     const isNew = key !== '' && !this.seenRemoteCands.has(key);
     if (isNew) {
       this.seenRemoteCands.add(key);
@@ -920,7 +1026,7 @@ export class RtcClient {
       return;
     }
     try {
-      await this.pc.addIceCandidate(cand);
+      await this.applyRemoteCandidate(cand);
     } catch (e) {
       if (isNew) this.log(`Không thêm được candidate: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -928,7 +1034,6 @@ export class RtcClient {
 
   private startPingAndStats(): void {
     if (this.pingTimer) clearInterval(this.pingTimer);
-    if (this.statsTimer) clearInterval(this.statsTimer);
 
     this.pingTimer = setInterval(() => {
       if (this.ctlDC?.readyState !== 'open') return;
@@ -941,9 +1046,11 @@ export class RtcClient {
       this.ctlDC.send(JSON.stringify({ t: 'ping', id, ts: Date.now() }));
     }, 1000);
 
-    this.statsTimer = setInterval(() => {
-      void this.pollStats();
-    }, 1000);
+    if (!this.statsTimer) {
+      this.statsTimer = setInterval(() => {
+        void this.pollStats();
+      }, 1000);
+    }
     void this.pollStats();
   }
 
@@ -954,29 +1061,38 @@ export class RtcClient {
       if (typeof window !== 'undefined') {
         (window as unknown as Record<string, unknown>).__mrLastIceDiag = diag;
       }
-      this.state.localCandidates = diag.localCandidates;
-      this.state.remoteCandidates = diag.remoteCandidates;
-      this.state.candidatePairs = diag.candidatePairs;
+      if (diag.remoteCandidates.length > 0 || diag.candidatePairs.length > 0) {
+        this.bestAttemptDiag = {
+          localCandidates: [...diag.localCandidates],
+          remoteCandidates: [...diag.remoteCandidates],
+          candidatePairs: [...diag.candidatePairs],
+          activePair: diag.activePair,
+        };
+      }
+      const useFallback = diag.remoteCandidates.length === 0 && (this.bestAttemptDiag?.remoteCandidates.length ?? 0) > 0;
+      this.state.localCandidates =
+        diag.localCandidates.length > 0 ? diag.localCandidates : (this.bestAttemptDiag?.localCandidates ?? []);
+      this.state.remoteCandidates = useFallback ? this.bestAttemptDiag!.remoteCandidates : diag.remoteCandidates;
+      this.state.candidatePairs = useFallback ? this.bestAttemptDiag!.candidatePairs : diag.candidatePairs;
       if (diag.activePair) this.state.candidatePair = diag.activePair;
       if (diag.video) {
         this.state.videoStats = diag.video;
-        // Auto jitter-buffer recovery: if jitterBufferMs > 150ms for 2 consecutive seconds,
-        // re-apply jitterBufferTarget=0 + request keyframe; if persistent for 6s, ICE restart.
-        if (diag.video.jitterBufferMs !== null && diag.video.jitterBufferMs > 150) {
-          this.highJbConsecutiveSec++;
-          if (this.highJbConsecutiveSec === 2) {
-            this.state.jbRecoveries++;
-            this.applyLowLatencyJitterTarget();
-            this.requestKeyframe();
-            this.log(`Tự hồi phục Jitter Buffer (${diag.video.jitterBufferMs} ms): đặt lại target=0 + xin keyframe.`);
-          } else if (this.highJbConsecutiveSec >= 6) {
-            this.state.jbRecoveries++;
-            this.highJbConsecutiveSec = 0;
-            this.log(`Jitter Buffer cao kéo dài (${diag.video.jitterBufferMs} ms): làm mới phiên êm...`);
-            void this.triggerIceRestart();
-          }
-        } else {
-          this.highJbConsecutiveSec = 0;
+        const hasNewFrames = diag.video.jitterBufferEmittedTotal > this.lastJbEmitted;
+        this.lastJbEmitted = diag.video.jitterBufferEmittedTotal;
+        const action = this.jbTracker.step(diag.video.jitterBufferMs, hasNewFrames, Date.now());
+        if (action === 'reset_with_keyframe') {
+          this.state.jbRecoveries++;
+          this.applyLowLatencyJitterTarget();
+          this.requestKeyframe();
+          this.log(`Tự hồi phục Jitter Buffer (${diag.video.jitterBufferMs} ms): đặt lại target=0 + xin keyframe.`);
+        } else if (action === 'reset_only') {
+          this.state.jbRecoveries++;
+          this.applyLowLatencyJitterTarget();
+          this.log(`Tự hồi phục Jitter Buffer (${diag.video.jitterBufferMs} ms): đặt lại target=0.`);
+        } else if (action === 'ice_restart') {
+          this.state.jbRecoveries++;
+          this.log(`Jitter Buffer cao kéo dài (${diag.video.jitterBufferMs} ms): làm mới phiên êm...`);
+          void this.triggerIceRestart();
         }
       }
       const dtlsState = this.pc.sctp?.transport?.state;
@@ -1034,6 +1150,10 @@ export class RtcClient {
           height: Number(msg.height ?? 0),
           desktop: msg.desktop ? String(msg.desktop) : undefined,
           estKbps: msg.estKbps ? Number(msg.estKbps) : undefined,
+          appliedKbps: msg.appliedKbps ? Number(msg.appliedKbps) : undefined,
+          preset: msg.preset ? String(msg.preset) : undefined,
+          ladderIdx: typeof msg.ladderIdx === 'number' ? msg.ladderIdx : undefined,
+          capTargetFps: msg.capTargetFps ? Number(msg.capTargetFps) : undefined,
         };
         if (msg.desktop) {
           this.state.desktopName = String(msg.desktop);
