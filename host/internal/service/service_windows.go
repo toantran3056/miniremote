@@ -33,6 +33,7 @@ import (
 	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
 	"miniremote/host/internal/ipc"
+	"miniremote/host/internal/lnaprobe"
 	"miniremote/host/internal/localui"
 	"miniremote/host/internal/logrot"
 	"miniremote/host/internal/netmap"
@@ -359,6 +360,23 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		r.logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
 	}
 
+	// Start LAN-only LNA probe endpoint (GET/OPTIONS /lna-probe -> 204) on private LAN IPv4 / global IPv6.
+	// Never bound to 0.0.0.0 and never mapped via UPnP.
+	var lnaProbeURLs []string
+	lnaPort := cfg.EffectiveLNAProbePort()
+	if ps, pErr := lnaprobe.Start(lnaprobe.Options{
+		Port:            lnaPort,
+		IgnoreInterface: cfg.ShouldIgnoreInterface,
+		TempIPv6:        peer.TempIPv6Set(),
+		Logger:          r.logger,
+	}); pErr != nil {
+		r.logger.Warn("LAN lna-probe server failed to start", "port", lnaPort, "err", pErr)
+	} else {
+		defer ps.Close()
+		lnaProbeURLs = ps.URLs()
+		r.logger.Info("LAN lna-probe server listening", "port", ps.Port(), "endpoints", len(lnaProbeURLs))
+	}
+
 	// Sync dynamic ICE debug flag (<dataDir>/debug_ice.flag) without requiring service restart.
 	peer.SyncICEDebugFlagFile(r.dataDir)
 	go func() {
@@ -602,13 +620,17 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				r.sessMu.Lock()
 				if existing, exists := r.sessions[msg.SessionID]; exists && existing.PeerPub == d.Envelope.From {
 					r.sessMu.Unlock()
-					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+					welcome := map[string]any{
 						"type":        "welcome",
 						"sessionId":   msg.SessionID,
 						"iceServers":  iceServers,
 						"hostVersion": currentAppVersion,
 						"screen":      map[string]int{"w": 0, "h": 0},
-					})
+					}
+					if len(lnaProbeURLs) > 0 {
+						welcome["lnaProbeUrls"] = lnaProbeURLs
+					}
+					sendEncrypted(d.Envelope.From, peerBox, welcome)
 					return
 				}
 				r.sessMu.Unlock()
@@ -852,13 +874,17 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 				}
 				r.sessMu.Unlock()
 
-				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+				welcome := map[string]any{
 					"type":        "welcome",
 					"sessionId":   msg.SessionID,
 					"iceServers":  iceServers,
 					"hostVersion": currentAppVersion,
 					"screen":      map[string]int{"w": 0, "h": 0},
-				})
+				}
+				if len(lnaProbeURLs) > 0 {
+					welcome["lnaProbeUrls"] = lnaProbeURLs
+				}
+				sendEncrypted(d.Envelope.From, peerBox, welcome)
 
 			case "offer":
 				if !isTrusted || msg.SessionID == "" || msg.SDP == "" {

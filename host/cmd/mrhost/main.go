@@ -31,6 +31,7 @@ import (
 	"miniremote/host/internal/encode"
 	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
+	"miniremote/host/internal/lnaprobe"
 	"miniremote/host/internal/localui"
 	"miniremote/host/internal/netmap"
 	"miniremote/host/internal/peer"
@@ -1078,6 +1079,23 @@ func runConsole(args []string) {
 		}
 	}
 
+	var lnaProbeURLs []string
+	if !*signalOnly {
+		lnaPort := cfg.EffectiveLNAProbePort()
+		if ps, pErr := lnaprobe.Start(lnaprobe.Options{
+			Port:            lnaPort,
+			IgnoreInterface: cfg.ShouldIgnoreInterface,
+			TempIPv6:        peer.TempIPv6Set(),
+			Logger:          logger,
+		}); pErr != nil {
+			logger.Warn("LAN lna-probe server failed to start", "port", lnaPort, "err", pErr)
+		} else {
+			defer ps.Close()
+			lnaProbeURLs = ps.URLs()
+			logger.Info("LAN lna-probe server listening", "port", ps.Port(), "endpoints", len(lnaProbeURLs))
+		}
+	}
+
 	rtcAPI := peer.NewAPIWithConfig(peer.APIOptions{
 		Config:             cfg,
 		UDPMux:             udpMux,
@@ -1233,12 +1251,16 @@ func runConsole(args []string) {
 				sessMu.Lock()
 				if existing, exists := sessions[msg.SessionID]; exists && existing.PeerPub == d.Envelope.From {
 					sessMu.Unlock()
-					sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+					welcome := map[string]any{
 						"type":       "welcome",
 						"sessionId":  msg.SessionID,
 						"iceServers": iceServers,
 						"screen":     map[string]int{"w": 0, "h": 0},
-					})
+					}
+					if len(lnaProbeURLs) > 0 {
+						welcome["lnaProbeUrls"] = lnaProbeURLs
+					}
+					sendEncrypted(d.Envelope.From, peerBox, welcome)
 					logger.Debug("deduplicated hello -> resent welcome", "session", msg.SessionID)
 					return
 				}
@@ -1449,13 +1471,17 @@ func runConsole(args []string) {
 				sessions[msg.SessionID] = sess
 				sessMu.Unlock()
 
-				sendEncrypted(d.Envelope.From, peerBox, map[string]any{
+				welcome := map[string]any{
 					"type":        "welcome",
 					"sessionId":   msg.SessionID,
 					"iceServers":  iceServers,
 					"hostVersion": appVersion,
 					"screen":      map[string]int{"w": 0, "h": 0},
-				})
+				}
+				if len(lnaProbeURLs) > 0 {
+					welcome["lnaProbeUrls"] = lnaProbeURLs
+				}
+				sendEncrypted(d.Envelope.From, peerBox, welcome)
 				logger.Info("hello -> welcome sent", "session", msg.SessionID, "stunServers", len(iceServers))
 
 			case "offer":

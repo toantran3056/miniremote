@@ -334,3 +334,46 @@ Kết quả đo trực tiếp publish + echo (ephemeral event kind `25050` cho N
    - **Controller Windows không polling:** bỏ hẳn `setInterval` 1 giây; chỉ đọc clipboard 1 lần khi cửa sổ nhận lại `focus`/`visibilitychange` trong lúc `ctlState === 'open'` hoặc khi người dùng nhấn `Ctrl+V` trong màn điều khiển.
    - **`selftest clipboard`:** chỉ chạy khi người dùng tự gọi, in cảnh báo trước, sao lưu & khôi phục toàn bộ định dạng (`SnapshotAllFormats` / `RestoreAllFormats`).
    - **Khoá hồi quy tự động (`host/internal/clipboard/clipboard_windows_test.go`):** chạy bắt buộc trong `tools/check-ci.ps1` (kiểm tra bảo toàn 3 định dạng + `GetClipboardOwner` trong 5s, stress 1000/1000 `OpenClipboard`, và ghi tiếng Việt từ remote không vọng lại).
+
+---
+
+## 2026-12-21 — Điều tra Chromium Local Network Access (LNA) cho WebRTC & IPv6 `srflx` trên LAN (v1.3.2)
+
+### 1. Nghiên cứu tài liệu & hành vi Chromium LNA cho WebRTC
+- **Cờ tính năng & nguồn tham khảo:**
+  - Cờ tổng: `LocalNetworkAccessChecks` (`chrome://flags/#local-network-access-check`, thay thế cơ chế PNA cũ bằng permission prompt cho kết nối từ trang công khai tới mạng nội bộ / loopback).
+  - Cờ WebRTC: `LocalNetworkAccessChecksWebRTC` — Chrome Platform Status feature `5152728072060928` (*"Local Network Access Restrictions for WebRTC"*, `https://chromestatus.com/feature/5152728072060928`), tài liệu tổng quan Chrome LNA (`developer.chrome.com`).
+  - Tách quyền (`LocalNetworkAccessChecksSplitPermissions`): tách tên quyền cũ `local-network-access` thành `local-network` và `loopback-network`.
+  - Chromium không có `navigator.permissions.request()`. Việc hỏi quyền chỉ được kích hoạt khi có kết nối thật tới địa chỉ cục bộ/loopback (ví dụ WebRTC hoặc `fetch(..., { targetAddressSpace: 'local' })`).
+- **Kiểm chứng trực tiếp trên Playwright Chromium `159.0.8154.6` (HTTPS origin giả lập `public.example.test`, `--ip-address-space-overrides=127.0.0.1:<port>=public`):**
+  - Với cờ mặc định Desktop: LNA WebRTC **chưa** bật (tất cả candidate được giữ lại).
+  - Với `--enable-features=LocalNetworkAccessChecks,LocalNetworkAccessChecksWebRTC` và **chưa cấp quyền**:
+    - Trình duyệt **không** bắn lỗi JS hay console warning, mà **âm thầm bỏ khỏi `pc.getStats()`**: `127.0.0.1`, `::1`, RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local (`169.254/16`, `fe80::/10`), IPv6 ULA (`fd00::/8`), và IPv4-mapped private (`::ffff:192.168.1.20`).
+    - **Vẫn giữ lại** (không cần quyền): IPv4 public (kể cả trùng `srflx` STUN nội bộ và trùng `foundation`) và IPv6 global unicast (kể cả cùng `/64` với máy chạy test).
+    - `navigator.permissions.query()` nhận cả 3 tên (`local-network`, `loopback-network`, `local-network-access`) và trả `'prompt'`.
+  - Khi cấp quyền `local-network-access` (qua `context.grantPermissions`): toàn bộ candidate private/loopback/ULA/`::ffff:192.168.1.20` xuất hiện lại đầy đủ trong `pc.getStats()` (ngoại trừ `fe80::` và `.local` không phân giải được).
+- **Khoảng trống chưa tái hiện được trên Desktop headless (cần kiểm chứng trên Android thật):**
+  - Trong log thực tế trên Android Chrome 159 / Samsung Internet 31, **cả 3** `host` candidate cổng `51250` (gồm IPv4 private, IPv4 public rewrite và IPv6 global cùng `/64`) đều biến mất khỏi `getStats()`, chỉ còn `srflx`. Trên Desktop Chromium `159.0.8154.6` có cờ LNA, IPv4 public và IPv6 global **vẫn được giữ**. Nguyên nhân bổ sung có thể nằm ở phân loại LNA riêng trên Android, quyền hệ điều hành Android 16+ (*Thiết bị ở gần / Nearby devices*), hoặc cách WebRTC trên Android xử lý candidate `typ host`.
+
+### 2. Lý do KHÔNG dùng `fetch(..., { targetAddressSpace: 'local' })`, KHÔNG mở cổng HTTP LAN và KHÔNG bật lại mDNS gather trên Host
+- Thực nghiệm `fetch(..., { mode: 'no-cors', targetAddressSpace: 'local' })` trên Chromium `159.0.8154.6`: chỉ kích hoạt kiểm tra LNA khi cổng TCP đang mở; khi trỏ vào cổng đóng trả `net::ERR_CONNECTION_REFUSED` mà **không** hỏi quyền LNA. Hiện Host **không** chạy máy chủ HTTP LAN, và `web/index.html` có CSP chặt `connect-src` (gia cố bảo mật từ v1.1.0). Không nới CSP hay mở cổng HTTP LAN âm thầm khi chưa được duyệt.
+- Không đổi Host từ `MulticastDNSModeQueryOnly` về `QueryAndGather` vì sẽ làm hỏng đường xuyên subnet (router con Deco ↔ modem đã ghi nhận ở Phase 4.1), Android 16+ còn giới hạn mDNS qua quyền *Nearby devices*, và candidate `.local` không phân giải được vẫn bị bỏ ngay cả khi đã cấp quyền LNA.
+
+### 3. Giải pháp triển khai ở v1.3.2 (`web/src/rtc/lna.ts`, `session.ts`, `viewer-screen.tsx`)
+- Bổ sung chẩn đoán LNA tự động (không thay đổi đường kết nối P2P đang chạy: iPhone LAN, Android ↔ máy công ty, Edge ↔ máy công ty, iPhone 5G IPv6):
+  - Ghi nhận mọi remote candidate `component=1` từ SDP answer và trickle ICE, đối chiếu với `pc.getStats()` và trạng thái `queryLnaPermissions()` (`local-network` fallback `local-network-access`, `loopback-network`).
+  - Phát hiện hai trường hợp: (a) `lna_dropped_local` (bỏ candidate `local`/`loopback` khi chưa có quyền `granted` và chưa có cặp `host`), và (b) `dropped_host_same_network` (phát hiện cùng mạng qua IP `srflx` public trùng hoặc cùng prefix IPv6 `/64`, mất `host` public/IPv6 và không có phản hồi `srflx`). Chỉ bật cảnh báo khi `connectPhase !== 'connected'` và đã qua thời gian chờ ổn định sau answer để tránh báo giả.
+  - Ghi chi tiết `LNA Permissions`, `Received Remote Candidates`, `Dropped Remote Candidates`, `Same Network`, `Has Host Pair`, `Likely LNA Block` vào `formatDiagLog()`.
+  - Hiển thị gợi ý sớm không chặn luồng trong banner đang kết nối và hướng dẫn khắc phục tiếng Việt rõ ràng trong hộp lỗi cuối (quyền trình duyệt / *Thiết bị ở gần* trên Android 16+, chuyển 4G/5G hoặc Firefox, bản nhúng Windows, `chrome://flags/#local-network-access-check`).
+
+### 4. Kiểm tra IPv6 `srflx` cổng ngẫu nhiên & `bindingsRecv=0` trên Host
+- Rà soát mã nguồn `pion/ice/v4` và `stunObservingUDPConn`: `candidateBase.recvLoop` đọc trực tiếp qua `stunObservingUDPConn.ReadFrom` nên gói STUN Binding Request tới socket `srflx` ephemeral vẫn được đếm bình thường; goroutine huỷ gather không đóng socket.
+- Đã thêm test hồi quy `host/internal/peer/srflx_ipv6_test.go` (`TestSrflxIPv6SocketRemainsOpenAndCountsBindings`, PASS): socket IPv6 global `srflx` cổng ngẫu nhiên khác cổng `UDPMux` cố định vẫn mở sau `HandleOffer`, nhận gói STUN Binding Request và tăng `bindingsRecv=1`.
+- Quy tắc Windows Firewall trong `host/internal/service/installer_windows.go` (`addFirewallRule`) dùng `dir=in action=allow protocol=UDP profile=any program=<mrhost.exe> enable=yes` (không giới hạn `localport`, bao phủ cả cổng ephemeral IPv4/IPv6). Trong sandbox không đọc được rule Firewall thật của Windows (`Get-NetFirewallRule` trả rỗng), nên nếu `bindingsRecv=0` còn xảy ra trên laptop thì cần kiểm tra rule Firewall thực tế, AV/firewall bên thứ ba, GPO `AllowLocalFirewallRules`, hoặc bộ lọc IPv6/AP isolation trên router/Wi-Fi.
+
+### 5. Triển khai endpoint LAN `lna-probe` & hộp xin quyền LNA (Task 05, v1.3.2)
+- **Endpoint LAN `lna-probe` (`host/internal/lnaprobe/server.go`):** mở HTTP chỉ trên các IPv4 LAN private (RFC 1918: `10/8`, `172.16/12`, `192.168/16`) và tối đa 1 IPv6 global ổn định của Host trên cổng cố định cấu hình được (`network.lnaProbePort`, mặc định `48766`). Tuyệt đối không bind `0.0.0.0`/`[::]`/loopback/public IPv4 và không map UPnP. Chỉ phục vụ `GET/OPTIONS /lna-probe` → `204` (body rỗng, không tên máy/ID, giới hạn tốc độ theo IP và toàn cục, CORS chỉ cho `https://toantran3056.github.io` và `http://127.0.0.1:48765`, kèm `Access-Control-Allow-Private-Network: true`); mọi đường dẫn khác trả `404`.
+- **Firewall rule riêng cho LNA probe:** `MiniRemote Host (LNA Probe TCP)` chỉ cho TCP cổng `lnaProbePort` (mặc định `48766`), `profile=private,domain`, `remoteip=localsubnet` (tự thêm/sửa trong `install`/`update`, gỡ trong `uninstall`).
+- **Tín hiệu `welcome` mã hoá:** Host gửi `lnaProbeUrls` (`http://<ipLAN>:<port>/lna-probe`, ưu tiên IPv4 LAN trước) trong bản tin `welcome` đã mã hoá đầu cuối.
+- **Controller (`web/src/rtc/lna.ts`, `session.ts`, `viewer-screen.tsx`):** bỏ qua trên bản nhúng Windows (`127.0.0.1:48765/app/`), trình duyệt không phải Chromium (kể cả Safari/Chrome iOS dùng WebKit), hoặc trình duyệt không hỗ trợ `permissions.query`. Khi quyền `local-network-access` (fallback `local-network`) là `prompt` và `welcome` có URL probe LAN hợp lệ → tạm dừng chờ người dùng với hộp giải thích tiếng Việt; nút **Tiếp tục** gọi đồng bộ `fetch(probeUrl, { mode: 'no-cors', targetAddressSpace: 'local' })` trong đúng cử chỉ chạm/bấm → tự động kết nối lại ngay khi chuyển sang `granted`. Nếu `denied` chỉ hiện gợi ý bật lại trong cài đặt trang và dùng 4G/5G (không hỏi lặp lại).
+- **Lý do nới tối thiểu CSP (`connect-src` thêm `http://*:48766` ở `web/index.html` và `host/internal/webui/embed.go`):** trình duyệt không cho phép wildcard CIDR private (`http://192.168.*.*`) trong CSP Level 3, nên `http://*:48766` là phạm vi hẹp nhất cho phép `fetch` tới đúng cổng cố định `48766` trên IP LAN bất kỳ của Host (không mở `http://*:*` hay cổng khác, không nới `script-src`/`default-src`/`img-src`). Lưu ý: nếu đổi `network.lnaProbePort` sang cổng khác `48766`, bản GitHub Pages sẽ bị CSP chặn cho tới khi CSP được cập nhật tương ứng.

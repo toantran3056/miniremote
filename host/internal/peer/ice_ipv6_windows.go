@@ -12,6 +12,11 @@ import (
 
 const ipSuffixOriginRandom = 5 // IpSuffixOriginRandom (RFC 4941 temporary/privacy IPv6 address)
 
+// TempIPv6Set returns RFC 4941 temporary/privacy IPv6 addresses reported by Windows.
+func TempIPv6Set() map[string]bool {
+	return detectTemporaryIPv6Set()
+}
+
 // detectTemporaryIPv6Set returns a set of IPv6 address strings that Windows marks as
 // RFC 4941 temporary/privacy addresses (SuffixOrigin == IpSuffixOriginRandom).
 func detectTemporaryIPv6Set() map[string]bool {

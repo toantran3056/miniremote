@@ -35,11 +35,12 @@ import (
 )
 
 const (
-	ServiceName        = "MiniRemote"
-	ServiceDisplayName = "MiniRemote Host Service"
-	ServiceDescription = "MiniRemote serverless remote desktop host service (P2P WebRTC)."
-	InstallDir         = `C:\Program Files\MiniRemote`
-	FirewallRuleName   = "MiniRemote Host (UDP)"
+	ServiceName              = "MiniRemote"
+	ServiceDisplayName       = "MiniRemote Host Service"
+	ServiceDescription       = "MiniRemote serverless remote desktop host service (P2P WebRTC)."
+	InstallDir               = `C:\Program Files\MiniRemote`
+	FirewallRuleName         = "MiniRemote Host (UDP)"
+	LNAProbeFirewallRuleName = "MiniRemote Host (LNA Probe TCP)"
 
 	sasRegPath  = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
 	sasRegValue = "SoftwareSASGeneration"
@@ -92,9 +93,14 @@ func PlanInstallWithOptions(srcExe string, opts InstallOptions) []string {
 	if opts.NoSleepOnAC {
 		steps = append(steps, "Đặt nguồn điện: không ngủ khi đang cắm sạc (powercfg /change standby-timeout-ac 0, có lưu giá trị cũ để khôi phục khi gỡ)")
 	}
+	probePort := config.DefaultLNAProbePort
+	if cfg, err := config.LoadConfig(opts.DataDir); err == nil {
+		probePort = cfg.EffectiveLNAProbePort()
+	}
 	steps = append(steps,
 		fmt.Sprintf("Bật Registry HKLM\\%s\\%s = 3 (hỗ trợ Ctrl+Alt+Del từ Service)", sasRegPath, sasRegValue),
 		fmt.Sprintf("Thêm luật tường lửa Windows Firewall UDP (%s) cho %s", FirewallRuleName, dstExe),
+		fmt.Sprintf("Thêm luật tường lửa Windows Firewall TCP %d (%s, chỉ Private/Domain + LocalSubnet) cho %s", probePort, LNAProbeFirewallRuleName, dstExe),
 		fmt.Sprintf("Đăng ký Windows Service %q (Automatic, LocalSystem, phục hồi 5s/10s/30s)", ServiceName),
 		"Tạo lối tắt Chuột phải -> Send to -> MiniRemote",
 		fmt.Sprintf("Khởi động Service %q", ServiceName),
@@ -112,6 +118,7 @@ func PlanUninstall(dataDir string, purge bool) []string {
 	steps := []string{
 		fmt.Sprintf("Dừng và gỡ Windows Service %q", ServiceName),
 		fmt.Sprintf("Gỡ luật tường lửa Windows Firewall %q", FirewallRuleName),
+		fmt.Sprintf("Gỡ luật tường lửa Windows Firewall %q", LNAProbeFirewallRuleName),
 		fmt.Sprintf("Khôi phục Registry %s (nếu do MiniRemote bật)", sasRegValue),
 		"Khôi phục thiết lập ngủ khi cắm sạc (nếu do MiniRemote thay đổi)",
 		"Xoá lối tắt Send to -> MiniRemote",
@@ -249,12 +256,22 @@ func Install(opts InstallOptions) error {
 		ilog("[CẢNH BÁO] Không bật được SoftwareSASGeneration: %v", err)
 	}
 
-	// 4. Add Windows Firewall inbound UDP rule
+	// 4. Add Windows Firewall inbound UDP rule + LAN-only LNA probe TCP rule (Private/Domain, LocalSubnet)
 	_ = removeFirewallRule()
 	if err := addFirewallRule(dstExe); err != nil {
-		ilog("[CẢNH BÁO] Không thêm được luật Windows Firewall: %v", err)
+		ilog("[CẢNH BÁO] Không thêm được luật Windows Firewall UDP: %v", err)
 	} else {
 		ilog("[OK]   Đã cấu hình Windows Firewall UDP cho %s.", dstExe)
+	}
+	probePort := config.DefaultLNAProbePort
+	if cfg, cErr := config.LoadConfig(opts.DataDir); cErr == nil {
+		probePort = cfg.EffectiveLNAProbePort()
+	}
+	_ = removeLNAProbeFirewallRule()
+	if err := addLNAProbeFirewallRule(dstExe, probePort); err != nil {
+		ilog("[CẢNH BÁO] Không thêm được luật Windows Firewall LNA Probe TCP %d: %v", probePort, err)
+	} else {
+		ilog("[OK]   Đã cấu hình Windows Firewall TCP %d (Private/Domain, LocalSubnet) cho LNA probe.", probePort)
 	}
 
 	// 5. Register or update Windows Service IN-PLACE (NEVER Delete+Create on upgrade,
@@ -397,6 +414,7 @@ func Uninstall(opts UninstallOptions) error {
 	}
 
 	_ = removeFirewallRule()
+	_ = removeLNAProbeFirewallRule()
 	restoreSoftwareSAS(opts.DataDir)
 	restoreNoSleepOnAC(opts.DataDir)
 	removeSendToShortcut()
@@ -554,10 +572,20 @@ func Update(dataDir string, pauseOnExit bool) error {
 	}
 	stepLog("[OK]   Service %s đã chạy (RUNNING); khay hệ thống sẽ tự khởi động lại.", ServiceName)
 
-	// (f) Ensure Windows Firewall rule covers all profiles (Domain/Private/Public, IPv4+IPv6) & SendTo shortcut
+	// (f) Ensure Windows Firewall rules cover UDP (all profiles) and LNA probe TCP (Private/Domain, LocalSubnet) & SendTo shortcut
 	_ = removeFirewallRule()
 	if fErr := addFirewallRule(dstExe); fErr != nil {
-		stepLog("[CẢNH BÁO] Không cập nhật được luật Windows Firewall: %v", fErr)
+		stepLog("[CẢNH BÁO] Không cập nhật được luật Windows Firewall UDP: %v", fErr)
+	}
+	probePort := config.DefaultLNAProbePort
+	if cfg, cErr := config.LoadConfig(dataDir); cErr == nil {
+		probePort = cfg.EffectiveLNAProbePort()
+	}
+	_ = removeLNAProbeFirewallRule()
+	if fErr := addLNAProbeFirewallRule(dstExe, probePort); fErr != nil {
+		stepLog("[CẢNH BÁO] Không cập nhật được luật Windows Firewall LNA Probe TCP %d: %v", probePort, fErr)
+	} else {
+		stepLog("[OK]   Đã cập nhật luật Windows Firewall TCP %d (Private/Domain, LocalSubnet).", probePort)
 	}
 	stepLog("[5/6] Đang cập nhật lối tắt Chuột phải -> Send to -> MiniRemote...")
 	if err := createSendToShortcut(dstExe); err != nil {
@@ -952,6 +980,34 @@ func restoreNoSleepOnAC(dataDir string) {
 	_ = os.Remove(marker)
 }
 
+func lnaProbeFirewallAddArgs(exePath string, port int) []string {
+	if port <= 0 || port > 65535 {
+		port = config.DefaultLNAProbePort
+	}
+	return []string{
+		"advfirewall", "firewall", "add", "rule",
+		"name=" + LNAProbeFirewallRuleName,
+		"dir=in",
+		"action=allow",
+		"protocol=TCP",
+		"localport=" + strconv.Itoa(port),
+		"profile=private,domain",
+		"remoteip=localsubnet",
+		"program=" + exePath,
+		"enable=yes",
+	}
+}
+
+func addLNAProbeFirewallRule(exePath string, port int) error {
+	return exec.Command("netsh", lnaProbeFirewallAddArgs(exePath, port)...).Run()
+}
+
+func removeLNAProbeFirewallRule() error {
+	return exec.Command("netsh", "advfirewall", "firewall", "delete", "rule",
+		"name="+LNAProbeFirewallRuleName,
+	).Run()
+}
+
 func addFirewallRule(exePath string) error {
 	cmd := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
 		"name="+FirewallRuleName,
@@ -968,7 +1024,7 @@ func addFirewallRule(exePath string) error {
 // PrintFirewallDiag checks Windows Firewall rules, active network profile (Domain/Private/Public),
 // and whether Group Policy overrides local firewall rules.
 func PrintFirewallDiag() {
-	fmt.Printf("\n=== Windows Firewall (IPv4 & IPv6 UDP) ===\n")
+	fmt.Printf("\n=== Windows Firewall (IPv4 & IPv6 UDP + LNA Probe TCP) ===\n")
 	ps := `
 $profiles = Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }
 Write-Output ("ActiveProfile : " + ($(if($profiles){ $profiles -join ', ' } else { '(unknown)' })))
@@ -980,6 +1036,17 @@ if (-not $rules) {
     $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
     $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
     Write-Output ("RuleStatus    : Enabled=$($r.Enabled) Action=$($r.Action) Direction=$($r.Direction) Profile=$($r.Profile) Proto=$($pf.Protocol) Program=$($af.Program)")
+  }
+}
+$lnaRules = Get-NetFirewallRule -DisplayName 'MiniRemote Host (LNA Probe TCP)' -ErrorAction SilentlyContinue
+if (-not $lnaRules) {
+  Write-Output "LNAProbeRule  : THIẾU luật 'MiniRemote Host (LNA Probe TCP)' — chạy lại Setup hoặc mrhost.exe update để sửa"
+} else {
+  foreach ($r in $lnaRules) {
+    $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+    $af = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+    $app = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+    Write-Output ("LNAProbeRule  : Enabled=$($r.Enabled) Action=$($r.Action) Profile=$($r.Profile) Proto=$($pf.Protocol) LocalPort=$($pf.LocalPort) Remote=$($af.RemoteAddress) Program=$($app.Program)")
   }
 }
 $gpo = Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.AllowLocalFirewallRules -eq 'False' } | ForEach-Object { $_.Name }

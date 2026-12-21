@@ -19,7 +19,7 @@ const DefaultControllerPort = 48765
 
 const embeddedCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
 	"connect-src 'self' wss://nos.lol wss://nostr.mom wss://relay.snort.social wss://relay.primal.net " +
-	"wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081 ws://127.0.0.1:*; " +
+	"wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081 ws://127.0.0.1:* http://*:48766; " +
 	"img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
 
 //go:embed all:dist

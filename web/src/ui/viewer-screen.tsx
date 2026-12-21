@@ -23,6 +23,13 @@ import {
   splitTextToActions,
 } from '../input/virtual-keyboard';
 import { wheelEventToHostDelta } from '../input/wheel';
+import {
+  buildLnaDeniedHint,
+  getEffectiveLnaPromptStatus,
+  LNA_PROMPT_TEXT_VI,
+  queryLnaPermissions,
+  triggerLnaProbeFetch,
+} from '../rtc/lna';
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
 import { ClipboardPanel } from './clipboard-panel';
 import { FilesPanel } from './files-panel';
@@ -145,6 +152,7 @@ export function ViewerScreen({
   const [sensitivity, setSensitivity] = useState<number>(settings.trackpadSensitivity);
   const [toastMsg, setToastMsg] = useState('');
   const [diagModalText, setDiagModalText] = useState<string | null>(null);
+  const [lnaBusy, setLnaBusy] = useState(false);
 
   // Phase 7A / 8.1: Near-automatic 2-way clipboard state (in-memory only, max 5 items each direction)
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
@@ -286,6 +294,33 @@ export function ViewerScreen({
     }, durationMs);
   };
 
+  const handleLnaContinue = () => {
+    const urls = rtcState?.lnaPrompt?.probeUrls ?? [];
+    if (urls.length === 0) {
+      rtcRef.current?.skipLnaPrompt();
+      return;
+    }
+    // MUST invoke fetch() synchronously inside this user gesture handler so Chrome shows the LNA prompt.
+    setLnaBusy(true);
+    const probePromise = triggerLnaProbeFetch(urls);
+    void probePromise.then(async (probeRes) => {
+      const perms = await queryLnaPermissions();
+      const st = getEffectiveLnaPromptStatus(perms);
+      setLnaBusy(false);
+      if (st === 'granted') {
+        setReconnecting(false);
+        rtcRef.current?.retryNow();
+      } else if (st === 'denied') {
+        rtcRef.current?.notifyLnaPromptDenied();
+      } else {
+        if (!probeRes.anyResolved) {
+          showToast('Không chạm tới địa chỉ LAN của máy tính — tiếp tục thử kết nối qua Internet.');
+        }
+        rtcRef.current?.skipLnaPrompt();
+      }
+    });
+  };
+
   // Start / restart RTC client helper
   const startRtcClient = (isReconnect: boolean) => {
     rtcRef.current?.stop();
@@ -299,6 +334,7 @@ export function ViewerScreen({
       nostrRelays: settings.nostrRelays,
       mqttBrokers: settings.mqttBrokers,
       wantVideo: true,
+      deferForLnaPrompt: true,
       onVideoStream: (stream) => {
         mediaStreamRef.current = stream;
         if (videoElRef.current) {
@@ -1279,6 +1315,44 @@ export function ViewerScreen({
               Lần thử {rtcState.attempt}/{rtcState.maxAttempts}
             </div>
           )}
+          {rtcState?.lnaPrompt?.status === 'denied' && (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'rgba(245, 158, 11, 0.14)',
+                border: '1px solid rgba(245, 158, 11, 0.45)',
+                color: '#fde68a',
+                fontSize: '0.76rem',
+                lineHeight: 1.45,
+                maxWidth: 320,
+                textAlign: 'left',
+              }}
+            >
+              {buildLnaDeniedHint()}
+            </div>
+          )}
+          {rtcState?.lnaPrompt?.status !== 'denied' &&
+            rtcState?.connectPhase === 'connecting' &&
+            rtcState.lnaDiagnosis?.likelyBlockedByLna && (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'rgba(245, 158, 11, 0.14)',
+                border: '1px solid rgba(245, 158, 11, 0.45)',
+                color: '#fde68a',
+                fontSize: '0.76rem',
+                lineHeight: 1.45,
+                maxWidth: 320,
+                textAlign: 'left',
+              }}
+            >
+              Trình duyệt đang chặn kết nối mạng cục bộ tới {host.name}. Bấm &ldquo;Xem log&rdquo; để kiểm tra hoặc cấp quyền mạng cục bộ / thiết bị ở gần.
+            </div>
+          )}
           <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 10 }}>
             <button
               type="button"
@@ -1317,6 +1391,45 @@ export function ViewerScreen({
         </div>
       )}
 
+      {/* Local Network Access (LNA) explanation modal before triggering browser prompt */}
+      {!isOpen && rtcState?.connectPhase !== 'failed' && rtcState?.lnaPrompt?.status === 'prompt' && (
+        <div style={styles.errorModalBackdrop}>
+          <div style={styles.errorModalCard}>
+            <div style={{ fontWeight: 700, fontSize: '1rem', marginBottom: 8 }}>
+              Cần quyền truy cập mạng cục bộ
+            </div>
+            <div
+              style={{
+                fontSize: '0.88rem',
+                color: '#cbd5e1',
+                lineHeight: 1.5,
+                marginBottom: 14,
+              }}
+            >
+              {LNA_PROMPT_TEXT_VI}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                type="button"
+                disabled={lnaBusy}
+                style={{ ...styles.modalPrimaryBtn, opacity: lnaBusy ? 0.7 : 1 }}
+                onClick={handleLnaContinue}
+              >
+                {lnaBusy ? 'Đang xin quyền...' : 'Tiếp tục'}
+              </button>
+              <button
+                type="button"
+                disabled={lnaBusy}
+                style={styles.modalSecondaryBtn}
+                onClick={() => rtcRef.current?.skipLnaPrompt()}
+              >
+                Bỏ qua
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Friendly final connection error modal (A3) */}
       {rtcState?.connectPhase === 'failed' && (
         <div style={styles.errorModalBackdrop}>
@@ -1324,7 +1437,15 @@ export function ViewerScreen({
             <div style={{ fontWeight: 700, fontSize: '1rem', marginBottom: 8 }}>
               Không kết nối được
             </div>
-            <div style={{ fontSize: '0.88rem', color: '#cbd5e1', lineHeight: 1.5, marginBottom: 14 }}>
+            <div
+              style={{
+                fontSize: '0.88rem',
+                color: '#cbd5e1',
+                lineHeight: 1.5,
+                marginBottom: 14,
+                whiteSpace: 'pre-line',
+              }}
+            >
               {rtcState.errorMessage ||
                 `Không kết nối trực tiếp được tới ${host.name}. Kiểm tra máy đang bật và có Internet.`}
             </div>
@@ -2305,7 +2426,9 @@ const styles: Record<string, Record<string, string | number>> = {
     padding: 16,
   },
   errorModalCard: {
-    width: 'min(360px, 100%)',
+    width: 'min(420px, 100%)',
+    maxHeight: '88vh',
+    overflowY: 'auto',
     background: '#1e293b',
     border: '1px solid #475569',
     borderRadius: 16,

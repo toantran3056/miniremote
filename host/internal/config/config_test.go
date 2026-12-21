@@ -24,9 +24,16 @@ func TestLoadConfigAndInterfaceFilter(t *testing.T) {
 		t.Fatalf("expected physical interfaces not to be ignored")
 	}
 
+	if cfg.Network.LNAProbePort != 0 || cfg.EffectiveLNAProbePort() != DefaultLNAProbePort {
+		t.Fatalf("expected default LNA probe port %d, got %d", DefaultLNAProbePort, cfg.EffectiveLNAProbePort())
+	}
+
 	// Custom config.json (even with legacy turn section, must load cleanly)
 	custom := `{
 		"hostName": "LabPC",
+		"network": {
+			"lnaProbePort": 49123
+		},
 		"turn": {
 			"monthlyBudgetMB": 250
 		}
@@ -38,7 +45,7 @@ func TestLoadConfigAndInterfaceFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig custom: %v", err)
 	}
-	if cfg2.HostName != "LabPC" {
+	if cfg2.HostName != "LabPC" || cfg2.EffectiveLNAProbePort() != 49123 {
 		t.Fatalf("unexpected custom config: %+v", cfg2)
 	}
 }

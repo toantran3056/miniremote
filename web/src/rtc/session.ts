@@ -3,8 +3,24 @@ import { decodePubKey32, type DeviceIdentity, topicFromPubB64 } from '../crypto/
 import { markHostKeyRotated, type SavedHost } from '../crypto/store';
 import { signDetachedAsync } from '../crypto/webcrypto';
 import { buildQualityCommand, type QualityPreset } from '../features/quality';
-import { APP_VERSION } from '../features/version';
+import { APP_VERSION, isEmbeddedHostApp } from '../features/version';
 import { JitterRecoveryTracker } from './jitter-recovery';
+import {
+  analyzeLnaBlock,
+  buildLnaErrorMessage,
+  candidateDedupeKey,
+  DEFAULT_LNA_PERMISSIONS,
+  formatLnaDiagLines,
+  getEffectiveLnaPromptStatus,
+  isChromiumBrowser,
+  type LnaDiagnosis,
+  type LnaPermissions,
+  type LnaPromptState,
+  type ParsedCandidate,
+  parseSdpCandidateInfo,
+  queryLnaPermissions,
+  sanitizeLnaProbeUrls,
+} from './lna';
 import {
   DEFAULT_MQTT_BROKERS,
   DEFAULT_NOSTR_RELAYS,
@@ -87,6 +103,8 @@ export interface RtcStateSnapshot {
   localCandidates: CandidateInfo[];
   remoteCandidates: CandidateInfo[];
   candidatePairs: CandidatePairRow[];
+  lnaDiagnosis: LnaDiagnosis | null;
+  lnaPrompt: LnaPromptState | null;
   videoStats: VideoInboundStats | null;
   hostStats: HostPipelineStats | null;
   desktopName: string | null;
@@ -112,6 +130,8 @@ export interface RtcClientOptions {
   nostrRelays?: string[];
   mqttBrokers?: string[];
   wantVideo?: boolean;
+  deferForLnaPrompt?: boolean;
+  allowLoopbackProbe?: boolean;
   onVideoStream?: (stream: MediaStream) => void;
   onNotice?: (msg: string) => void;
   onInvited?: (res: InviteResult) => void;
@@ -156,6 +176,14 @@ export class RtcClient {
   private remoteUfrag: string | null = null;
   private sdpBundledMid: string | null = null;
   private addedRemoteCandKeys = new Set<string>();
+  private receivedRemoteCandidates = new Map<string, ParsedCandidate>();
+  private localGatheredCandidates = new Map<string, ParsedCandidate>();
+  private lnaPermissions: LnaPermissions = { ...DEFAULT_LNA_PERMISSIONS };
+  private lnaProbeUrls: string[] = [];
+  private pendingStunServers: RTCIceServer[] = [];
+  private lnaPromptSkipped = false;
+  private lnaWaitingForUser = false;
+  private tAnswerSet = 0;
   private bestAttemptDiag: {
     localCandidates: CandidateInfo[];
     remoteCandidates: CandidateInfo[];
@@ -189,6 +217,7 @@ export class RtcClient {
     localCandidates: CandidateInfo[];
     remoteCandidates: CandidateInfo[];
     candidatePairs: CandidatePairRow[];
+    lnaDiagnosis: LnaDiagnosis | null;
   }> = [];
   private hostIceDiag: Record<string, unknown> | null = null;
   private liveHostVersion: string | null = null;
@@ -227,6 +256,8 @@ export class RtcClient {
       localCandidates: [],
       remoteCandidates: [],
       candidatePairs: [],
+      lnaDiagnosis: null,
+      lnaPrompt: null,
       videoStats: null,
       hostStats: null,
       desktopName: null,
@@ -294,6 +325,9 @@ export class RtcClient {
   retryNow(): void {
     if (this.stopped) return;
     this.state.errorMessage = null;
+    this.lnaPromptSkipped = false;
+    this.lnaWaitingForUser = false;
+    this.state.lnaPrompt = null;
     if (!this.mux || !this.state.endpoints.some((e) => e.state === 'connected')) {
       this.mux?.stop();
       this.attempt = 0;
@@ -301,6 +335,28 @@ export class RtcClient {
       return;
     }
     void this.beginAttempt(1);
+  }
+
+  /** Resumes the deferred WebRTC attempt without fetching LNA probe (user skipped or probe unreachable). */
+  skipLnaPrompt(): void {
+    if (this.stopped || !this.lnaWaitingForUser) return;
+    this.lnaWaitingForUser = false;
+    this.lnaPromptSkipped = true;
+    this.state.lnaPrompt = null;
+    this.emitState();
+    this.startAttemptTimers(this.attempt);
+    void this.setupPeerConnection(this.pendingStunServers);
+  }
+
+  /** Records that LNA permission was denied (non-blocking guidance only) and resumes WebRTC attempt. */
+  notifyLnaPromptDenied(): void {
+    if (this.stopped || !this.lnaWaitingForUser) return;
+    this.lnaWaitingForUser = false;
+    this.lnaPromptSkipped = true;
+    this.state.lnaPrompt = { status: 'denied', probeUrls: this.lnaProbeUrls };
+    this.emitState();
+    this.startAttemptTimers(this.attempt);
+    void this.setupPeerConnection(this.pendingStunServers);
   }
 
   stop(): void {
@@ -427,6 +483,10 @@ export class RtcClient {
       `States: sig=${this.state.signalingState} ice=${this.state.iceState} dtls=${this.state.dtlsState} ctl=${this.state.ctlState}`,
       `Active Pair: ${JSON.stringify(this.state.candidatePair ?? null)}`,
       `Timings(ms): ${JSON.stringify(this.state.timings)}`,
+      ...formatLnaDiagLines(
+        this.state.lnaDiagnosis ?? this.attemptSnapshots[this.attemptSnapshots.length - 1]?.lnaDiagnosis ?? null,
+        this.state.lnaDiagnosis?.permissions ?? this.lnaPermissions,
+      ),
     ];
 
     if (this.attemptSnapshots.length > 0) {
@@ -516,6 +576,9 @@ export class RtcClient {
     this.pendingRemoteCandidates = [];
     this.seenRemoteCands.clear();
     this.addedRemoteCandKeys.clear();
+    this.receivedRemoteCandidates.clear();
+    this.localGatheredCandidates.clear();
+    this.tAnswerSet = 0;
     this.remoteUfrag = null;
     this.sdpBundledMid = null;
     this.localOfferPromise = null;
@@ -573,12 +636,27 @@ export class RtcClient {
     this.state.dtlsState = 'new';
     this.state.ctlState = 'closed';
     this.state.mouseState = 'closed';
+    this.state.lnaDiagnosis = null;
+    this.state.lnaPrompt = null;
+    this.lnaWaitingForUser = false;
     this.state.timings = { signalingMs: null, iceMs: null, dtlsMs: null, dcMs: null, totalMs: null };
     this.emitState();
 
     this.log(`Lần thử ${attemptNum}/${MAX_ATTEMPTS}: gửi hello (${this.sessionId})...`);
     await this.sendHello();
 
+    this.startAttemptTimers(attemptNum);
+  }
+
+  private startAttemptTimers(attemptNum: number): void {
+    if (this.handshakeTimer) {
+      clearInterval(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+    if (this.attemptTimer) {
+      clearTimeout(this.attemptTimer);
+      this.attemptTimer = null;
+    }
     // Retransmit hello/offer every 3s if handshake reply hasn't arrived yet (public relay drop protection)
     this.handshakeTimer = setInterval(() => {
       if (this.stopped || this.ctlDC?.readyState === 'open') {
@@ -629,6 +707,19 @@ export class RtcClient {
       this.state.remoteCandidates = this.bestAttemptDiag.remoteCandidates;
       this.state.candidatePairs = this.bestAttemptDiag.candidatePairs;
     }
+    this.lnaPermissions = await queryLnaPermissions();
+    if (this.tAnswerSet > 0 && this.receivedRemoteCandidates.size > 0) {
+      this.state.lnaDiagnosis = analyzeLnaBlock({
+        receivedRemoteCandidates: Array.from(this.receivedRemoteCandidates.values()),
+        statsRemoteCandidates: this.state.remoteCandidates,
+        statsLocalCandidates: this.state.localCandidates,
+        localGatheredCandidates: Array.from(this.localGatheredCandidates.values()),
+        candidatePairs: this.state.candidatePairs,
+        permissions: this.lnaPermissions,
+        connectPhase: this.state.connectPhase,
+        elapsedSinceAnswerMs: performance.now() - this.tAnswerSet,
+      });
+    }
     this.attemptSnapshots.push({
       attempt: this.attempt,
       reason,
@@ -639,6 +730,7 @@ export class RtcClient {
       localCandidates: [...this.state.localCandidates],
       remoteCandidates: [...this.state.remoteCandidates],
       candidatePairs: [...this.state.candidatePairs],
+      lnaDiagnosis: this.state.lnaDiagnosis,
     });
   }
 
@@ -661,6 +753,8 @@ export class RtcClient {
       const hostUdpBlocked = this.hostIceDiag?.udpBlocked === true;
       if (hostUdpBlocked) {
         this.state.errorMessage = `Mạng của máy ${this.opts.host.name} đang chặn kết nối trực tiếp (UDP). MiniRemote cần UDP để kết nối.`;
+      } else if (this.state.lnaDiagnosis?.likelyBlockedByLna) {
+        this.state.errorMessage = buildLnaErrorMessage(this.opts.host.name, this.state.lnaDiagnosis);
       } else {
         this.state.errorMessage = `Không kết nối trực tiếp được tới ${this.opts.host.name}. Kiểm tra máy đang bật và có Internet.`;
       }
@@ -712,6 +806,39 @@ export class RtcClient {
           const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
           return urls.every((u) => typeof u === 'string' && u.toLowerCase().startsWith('stun:'));
         });
+        const probeUrls = sanitizeLnaProbeUrls(msg.lnaProbeUrls, this.opts.allowLoopbackProbe === true);
+        this.lnaProbeUrls = probeUrls;
+        if (!isEmbeddedHostApp() && isChromiumBrowser() && probeUrls.length > 0 && !this.lnaPromptSkipped) {
+          const perms = await queryLnaPermissions();
+          if (this.stopped) return;
+          this.lnaPermissions = perms;
+          const eff = getEffectiveLnaPromptStatus(perms);
+          if (eff === 'granted') {
+            this.state.lnaPrompt = null;
+          } else if (eff === 'denied') {
+            this.state.lnaPrompt = { status: 'denied', probeUrls };
+            this.log('Quyền mạng cục bộ (LNA) đang bị từ chối — chỉ hiện gợi ý.');
+            this.emitState();
+          } else if (eff === 'prompt') {
+            this.state.lnaPrompt = { status: 'prompt', probeUrls };
+            this.log(`Phát hiện ${probeUrls.length} probe LAN và quyền LNA chưa được cấp (prompt).`);
+            if (this.opts.deferForLnaPrompt) {
+              this.pendingStunServers = stunOnly;
+              this.lnaWaitingForUser = true;
+              if (this.attemptTimer) {
+                clearTimeout(this.attemptTimer);
+                this.attemptTimer = null;
+              }
+              if (this.handshakeTimer) {
+                clearInterval(this.handshakeTimer);
+                this.handshakeTimer = null;
+              }
+              this.emitState();
+              return;
+            }
+            this.emitState();
+          }
+        }
         await this.setupPeerConnection(stunOnly);
         break;
       }
@@ -774,9 +901,15 @@ export class RtcClient {
     this.pendingRemoteCandidates = [];
     this.seenRemoteCands.clear();
     this.addedRemoteCandKeys.clear();
+    this.receivedRemoteCandidates.clear();
+    this.localGatheredCandidates.clear();
+    this.tAnswerSet = 0;
     this.remoteUfrag = null;
     this.sdpBundledMid = null;
     this.bestAttemptDiag = null;
+    void queryLnaPermissions().then((p) => {
+      this.lnaPermissions = p;
+    });
 
     if (this.opts.wantVideo) {
       const tr = pc.addTransceiver('video', { direction: 'recvonly' });
@@ -797,6 +930,10 @@ export class RtcClient {
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || this.stopped) return;
+      const parsedLocal = parseSdpCandidateInfo(ev.candidate.candidate);
+      if (parsedLocal && parsedLocal.component === 1) {
+        this.localGatheredCandidates.set(candidateDedupeKey(parsedLocal), parsedLocal);
+      }
       void this.sendSignal({
         type: 'ice',
         sessionId: this.sessionId,
@@ -851,6 +988,9 @@ export class RtcClient {
       this.state.ctlState = 'open';
       this.state.connectPhase = 'connected';
       this.state.errorMessage = null;
+      if (this.state.lnaDiagnosis) {
+        this.state.lnaDiagnosis = { ...this.state.lnaDiagnosis, likelyBlockedByLna: false, reason: 'none' };
+      }
       this.state.timings.dcMs = Math.round(this.tDcOpen - this.tStart);
       this.state.timings.totalMs = this.state.timings.dcMs;
       this.emitState();
@@ -963,9 +1103,14 @@ export class RtcClient {
 
       await this.pc.setRemoteDescription({ type: 'answer', sdp });
       this.remoteDescSet = true;
+      this.tAnswerSet = performance.now();
       const sdpCandLines = sdp.match(/^a=candidate:.*$/gm) ?? [];
       for (const line of sdpCandLines) {
         this.addedRemoteCandKeys.add(line.replace(/^a=/, '').trim());
+        const parsed = parseSdpCandidateInfo(line);
+        if (parsed && parsed.component === 1) {
+          this.receivedRemoteCandidates.set(candidateDedupeKey(parsed), parsed);
+        }
       }
       const sdpCandCount = sdpCandLines.length;
       const uniq = [...new Set(sdpCandLines.map((l) => summarizeCandidate(l)))];
@@ -1019,6 +1164,10 @@ export class RtcClient {
     const isNew = key !== '' && !this.seenRemoteCands.has(key);
     if (isNew) {
       this.seenRemoteCands.add(key);
+      const parsed = parseSdpCandidateInfo(key);
+      if (parsed && parsed.component === 1) {
+        this.receivedRemoteCandidates.set(candidateDedupeKey(parsed), parsed);
+      }
       this.log(`Nhận candidate từ Host: ${summarizeCandidate(key)}`);
     }
     if (!this.remoteDescSet) {
@@ -1075,6 +1224,19 @@ export class RtcClient {
       this.state.remoteCandidates = useFallback ? this.bestAttemptDiag!.remoteCandidates : diag.remoteCandidates;
       this.state.candidatePairs = useFallback ? this.bestAttemptDiag!.candidatePairs : diag.candidatePairs;
       if (diag.activePair) this.state.candidatePair = diag.activePair;
+      if (this.tAnswerSet > 0 && this.receivedRemoteCandidates.size > 0) {
+        this.lnaPermissions = await queryLnaPermissions();
+        this.state.lnaDiagnosis = analyzeLnaBlock({
+          receivedRemoteCandidates: Array.from(this.receivedRemoteCandidates.values()),
+          statsRemoteCandidates: this.state.remoteCandidates,
+          statsLocalCandidates: this.state.localCandidates,
+          localGatheredCandidates: Array.from(this.localGatheredCandidates.values()),
+          candidatePairs: this.state.candidatePairs,
+          permissions: this.lnaPermissions,
+          connectPhase: this.state.connectPhase,
+          elapsedSinceAnswerMs: performance.now() - this.tAnswerSet,
+        });
+      }
       if (diag.video) {
         this.state.videoStats = diag.video;
         const hasNewFrames = diag.video.jitterBufferEmittedTotal > this.lastJbEmitted;

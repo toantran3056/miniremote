@@ -123,9 +123,34 @@ func TestPlanInstallAndUninstallDryRun(t *testing.T) {
 		AutoUpdate:    true,
 		SetAutoUpdate: true,
 	}), "\n")
-	for _, want := range []string{"Nâng cấp đè bản cũ", "OpenH264", "PC-PhongKhach", "powercfg", "tự động cập nhật: BẬT"} {
+	for _, want := range []string{"Nâng cấp đè bản cũ", "OpenH264", "PC-PhongKhach", "powercfg", "tự động cập nhật: BẬT", LNAProbeFirewallRuleName, "Private/Domain", "LocalSubnet"} {
 		if !strings.Contains(upgSteps, want) {
 			t.Fatalf("upgrade/setup install plan missing %q:\n%s", want, upgSteps)
 		}
+	}
+	if !strings.Contains(uKeep, LNAProbeFirewallRuleName) {
+		t.Fatalf("uninstall plan missing %q:\n%s", LNAProbeFirewallRuleName, uKeep)
+	}
+}
+
+func TestLNAProbeFirewallAddArgs(t *testing.T) {
+	args := strings.Join(lnaProbeFirewallAddArgs(`C:\Program Files\MiniRemote\mrhost.exe`, 48766), " ")
+	for _, want := range []string{
+		"name=" + LNAProbeFirewallRuleName,
+		"dir=in",
+		"action=allow",
+		"protocol=TCP",
+		"localport=48766",
+		"profile=private,domain",
+		"remoteip=localsubnet",
+		"enable=yes",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("lnaProbeFirewallAddArgs missing %q: %s", want, args)
+		}
+	}
+	defArgs := strings.Join(lnaProbeFirewallAddArgs(`C:\Program Files\MiniRemote\mrhost.exe`, 0), " ")
+	if !strings.Contains(defArgs, "localport=48766") {
+		t.Fatalf("expected fallback default port 48766: %s", defArgs)
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"strings"
 )
 
+const DefaultLNAProbePort = 48766
+
 var DefaultSTUNServers = []string{
 	"stun:stun.l.google.com:19302",
 	"stun:stun.cloudflare.com:3478",
@@ -39,6 +41,15 @@ type NetworkConfig struct {
 	STUNServers      []string `json:"stunServers,omitempty"`
 	IgnoreInterfaces []string `json:"ignoreInterfaces,omitempty"`
 	ICEPort          int      `json:"icePort,omitempty"`
+	LNAProbePort     int      `json:"lnaProbePort,omitempty"`
+}
+
+// EffectiveLNAProbePort returns the configured LAN LNA probe port, or DefaultLNAProbePort (48766).
+func (c *Config) EffectiveLNAProbePort() int {
+	if c != nil && c.Network.LNAProbePort >= 1 && c.Network.LNAProbePort <= 65535 {
+		return c.Network.LNAProbePort
+	}
+	return DefaultLNAProbePort
 }
 
 type EncoderConfig struct {
@@ -120,6 +131,9 @@ func LoadConfig(dir string) (*Config, error) {
 	}
 	if loaded.Network.ICEPort >= 40000 && loaded.Network.ICEPort <= 60000 {
 		cfg.Network.ICEPort = loaded.Network.ICEPort
+	}
+	if loaded.Network.LNAProbePort >= 1 && loaded.Network.LNAProbePort <= 65535 {
+		cfg.Network.LNAProbePort = loaded.Network.LNAProbePort
 	}
 	if loaded.Encoder.Preferred != "" {
 		cfg.Encoder = loaded.Encoder

@@ -120,7 +120,7 @@ Mọi plaintext là JSON object có trường `"type"`.
 | `pwproof` | C→H | `{"type":"pwproof","challenge":"...","hmac":"<HMAC-SHA256 base64url>","deviceName":"...","ctrlBoxPub":"..."}` |
 | `paired` | H→C | `{"type":"paired","ok":true,"hostName":"My-Desktop-PC","error":""}` |
 | `hello` | C→H | `{"type":"hello","sessionId":"<16B base64url>","caps":{"video":["h264"],"allowRelay":false,"forceRelay":false}}` |
-| `welcome` | H→C | `{"type":"welcome","sessionId":"...","iceServers":[...],"turnUsage":{...},"screen":{"w":1920,"h":1080}}` |
+| `welcome` | H→C | `{"type":"welcome","sessionId":"...","iceServers":[...],"hostVersion":"1.3.2","lnaProbeUrls":["http://192.168.1.20:48766/lna-probe"],"screen":{"w":1920,"h":1080}}` |
 | `offer` | C→H | `{"type":"offer","sessionId":"...","sdp":"v=0\r\n..."}` |
 | `answer` | H→C | `{"type":"answer","sessionId":"...","sdp":"v=0\r\n..."}` |
 | `ice` | C↔H | `{"type":"ice","sessionId":"...","candidate":{"candidate":"...","sdpMid":"0","sdpMLineIndex":0}}` |
