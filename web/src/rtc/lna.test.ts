@@ -13,6 +13,7 @@ import {
   queryLnaPermissions,
   sanitizeLnaProbeUrls,
   triggerLnaProbeFetch,
+  watchLnaPermission,
 } from './lna';
 import type { CandidateInfo, CandidatePairRow } from './stats';
 
@@ -300,5 +301,44 @@ describe('LNA permission prompt helpers', () => {
     const res = await p;
     expect(res).toEqual({ attempted: 2, anyResolved: true, errors: ['refused'] });
     expect(calls[1].url).toBe('http://10.0.0.5:48766/lna-probe');
+  });
+});
+
+describe('watchLnaPermission', () => {
+  const perms = (st: 'prompt' | 'granted' | 'denied') => ({
+    localNetwork: st,
+    loopbackNetwork: st,
+    legacyLna: st,
+  });
+
+  it('reports granted once the user accepts, without any probe fetch completing', async () => {
+    vi.useFakeTimers();
+    let st: 'prompt' | 'granted' = 'prompt';
+    const seen: string[] = [];
+    watchLnaPermission((d) => seen.push(d), { query: async () => perms(st), intervalMs: 500 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(seen).toEqual([]);
+    st = 'granted';
+    await vi.advanceTimersByTimeAsync(600);
+    expect(seen).toEqual(['granted']);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(seen).toEqual(['granted']);
+    vi.useRealTimers();
+  });
+
+  it('reports denied, and stays silent after cancel', async () => {
+    vi.useFakeTimers();
+    const seen: string[] = [];
+    watchLnaPermission((d) => seen.push(d), { query: async () => perms('denied') });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(seen).toEqual(['denied']);
+    let st: 'prompt' | 'granted' = 'prompt';
+    const cancel = watchLnaPermission((d) => seen.push(d), { query: async () => perms(st) });
+    await vi.advanceTimersByTimeAsync(600);
+    cancel();
+    st = 'granted';
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(seen).toEqual(['denied']);
+    vi.useRealTimers();
   });
 });

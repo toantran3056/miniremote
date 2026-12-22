@@ -381,6 +381,41 @@ export function triggerLnaProbeFetch(
   })();
 }
 
+/**
+ * Watches the LNA permission itself (polling) and reports the first final decision once.
+ * The probe fetch() cannot be relied on for this: on Android it may stay pending for minutes
+ * after the user already accepted the browser/system dialogs. Returns a cancel function.
+ */
+export function watchLnaPermission(
+  onDecision: (state: 'granted' | 'denied') => void,
+  opts: { query?: () => Promise<LnaPermissions>; intervalMs?: number } = {},
+): () => void {
+  const query = opts.query ?? queryLnaPermissions;
+  const intervalMs = opts.intervalMs ?? 500;
+  let done = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const tick = async () => {
+    let st: LnaPermissionState = 'unsupported';
+    try {
+      st = getEffectiveLnaPromptStatus(await query());
+    } catch {
+      // keep polling
+    }
+    if (done) return;
+    if (st === 'granted' || st === 'denied') {
+      done = true;
+      onDecision(st);
+      return;
+    }
+    timer = setTimeout(() => void tick(), intervalMs);
+  };
+  void tick();
+  return () => {
+    done = true;
+    if (timer) clearTimeout(timer);
+  };
+}
+
 export function buildLnaDeniedHint(): string {
   return 'Quyền truy cập mạng cục bộ đang bị từ chối. Bấm biểu tượng cài đặt trang trên thanh địa chỉ → cho phép "Mạng cục bộ" (Android 16+: Cài đặt → Ứng dụng → Chrome → Quyền → Thiết bị ở gần → Cho phép). Bạn cũng có thể chuyển sang 4G/5G để kết nối.';
 }

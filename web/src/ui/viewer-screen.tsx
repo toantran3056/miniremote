@@ -25,10 +25,9 @@ import {
 import { wheelEventToHostDelta } from '../input/wheel';
 import {
   buildLnaDeniedHint,
-  getEffectiveLnaPromptStatus,
   LNA_PROMPT_TEXT_VI,
-  queryLnaPermissions,
   triggerLnaProbeFetch,
+  watchLnaPermission,
 } from '../rtc/lna';
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
 import { ClipboardPanel } from './clipboard-panel';
@@ -42,6 +41,11 @@ interface LatencyStats {
   max: number | null;
   samples: number;
 }
+
+/** Longest time the LNA dialog stays busy while the probe request is pending. */
+const LNA_PROBE_MAX_WAIT_MS = 20_000;
+/** Grace period for trailing Android system dialogs / permission state to settle. */
+const LNA_SETTLE_MS = 3_000;
 
 const STICKY_MODS: Array<{ label: string; code: string }> = [
   { label: 'Ctrl', code: 'ControlLeft' },
@@ -153,6 +157,7 @@ export function ViewerScreen({
   const [toastMsg, setToastMsg] = useState('');
   const [diagModalText, setDiagModalText] = useState<string | null>(null);
   const [lnaBusy, setLnaBusy] = useState(false);
+  const lnaProbeRef = useRef<ReturnType<typeof triggerLnaProbeFetch> | null>(null);
 
   // Phase 7A / 8.1: Near-automatic 2-way clipboard state (in-memory only, max 5 items each direction)
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
@@ -302,24 +307,54 @@ export function ViewerScreen({
     }
     // MUST invoke fetch() synchronously inside this user gesture handler so Chrome shows the LNA prompt.
     setLnaBusy(true);
-    const probePromise = triggerLnaProbeFetch(urls);
-    void probePromise.then(async (probeRes) => {
-      const perms = await queryLnaPermissions();
-      const st = getEffectiveLnaPromptStatus(perms);
+    const probe = triggerLnaProbeFetch(urls);
+    lnaProbeRef.current = probe;
+    // Granted/denied is handled by the permission watcher below. Here we only cover "probe finished
+    // (or hung) but the browser still reports 'prompt'", so the dialog can never stay stuck.
+    const giveUp = new Promise<null>((resolve) => setTimeout(() => resolve(null), LNA_PROBE_MAX_WAIT_MS));
+    void Promise.race([probe, giveUp]).then(async (res) => {
+      if (res) await new Promise((resolve) => setTimeout(resolve, LNA_SETTLE_MS));
+      if (lnaProbeRef.current !== probe) return; // already decided, or viewer closed
+      lnaProbeRef.current = null;
       setLnaBusy(false);
-      if (st === 'granted') {
-        setReconnecting(false);
-        rtcRef.current?.retryNow();
-      } else if (st === 'denied') {
-        rtcRef.current?.notifyLnaPromptDenied();
-      } else {
-        if (!probeRes.anyResolved) {
-          showToast('Không chạm tới địa chỉ LAN của máy tính — tiếp tục thử kết nối qua Internet.');
-        }
-        rtcRef.current?.skipLnaPrompt();
+      if (!res) return; // still pending: give the buttons back, the watcher keeps running
+      if (!res.anyResolved) {
+        showToast('Không chạm tới địa chỉ LAN của máy tính — tiếp tục thử kết nối qua Internet.');
       }
+      rtcRef.current?.skipLnaPrompt();
     });
   };
+
+  // While the LNA dialog is open, follow the permission itself and continue as soon as it is decided.
+  const lnaPromptOpen = rtcState?.lnaPrompt?.status === 'prompt';
+  useEffect(() => {
+    if (!lnaPromptOpen) return;
+    let cancelled = false;
+    const stopWatch = watchLnaPermission((decision) => {
+      void (async () => {
+        const probe = lnaProbeRef.current;
+        if (decision === 'granted' && probe) {
+          // Android may still be showing its own system dialog: let the probe settle briefly.
+          await Promise.race([probe, new Promise((resolve) => setTimeout(resolve, LNA_SETTLE_MS))]);
+        }
+        if (cancelled) return;
+        lnaProbeRef.current = null;
+        setLnaBusy(false);
+        if (decision === 'granted') {
+          setReconnecting(false);
+          rtcRef.current?.retryNow();
+        } else {
+          rtcRef.current?.notifyLnaPromptDenied();
+        }
+      })();
+    });
+    return () => {
+      cancelled = true;
+      stopWatch();
+      lnaProbeRef.current = null;
+      setLnaBusy(false);
+    };
+  }, [lnaPromptOpen]);
 
   // Start / restart RTC client helper
   const startRtcClient = (isReconnect: boolean) => {
@@ -510,6 +545,8 @@ export function ViewerScreen({
       }
       if (document.visibilityState === 'visible') {
         const st = rtcStateRef.current;
+        // Browser/system permission dialogs hide the page: do not restart the session mid-prompt.
+        if (st?.lnaPrompt?.status === 'prompt') return;
         const needsReconnect =
           !st ||
           st.ctlState !== 'open' ||
