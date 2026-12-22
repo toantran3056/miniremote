@@ -173,7 +173,7 @@ try {
     $verified = $false
     for ($i = 0; $i -lt 12; $i++) {
         try {
-            $resp = Invoke-RestMethod -Uri "$pagesVerUrl?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" -Headers @{ "Cache-Control" = "no-cache" } -TimeoutSec 10
+            $resp = Invoke-RestMethod -Uri "${pagesVerUrl}?t=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" -Headers @{ "Cache-Control" = "no-cache" } -TimeoutSec 10
             if ($resp.version -eq $Version) {
                 $verified = $true
                 break
