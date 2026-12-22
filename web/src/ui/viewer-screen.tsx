@@ -18,6 +18,7 @@ import {
   type KeyboardMode,
   type KeyboardViewportLayout,
   type ModifierCode,
+  resolveInjectedText,
   resolvePhysicalKey,
   StickyModManager,
   splitTextToActions,
@@ -786,6 +787,12 @@ export function ViewerScreen({
       // The phone-keyboard box has its own text pipeline (Telex/VNI composition, ASCII->scancode);
       // intercepting keydown here would break iOS soft-keyboard composition.
       if (inImeBox) return;
+      const injected = resolveInjectedText(e);
+      if (injected !== null) {
+        e.preventDefault();
+        rtcRef.current?.sendCtl({ t: 'text', s: injected });
+        return;
+      }
       const resolved = resolvePhysicalKey(e, { inImeBox, imeComposing: imeComposingRef.current });
       if (!resolved || resolved.code === 'F11') return;
       e.preventDefault();
@@ -826,6 +833,10 @@ export function ViewerScreen({
       // The phone-keyboard box has its own text pipeline (Telex/VNI composition, ASCII->scancode);
       // intercepting keydown here would break iOS soft-keyboard composition.
       if (inImeBox) return;
+      if (resolveInjectedText(e) !== null) {
+        e.preventDefault();
+        return;
+      }
       const resolved = resolvePhysicalKey(e, { inImeBox, imeComposing: imeComposingRef.current });
       if (!resolved || resolved.code === 'F11') return;
       e.preventDefault();

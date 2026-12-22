@@ -410,6 +410,9 @@ export interface KeyboardEventLike {
   keyCode?: number;
   isComposing?: boolean;
   shiftKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
 }
 
 export interface ResolvedKey {
@@ -449,6 +452,22 @@ export function resolvePhysicalKey(
     if (byKeyCode) return { code: byKeyCode, shift: Boolean(e.shiftKey) };
   }
   return null;
+}
+
+/** Windows VK_PACKET: a character injected by software (Unikey, EVKey...), not a physical key. */
+const VK_PACKET = 231;
+
+/**
+ * Returns the character to send as Unicode text when a key event carries text that no physical key
+ * stands for. Vietnamese typing tools rewrite "a1" as: a, Backspace, then an injected "á" with
+ * code='' and keyCode=231; forwarding only scancodes would lose the "á" on the remote PC.
+ */
+export function resolveInjectedText(e: KeyboardEventLike): string | null {
+  if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey || !e.key) return null;
+  if (Array.from(e.key).length !== 1) return null; // named keys: "Backspace", "Unidentified"...
+  if (e.keyCode === VK_PACKET) return e.key;
+  const hasPhysicalCode = Boolean(e.code) && e.code !== 'Unidentified';
+  return !hasPhysicalCode && (e.key.codePointAt(0) ?? 0) > 127 ? e.key : null;
 }
 
 export type InputAction =

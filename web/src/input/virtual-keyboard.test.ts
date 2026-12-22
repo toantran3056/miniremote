@@ -4,6 +4,7 @@ import {
   computeKeyboardLayout,
   PC_EXTRA_ROW,
   PC_KEYBOARD_ROWS,
+  resolveInjectedText,
   resolvePhysicalKey,
   StickyModManager,
   splitTextToActions,
@@ -117,5 +118,23 @@ describe('Virtual PC Keyboard, ASCII->Scancode, Sticky Mods, visualViewport layo
     expect(resolvePhysicalKey({ code: '', key: 'Unidentified', keyCode: 229 }, { inImeBox: true })).toBeNull();
     expect(resolvePhysicalKey({ code: '', key: 'a', keyCode: 65, isComposing: true }, { inImeBox: true })).toBeNull();
     expect(resolvePhysicalKey({ code: '', key: 'ệ', keyCode: 0 }, { inImeBox: true })).toBeNull();
+  });
+
+  it('forwards accented characters injected by Unikey (VNI "a1" -> a, Backspace, á) as text', () => {
+    // Event sequence recorded from Edge on Windows with Unikey VNI enabled
+    const events = [
+      { code: 'KeyA', key: 'a', keyCode: 65 },
+      { code: 'Backspace', key: 'Backspace', keyCode: 8 },
+      { code: '', key: 'á', keyCode: 231 },
+    ];
+    const sent = events.map((e) => resolveInjectedText(e) ?? resolvePhysicalKey(e)?.code);
+    expect(sent).toEqual(['KeyA', 'Backspace', 'á']);
+    // Unikey re-sends plain letters of the word the same way ("anh1" -> "ánh")
+    expect(resolveInjectedText({ code: '', key: 'n', keyCode: 231 })).toBe('n');
+    // Real keys, shortcuts, named keys and Bluetooth digits keep the scancode path
+    expect(resolveInjectedText({ code: 'Digit1', key: '1', keyCode: 49 })).toBeNull();
+    expect(resolveInjectedText({ code: '', key: '1', keyCode: 49 })).toBeNull();
+    expect(resolveInjectedText({ code: '', key: 'Unidentified', keyCode: 229 })).toBeNull();
+    expect(resolveInjectedText({ code: '', key: 'á', keyCode: 231, ctrlKey: true })).toBeNull();
   });
 });
