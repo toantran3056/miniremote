@@ -340,6 +340,30 @@ test.describe('MiniRemote Real-Browser E2E', () => {
     await page.close();
   });
 
+  test('reconnects by itself after the Host process dies and comes back', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'needs WebRTC');
+    await page.goto(baseUrl);
+    await page.getByRole('button', { name: /Thêm máy/i }).first().click();
+    await page.locator('textarea[placeholder="mr1:..."]').fill(pairCode);
+    await page.getByRole('button', { name: /^Ghép nối$/i }).click();
+    await expect(page.getByText('E2E-Host')).toBeVisible({ timeout: 25_000 });
+    await page.getByRole('button', { name: /^Kết nối$/i }).click();
+    await expect(page.getByText('P2P', { exact: true })).toBeVisible({ timeout: 30_000 });
+    const frames = () =>
+      page.evaluate(() => document.querySelector('video')?.getVideoPlaybackQuality().totalVideoFrames ?? 0);
+    await expect.poll(frames).toBeGreaterThan(0);
+
+    execFileSync('taskkill', ['/PID', String(hostProc!.pid), '/T', '/F'], { stdio: 'ignore' });
+    const t0 = Date.now();
+    hostProc = (await startIsolatedHost(hostDataDir)).proc;
+    const banner = page.getByText(/\(E2E-Host\)/);
+    await expect(banner).toBeVisible({ timeout: 30_000 });
+    console.log(`[e2e] loss shown after ${Date.now() - t0} ms`);
+    await expect(banner).toBeHidden({ timeout: 60_000 });
+    await expect.poll(frames).toBeGreaterThan(0);
+    console.log(`[e2e] picture back after ${Date.now() - t0} ms`);
+  });
+
   test('version.json matches UI version & shows update banner when newer version is available', async ({
     page,
     browserName,

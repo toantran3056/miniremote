@@ -310,3 +310,30 @@ func BenchmarkMFHardware1080p(b *testing.B) {
 		}
 	}
 }
+
+// Auto mode starts low and raises the bitrate as bandwidth is discovered.
+func TestOpenH264BitrateCanBeRaisedAndNoFrameIsSkipped(t *testing.T) {
+	enc, err := NewOpenH264Encoder(Config{Width: 1280, Height: 720, FPS: 30, BitrateBPS: 600_000})
+	if err != nil {
+		t.Skipf("OpenH264 unavailable: %v", err)
+	}
+	defer enc.Close()
+	for _, bps := range []int{900_000, 4_000_000, 500_000, 2_000_000} {
+		if err := enc.SetBitrate(bps); err != nil {
+			t.Fatalf("SetBitrate(%d): %v", bps, err)
+		}
+	}
+	buf := make([]byte, I420Size(1280, 720))
+	for i := range 30 {
+		for j := range 1280 * 720 {
+			buf[j] = byte((j*7 + i*31) ^ (j >> 9))
+		}
+		out, _, err := enc.Encode(buf, int64(i*33))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out) == 0 {
+			t.Fatalf("frame %d was skipped", i)
+		}
+	}
+}

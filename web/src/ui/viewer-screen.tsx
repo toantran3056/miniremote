@@ -10,11 +10,12 @@ import { isIOSDevice, WakeLockManager } from '../features/pwa';
 import { formatQualityOverlayLabel, QUALITY_OPTIONS, type QualityPreset } from '../features/quality';
 import type { AppSettings } from '../features/settings';
 import { FileTransferController } from '../features/transfer-controller';
-import { clientToVideoNorm, videoNormToStagePx } from '../input/coords';
+import { clientToVideoNorm } from '../input/coords';
 import { attachMobileIme } from '../input/ime';
 import { type SimpleTouch, TouchGestureController, type TouchMode } from '../input/touch';
 import {
   computeKeyboardLayout,
+  isModifierCode,
   type KeyboardMode,
   type KeyboardViewportLayout,
   type ModifierCode,
@@ -33,6 +34,7 @@ import {
 import { RtcClient, type RtcStateSnapshot } from '../rtc/session';
 import { ClipboardPanel } from './clipboard-panel';
 import { FilesPanel } from './files-panel';
+import { CursorOverlay, type CursorOverlayApi } from './cursor-overlay';
 import { PcKeyboard } from './pc-keyboard';
 
 interface LatencyStats {
@@ -220,21 +222,9 @@ export function ViewerScreen({
     resolveInitialTouchMode(settings.defaultTouchMode),
   );
   const [viewTransform, setViewTransform] = useState({ scale: 1, panX: 0, panY: 0 });
-  const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number; visible: boolean }>({
-    x: 32768,
-    y: 32768,
-    visible: false,
-  });
-  const [hostCursor, setHostCursor] = useState<{
-    x: number;
-    y: number;
-    vis: boolean;
-    url: string;
-    w: number;
-    h: number;
-    hx: number;
-    hy: number;
-  } | null>(null);
+  const cursorApiRef = useRef<CursorOverlayApi | null>(null);
+  const setVirtualCursor: CursorOverlayApi['setVirtual'] = (u) => cursorApiRef.current?.setVirtual(u);
+  const setHostCursor: CursorOverlayApi['setHost'] = (u) => cursorApiRef.current?.setHost(u);
   const cursorShapeCacheRef = useRef(new Map<string, { url: string; w: number; h: number; hx: number; hy: number }>());
   const lastLocalPadMoveRef = useRef<number>(0);
   const [imeOpen, setImeOpen] = useState(false);
@@ -571,6 +561,7 @@ export function ViewerScreen({
       // Reset any phantom iOS PWA scroll offset & zoom/pan after rotation
       window.scrollTo(0, 0);
       setViewTransform({ scale: 1, panX: 0, panY: 0 });
+      touchCtrlRef.current?.resetView();
       const vp = getViewportSize();
       const safe = getSafeAreaInsets();
       setFabPos((p) => clampFabPosition(p, vp, safe));
@@ -583,11 +574,14 @@ export function ViewerScreen({
       setTimeout(syncViewportLayout, 350);
     };
 
+    const onOnline = () => rtcRef.current?.handleForegroundResume();
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('orientationchange', onOrientChange);
     window.addEventListener('resize', syncViewportLayout);
     window.visualViewport?.addEventListener('resize', syncViewportLayout);
     return () => {
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('orientationchange', onOrientChange);
       window.removeEventListener('resize', syncViewportLayout);
@@ -608,11 +602,11 @@ export function ViewerScreen({
     const ctrl = new TouchGestureController({
       onMove: (normX, normY) => {
         lastLocalPadMoveRef.current = performance.now();
-        setVirtualCursor({ x: normX, y: normY, visible: true });
+        setVirtualCursor(() => ({ x: normX, y: normY, visible: true }));
         rtcRef.current?.sendMouseMove(normX, normY);
       },
       onButton: (btn, down) => {
-        rtcRef.current?.sendCtl({ t: 'mb', b: btn, d: down });
+        rtcRef.current?.sendMouseButton(btn, down);
       },
       onWheel: (dx, dy) => {
         rtcRef.current?.sendCtl({ t: 'wh', dx, dy });
@@ -796,7 +790,16 @@ export function ViewerScreen({
       const resolved = resolvePhysicalKey(e, { inImeBox, imeComposing: imeComposingRef.current });
       if (!resolved || resolved.code === 'F11') return;
       e.preventDefault();
-      if (e.repeat) return;
+      if (e.repeat) {
+        // Windows does not auto-repeat injected keys, so pass on this device's own repeats.
+        if (isModifierCode(resolved.code)) return;
+        rtcRef.current?.sendRepeat(
+          resolved.shift && !e.shiftKey
+            ? { t: 'combo', keys: ['ShiftLeft', resolved.code] }
+            : { t: 'key', code: resolved.code, d: true },
+        );
+        return;
+      }
       // On desktop Ctrl+V inside an active viewer session: read local clipboard once (no polling)
       // and sync it to Host right before sending the V keystroke.
       if (
@@ -1174,12 +1177,15 @@ export function ViewerScreen({
     if (mouseRafRef.current === null) {
       mouseRafRef.current = requestAnimationFrame(() => {
         mouseRafRef.current = null;
-        if (pendingMouseRef.current) {
-          rtcRef.current?.sendMouseMove(pendingMouseRef.current.x, pendingMouseRef.current.y);
-          pendingMouseRef.current = null;
-        }
+        flushMouseMove();
       });
     }
+  };
+  const flushMouseMove = () => {
+    const p = pendingMouseRef.current;
+    if (!p) return;
+    pendingMouseRef.current = null;
+    rtcRef.current?.sendMouseMove(p.x, p.y);
   };
 
   const onPointerMove = (e: PointerEvent) => {
@@ -1191,12 +1197,15 @@ export function ViewerScreen({
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     scheduleMouseMove(e.clientX, e.clientY);
-    rtcRef.current?.sendCtl({ t: 'mb', b: e.button, d: true });
+    flushMouseMove();
+    rtcRef.current?.sendMouseButton(e.button, true);
   };
   const onPointerUp = (e: PointerEvent) => {
     if (e.pointerType !== 'mouse') return;
     e.preventDefault();
-    rtcRef.current?.sendCtl({ t: 'mb', b: e.button, d: false });
+    scheduleMouseMove(e.clientX, e.clientY);
+    flushMouseMove();
+    rtcRef.current?.sendMouseButton(e.button, false);
   };
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
@@ -1240,26 +1249,9 @@ export function ViewerScreen({
   };
 
   const isOpen = rtcState?.ctlState === 'open';
+  const linkLost = isOpen && (rtcState?.iceState === 'disconnected' || rtcState?.iceState === 'failed');
   const vStats = rtcState?.videoStats;
   const currentQualityOpt = QUALITY_OPTIONS.find((o) => o.id === quality) ?? QUALITY_OPTIONS[0];
-
-  let cursorPx: { x: number; y: number } | null = null;
-  let hostCursorPx: { x: number; y: number } | null = null;
-  if (stageRef.current && videoElRef.current) {
-    const rect = stageRef.current.getBoundingClientRect();
-    const vw = videoElRef.current.videoWidth || rect.width;
-    const vh = videoElRef.current.videoHeight || rect.height;
-    if (virtualCursor.visible) {
-      cursorPx = videoNormToStagePx(virtualCursor.x, virtualCursor.y, rect.width, rect.height, vw, vh);
-    }
-    if (hostCursor && hostCursor.vis && !isWinlogonDesktop) {
-      // In Pad mode while actively moving, draw cursor at instant local Pad coords; otherwise at Host coords
-      const useLocal = touchMode === 'trackpad' && virtualCursor.visible && performance.now() - lastLocalPadMoveRef.current <= 200;
-      const cx = useLocal ? virtualCursor.x : hostCursor.x;
-      const cy = useLocal ? virtualCursor.y : hostCursor.y;
-      hostCursorPx = videoNormToStagePx(cx, cy, rect.width, rect.height, vw, vh);
-    }
-  }
 
   return (
     <div style={styles.root}>
@@ -1325,33 +1317,25 @@ export function ViewerScreen({
           style={{
             ...styles.video,
             transform: `translate(${viewTransform.panX}px, ${viewTransform.panY}px) scale(${viewTransform.scale})`,
-            transformOrigin: '0 0',
+            transformOrigin: 'center',
           }}
         />
-        {hostCursorPx && hostCursor?.url ? (
-          <img
-            src={hostCursor.url}
-            alt=""
-            style={{
-              position: 'fixed',
-              left: `${hostCursorPx.x - hostCursor.hx}px`,
-              top: `${hostCursorPx.y - hostCursor.hy}px`,
-              width: `${hostCursor.w}px`,
-              height: `${hostCursor.h}px`,
-              pointerEvents: 'none',
-              zIndex: 26,
-            }}
-          />
-        ) : (
-          cursorPx && <div style={{ ...styles.virtualCursor, left: `${cursorPx.x}px`, top: `${cursorPx.y}px` }} />
-        )}
+        <CursorOverlay
+          apiRef={cursorApiRef}
+          stageRef={stageRef}
+          videoRef={videoElRef}
+          lastLocalPadMoveRef={lastLocalPadMoveRef}
+          view={viewTransform}
+          trackpad={touchMode === 'trackpad'}
+          hideHostCursor={isWinlogonDesktop}
+        />
       </div>
 
       {/* Connecting / Reconnecting progress banner */}
-      {(!isOpen || reconnecting) && rtcState?.connectPhase !== 'failed' && (
+      {(!isOpen || reconnecting || linkLost) && rtcState?.connectPhase !== 'failed' && (
         <div style={styles.connectingBanner}>
           <div>
-            {reconnecting
+            {reconnecting || linkLost
               ? t(settings.lang, 'reconnecting')
               : rtcState?.connectPhase === 'connecting'
                 ? t(settings.lang, 'phaseConnecting')
@@ -2168,6 +2152,7 @@ export function ViewerScreen({
               }
               setPcMods(pcStickyMgrRef.current.snapshot());
             }}
+            onRepeatKey={(code) => rtcRef.current?.sendRepeat({ t: 'combo', keys: [code] })}
             onPressKey={(code) => {
               for (const cmd of pcStickyMgrRef.current.pressKey(code)) {
                 rtcRef.current?.sendCtl({ t: 'key', code: cmd.code, d: cmd.down });
@@ -2353,19 +2338,6 @@ const styles: Record<string, Record<string, string | number>> = {
     background: '#000',
     display: 'block',
     pointerEvents: 'none',
-  },
-  virtualCursor: {
-    position: 'fixed',
-    width: 14,
-    height: 14,
-    marginLeft: -7,
-    marginTop: -7,
-    borderRadius: '50%',
-    border: '2px solid #fff',
-    background: 'rgba(37, 99, 235, 0.78)',
-    boxShadow: '0 0 6px rgba(0,0,0,0.8)',
-    pointerEvents: 'none',
-    zIndex: 25,
   },
   hiddenIme: {
     position: 'fixed',

@@ -14,6 +14,7 @@ struct mr_h264_enc {
     ISVCEncoder*            enc;
     int                     w;
     int                     h;
+    int                     bitrate;
     uint8_t*                out_buf;
     int                     out_cap;
 };
@@ -66,7 +67,7 @@ mr_h264_enc* mr_h264_open(const char* dll_path, int w, int h, int fps, int bitra
     param.uiIntraPeriod              = 0; // IDR on start + PLI/FIR
     param.eSpsPpsIdStrategy          = CONSTANT_ID;
     param.iEntropyCodingModeFlag     = 0; // CAVLC (Constrained Baseline)
-    param.bEnableFrameSkip           = true;
+    param.bEnableFrameSkip           = false; // skipping dropped ~1 in 4 frames while scrolling text
     param.bEnableDenoise             = false;
     param.bEnableBackgroundDetection = false;
     param.bEnableSceneChangeDetect   = false;
@@ -104,6 +105,7 @@ mr_h264_enc* mr_h264_open(const char* dll_path, int w, int h, int fps, int bitra
     ctx->enc        = enc;
     ctx->w          = w;
     ctx->h          = h;
+    ctx->bitrate    = bitrate_bps;
     ctx->out_cap    = 512 * 1024;
     ctx->out_buf    = (uint8_t*)malloc((size_t)ctx->out_cap);
     return ctx;
@@ -185,10 +187,18 @@ int mr_h264_force_idr(mr_h264_enc* ctx) {
 
 int mr_h264_set_bitrate(mr_h264_enc* ctx, int bitrate_bps) {
     if (!ctx || !ctx->enc) return -1;
-    SBitrateInfo bi;
-    bi.iLayer   = SPATIAL_LAYER_0;
-    bi.iBitrate = bitrate_bps;
-    return (*ctx->enc)->SetOption(ctx->enc, ENCODER_OPTION_BITRATE, &bi);
+    // OpenH264 rejects a target above the current maximum (and a maximum below the target), so the
+    // two are changed in the order that keeps max >= target throughout.
+    SBitrateInfo target, maxi;
+    target.iLayer = maxi.iLayer = SPATIAL_LAYER_0;
+    target.iBitrate = bitrate_bps;
+    maxi.iBitrate   = (int)(bitrate_bps * 1.2);
+    int raising = bitrate_bps > ctx->bitrate;
+    int rc = (*ctx->enc)->SetOption(ctx->enc, raising ? ENCODER_OPTION_MAX_BITRATE : ENCODER_OPTION_BITRATE, raising ? &maxi : &target);
+    if (rc != 0) return rc;
+    rc = (*ctx->enc)->SetOption(ctx->enc, raising ? ENCODER_OPTION_BITRATE : ENCODER_OPTION_MAX_BITRATE, raising ? &target : &maxi);
+    if (rc == 0) ctx->bitrate = bitrate_bps;
+    return rc;
 }
 
 void mr_h264_close(mr_h264_enc* ctx) {

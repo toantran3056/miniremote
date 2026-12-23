@@ -74,6 +74,13 @@ export class TouchGestureController {
     this.mode = mode;
   }
 
+  /** Forgets zoom/pan (call when the view itself was reset, e.g. after rotation). */
+  resetView(): void {
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+  }
+
   private cancelTimers(): void {
     if (this.longPressTimer) {
       clearTimeout(this.longPressTimer);

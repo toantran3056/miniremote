@@ -139,3 +139,29 @@ func TestMouseWheelSignAndAccumulation(t *testing.T) {
 		t.Fatalf("expected accumulated fractional wheel (+1), got %+v", inj.events[3])
 	}
 }
+
+func TestKeyBurstIsNotDropped(t *testing.T) {
+	inj := &mockInjector{metrics: ScreenMetrics{PrimW: 1920, PrimH: 1080, VirtW: 1920, VirtH: 1080}}
+	ctrl := NewController(inj)
+	for range 500 {
+		ctrl.Key("KeyA", true)
+		ctrl.Key("KeyA", false)
+	}
+	if len(inj.events) != 1000 {
+		t.Fatalf("got %d key events, want 1000", len(inj.events))
+	}
+}
+
+func TestClickMovesToItsOwnPositionFirst(t *testing.T) {
+	inj := &mockInjector{metrics: ScreenMetrics{PrimW: 1920, PrimH: 1080, VirtW: 1920, VirtH: 1080}}
+	ctrl := NewController(inj)
+	x, y := uint16(1000), uint16(2000)
+	ctrl.MouseButtonAt(0, true, &x, &y)
+	ctrl.MouseButtonAt(0, false, nil, nil)
+	if len(inj.events) != 3 {
+		t.Fatalf("got %d events, want move, down, up", len(inj.events))
+	}
+	if inj.events[0].flags&mouseEventMove == 0 || inj.events[1].flags != mouseEventLeftDown || inj.events[2].flags != mouseEventLeftUp {
+		t.Fatalf("wrong order: %+v", inj.events)
+	}
+}

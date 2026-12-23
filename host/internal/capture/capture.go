@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unsafe"
 )
 
@@ -20,6 +21,8 @@ import (
 type Capturer struct {
 	dxgi        *C.mr_dxgi_ctx
 	usingGDI    bool
+	nextDXGITry time.Time
+	dxgiBackoff time.Duration
 	adapterName string
 	lastDXGIErr string
 	width       int
@@ -28,10 +31,29 @@ type Capturer struct {
 	baseBuf []byte
 	outBuf  []byte
 	hasBase bool
+	changed bool
 
 	lastCurX   int
 	lastCurY   int
 	lastCurSig uint64
+}
+
+// GDI is slower and cannot tell whether the screen changed, so it is only a stopgap: DXGI is retried
+// with a growing delay (it stays unavailable on some remote/virtual displays).
+const (
+	dxgiRetryMin = 2 * time.Second
+	dxgiRetryMax = 60 * time.Second
+)
+
+func (c *Capturer) retryDXGI(now time.Time) {
+	if !c.usingGDI || now.Before(c.nextDXGITry) {
+		return
+	}
+	if err := c.initDXGI(); err != nil {
+		c.lastDXGIErr = err.Error()
+		c.dxgiBackoff = min(c.dxgiBackoff*2, dxgiRetryMax)
+		c.nextDXGITry = now.Add(c.dxgiBackoff)
+	}
 }
 
 func NewCapturer() (*Capturer, error) {
@@ -78,6 +100,10 @@ func (c *Capturer) initGDI() error {
 	if C.mr_gdi_size(&w, &h) != C.MR_CAP_OK {
 		return errors.New("GDI GetSystemMetrics failed")
 	}
+	if !c.usingGDI {
+		c.dxgiBackoff = dxgiRetryMin
+		c.nextDXGITry = time.Now().Add(c.dxgiBackoff)
+	}
 	c.usingGDI = true
 	c.resizeBuffers(int(w), int(h))
 	return nil
@@ -107,6 +133,7 @@ func (c *Capturer) Backend() string {
 
 func (c *Capturer) Grab(timeoutMs int, drawCursor bool, forceEmit bool) ([]byte, int, int, bool, error) {
 	desktopChanged := false
+	c.retryDXGI(time.Now())
 
 	if !c.usingGDI && c.dxgi != nil {
 		rc := C.mr_dxgi_grab(c.dxgi, (*C.uint8_t)(unsafe.Pointer(&c.baseBuf[0])), C.int(len(c.baseBuf)), C.int(timeoutMs))
@@ -142,6 +169,7 @@ func (c *Capturer) Grab(timeoutMs int, drawCursor bool, forceEmit bool) ([]byte,
 		c.hasBase = true
 	}
 
+	c.changed = desktopChanged
 	cursorChanged := false
 	if drawCursor {
 		var cx, cy C.int
@@ -168,6 +196,9 @@ func (c *Capturer) Grab(timeoutMs int, drawCursor bool, forceEmit bool) ([]byte,
 	}
 	return c.outBuf, c.width, c.height, true, nil
 }
+
+// ScreenChanged reports whether the last Grab saw new desktop content (not just a forced re-send).
+func (c *Capturer) ScreenChanged() bool { return c.changed }
 
 func (c *Capturer) Close() {
 	if c.dxgi != nil {

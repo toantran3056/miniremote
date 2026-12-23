@@ -193,16 +193,18 @@ func (c *Controller) MoveAbs(normX, normY uint16) {
 	if !c.allow() {
 		return
 	}
+	c.moveAbs(normX, normY)
+}
+
+func (c *Controller) moveAbs(normX, normY uint16) {
 	m := c.inj.ScreenMetrics()
 	vx, vy := PrimaryNormToVirtualDesktop(normX, normY, m)
 	c.inj.SendMouse(vx, vy, 0, mouseEventMove|mouseEventAbsolute|mouseEventVirtualDesk)
 }
 
 // MouseButton injects button press/release (0=Left, 1=Middle, 2=Right, 3=X1, 4=X2).
+// Buttons, keys and text are not rate limited: dropping one loses typed text or leaves a key stuck.
 func (c *Controller) MouseButton(btn int, down bool) {
-	if !c.allow() {
-		return
-	}
 	flags, data := mouseButtonFlags(btn, down)
 	if flags == 0 {
 		return
@@ -215,6 +217,15 @@ func (c *Controller) MouseButton(btn int, down bool) {
 	}
 	c.mu.Unlock()
 	c.inj.SendMouse(0, 0, data, flags)
+}
+
+// MouseButtonAt is MouseButton at an explicit position. Moves travel on a separate lossy channel, so a
+// click carries its own position; x/y are nil when the controller did not just move the pointer.
+func (c *Controller) MouseButtonAt(btn int, down bool, x, y *uint16) {
+	if x != nil && y != nil {
+		c.moveAbs(*x, *y)
+	}
+	c.MouseButton(btn, down)
 }
 
 func mouseButtonFlags(btn int, down bool) (uint32, uint32) {
@@ -272,9 +283,6 @@ func (c *Controller) MouseWheel(dx, dy float64) {
 
 // Key injects a physical key press or release by W3C KeyboardEvent.code.
 func (c *Controller) Key(code string, down bool) {
-	if !c.allow() {
-		return
-	}
 	spec, ok := CodeToKeySpec(code)
 	if !ok {
 		return
@@ -307,7 +315,7 @@ func (c *Controller) sendKeySpec(spec KeySpec, down bool) {
 
 // Text injects arbitrary Unicode text (including Vietnamese & emoji surrogate pairs) via KEYEVENTF_UNICODE.
 func (c *Controller) Text(s string) {
-	if s == "" || !c.allow() {
+	if s == "" {
 		return
 	}
 	// Cap single text burst to prevent accidental flood
@@ -324,7 +332,7 @@ func (c *Controller) Text(s string) {
 
 // Combo presses a sequence of keys in order and releases them in reverse order.
 func (c *Controller) Combo(codes []string) {
-	if len(codes) == 0 || !c.allow() {
+	if len(codes) == 0 {
 		return
 	}
 	specs := make([]KeySpec, 0, len(codes))

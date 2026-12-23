@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { clientToVideoNorm, computeContainedBox } from './coords';
+import { applyViewTransform, clientToVideoNorm, computeContainedBox, videoNormToStagePx } from './coords';
 import { TouchGestureController } from './touch';
 import { wheelEventToHostDelta } from './wheel';
 
@@ -236,5 +236,17 @@ describe('TouchGestureController state machine', () => {
     ctrl.onEnd([]);
     expect(wheels.length).toBe(1);
     expect(wheels[0][1]).toBe(-90);
+  });
+});
+
+describe('Zoomed view', () => {
+  it('maps a touch back to the exact point drawn on screen', () => {
+    const [w, h, zoom, panX, panY] = [800, 450, 2, -100, 60];
+    for (const [x, y] of [[16384, 16384], [30000, 40000]]) {
+      const px = applyViewTransform(videoNormToStagePx(x, y, w, h, 1920, 1080), w, h, zoom, panX, panY);
+      const back = clientToVideoNorm(px.x, px.y, { left: 0, top: 0, width: w, height: h }, 1920, 1080, zoom, panX, panY);
+      expect(Math.abs(back.x - x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(back.y - y)).toBeLessThanOrEqual(1);
+    }
   });
 });

@@ -532,3 +532,8 @@ export function computeKeyboardLayout(
     systemKeyboardPx,
   };
 }
+
+/** Keys whose held state matters, but which must not be re-sent while held. */
+export function isModifierCode(code: string): boolean {
+  return /^(Control|Shift|Alt|Meta)(Left|Right)$|^(Caps|Num|Scroll)Lock$/.test(code);
+}

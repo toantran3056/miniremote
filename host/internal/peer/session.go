@@ -59,6 +59,14 @@ const (
 	pacerMaxPacketAge  = 200 * time.Millisecond
 	pacerMaxQueueItems = 512
 	pacerBurstFactor   = 1.25
+	// A single large frame (scroll, window switch) is spread over about pacerDrainTarget instead of
+	// being held to the average bitrate, but never faster than pacerMaxBurst times that rate.
+	pacerDrainTarget = 60 * time.Millisecond
+	pacerMaxBurst    = 4
+	// How long a session may stay in the Failed state (ICE restart still possible) before it is closed.
+	failedSessionGrace = 20 * time.Second
+	// A session that never connects at all is closed after this long.
+	neverConnectedLimit = 5 * time.Minute
 )
 
 type pacerItem struct {
@@ -83,7 +91,9 @@ type adaptivePacer struct {
 
 	qLock sync.Mutex
 	queue *list.List
-	done  chan struct{}
+	// queuedBytes is the payload size waiting in queue (guarded by qLock).
+	queuedBytes int
+	done        chan struct{}
 
 	writerLock   sync.RWMutex
 	ssrcToWriter map[uint32]interceptor.RTPWriter
@@ -138,6 +148,7 @@ func (p *adaptivePacer) Write(header *rtp.Header, payload []byte, attributes int
 		}
 		p.queue.Remove(front)
 		if old, ok := front.Value.(*pacerItem); ok {
+			p.queuedBytes -= len(*old.payload)
 			p.pool.Put(old.payload)
 		}
 		p.dropped.Add(1)
@@ -146,6 +157,7 @@ func (p *adaptivePacer) Write(header *rtp.Header, payload []byte, attributes int
 	buf, _ := p.pool.Get().(*[]byte)
 	*buf = append((*buf)[:0], payload...)
 	hdr := header.Clone()
+	p.queuedBytes += len(payload)
 	p.queue.PushBack(&pacerItem{
 		header:     &hdr,
 		payload:    buf,
@@ -173,6 +185,13 @@ func (p *adaptivePacer) EffectiveBitrate() int {
 	return t
 }
 
+// sendRate returns the momentary sending rate for the given backlog.
+func (p *adaptivePacer) sendRate(queuedBytes int) int {
+	base := p.EffectiveBitrate()
+	drain := int(float64(queuedBytes*8) / pacerDrainTarget.Seconds())
+	return min(max(base, drain), base*pacerMaxBurst)
+}
+
 // DroppedCount returns the number of packets dropped due to exceeding maxPacketAge or maxQueue.
 func (p *adaptivePacer) DroppedCount() uint64 {
 	return p.dropped.Load()
@@ -183,6 +202,7 @@ func (p *adaptivePacer) run() {
 	defer ticker.Stop()
 
 	lastSent := p.nowFn()
+	rate := 0 // kept for the whole backlog, so the tail of a frame is not slowed down again
 	for {
 		select {
 		case <-p.done:
@@ -196,7 +216,12 @@ func (p *adaptivePacer) run() {
 			if elapsedMs > 50 {
 				elapsedMs = 50
 			}
-			rate := p.EffectiveBitrate()
+			p.qLock.Lock()
+			if p.queue.Len() == 0 {
+				rate = 0
+			}
+			rate = max(rate, p.sendRate(p.queuedBytes))
+			p.qLock.Unlock()
 			budget := int(float64(elapsedMs) * float64(rate) / 8000.0)
 			if budget <= 0 && rate > 0 {
 				budget = int(float64(p.pacingInterval.Milliseconds()) * float64(rate) / 8000.0)
@@ -213,6 +238,7 @@ func (p *adaptivePacer) run() {
 				}
 				if now.Sub(it.enqueuedAt) > p.maxAge {
 					p.queue.Remove(front)
+					p.queuedBytes -= len(*it.payload)
 					p.pool.Put(it.payload)
 					p.dropped.Add(1)
 					continue
@@ -221,6 +247,7 @@ func (p *adaptivePacer) run() {
 					break
 				}
 				p.queue.Remove(front)
+				p.queuedBytes -= len(*it.payload)
 				p.qLock.Unlock()
 
 				n := p.writeItem(it)
@@ -259,6 +286,7 @@ func (p *adaptivePacer) Close() error {
 	}
 	q := p.queue
 	p.queue = list.New()
+	p.queuedBytes = 0
 	p.qLock.Unlock()
 
 	for elem := q.Front(); elem != nil; elem = elem.Next() {
@@ -715,6 +743,15 @@ func (s *Session) wireHandlers() {
 		if st == webrtc.PeerConnectionStateConnected {
 			s.verifyDTLSFingerprint()
 			s.checkSelectedPairAndNotify()
+		} else if st == webrtc.PeerConnectionStateFailed {
+			// Pion never closes a failed connection by itself. Without this, a controller that vanished
+			// (no "bye") would keep screen capture running and block updates forever.
+			time.AfterFunc(failedSessionGrace, func() {
+				if s.pc.ConnectionState() == webrtc.PeerConnectionStateFailed {
+					s.logger.Info("closing session: connection lost and not restored", "session", s.ID)
+					s.Close()
+				}
+			})
 		} else if st == webrtc.PeerConnectionStateClosed {
 			s.Close()
 		}
@@ -833,6 +870,8 @@ func (s *Session) handleCtlText(raw []byte) {
 		Bytes int64    `json:"bytes"`
 		B     int      `json:"b"`
 		D     bool     `json:"d"`
+		X     *uint16  `json:"x"`
+		Y     *uint16  `json:"y"`
 		Dx    float64  `json:"dx"`
 		Dy    float64  `json:"dy"`
 		Code   string   `json:"code"`
@@ -870,7 +909,7 @@ func (s *Session) handleCtlText(raw []byte) {
 		if s.cb.OnRemoteInput != nil {
 			s.cb.OnRemoteInput("ctl", raw)
 		} else if s.inputCtrl != nil {
-			s.inputCtrl.MouseButton(msg.B, msg.D)
+			s.inputCtrl.MouseButtonAt(msg.B, msg.D, msg.X, msg.Y)
 		}
 	case "wh":
 		if s.cb.OnRemoteInput != nil {
@@ -1253,6 +1292,14 @@ func (s *Session) iceDiagWatchdog() {
 	case <-timer.C:
 		if !s.iceConnected.Load() && !s.closed.Load() {
 			s.sendICEFailedDiagOnce("ice_timeout_32s")
+		}
+	}
+	timer.Reset(neverConnectedLimit)
+	select {
+	case <-s.stopStats:
+	case <-timer.C:
+		if !s.iceConnected.Load() {
+			s.Close()
 		}
 	}
 }

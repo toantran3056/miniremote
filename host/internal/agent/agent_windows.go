@@ -192,10 +192,17 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 		case ipc.MsgInput:
 			var inp ipc.InputPayload
 			if json.Unmarshal(payload, &inp) == nil {
-				select {
-				case inputCh <- inp:
-				default:
-					// Drop oldest mouse move if saturated
+				if inp.Kind == "mouse" {
+					select {
+					case inputCh <- inp:
+					default: // saturated: a newer position follows anyway
+					}
+				} else {
+					// Keys, buttons and text must never be lost.
+					select {
+					case inputCh <- inp:
+					case <-runCtx.Done():
+					}
 				}
 			}
 
@@ -361,6 +368,8 @@ func runInputLoop(ctx context.Context, ch <-chan ipc.InputPayload, logger *slog.
 					T    string   `json:"t"`
 					B    int      `json:"b"`
 					D    bool     `json:"d"`
+					X    *uint16  `json:"x"`
+					Y    *uint16  `json:"y"`
 					Dx   float64  `json:"dx"`
 					Dy   float64  `json:"dy"`
 					Code string   `json:"code"`
@@ -372,7 +381,7 @@ func runInputLoop(ctx context.Context, ch <-chan ipc.InputPayload, logger *slog.
 				}
 				switch msg.T {
 				case "mb":
-					ctrl.MouseButton(msg.B, msg.D)
+					ctrl.MouseButtonAt(msg.B, msg.D, msg.X, msg.Y)
 				case "wh":
 					ctrl.MouseWheel(msg.Dx, msg.Dy)
 				case "key":

@@ -82,6 +82,19 @@ func ComputeSampleDuration(prevCap, curCap time.Time, targetFPS int) time.Durati
 	return d
 }
 
+// WriteVideoSample writes one H.264 frame captured sincePrev after the previous frame.
+//
+// Pion stamps a sample with the CURRENT RTP clock and only then advances it by Duration, so passing
+// the elapsed time as Duration gives every frame its predecessor's timestamp. After an idle gap the
+// second frame then looks hundreds of ms early and the browser holds it (and those after it) back.
+// Advancing the clock first keeps RTP timestamps equal to capture times.
+func WriteVideoSample(track *webrtc.TrackLocalStaticSample, annexB []byte, sincePrev time.Duration) error {
+	if err := track.WriteSample(media.Sample{Duration: sincePrev}); err != nil {
+		return err
+	}
+	return track.WriteSample(media.Sample{Data: annexB})
+}
+
 // HostPipelineStats is sent to Controller every second over the ctl DataChannel.
 type HostPipelineStats struct {
 	CapMs              float64 `json:"capMs"`
@@ -369,6 +382,7 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 	lastDesktopCheck := time.Now()
 	hasCapturedOnce := false
 	consecErrors := 0
+	refineLeft := 0
 	cursorTracker := capture.NewCursorTracker()
 
 	rebindDesktop := func(forceReopen bool) {
@@ -437,7 +451,10 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		// Idle keep-alive: emit 1 tiny P-frame every 1s while screen is completely static
 		// so the receiver decoder never freezes and jitter buffer stays < 40 ms.
 		keepAlive := hasCapturedOnce && !forceKey && time.Since(lastGrab) >= time.Second
-		forceGrab := forceKey || keepAlive
+		// Right after the picture stops changing, re-send it a few times so the encoder can sharpen
+		// text it had to compress hard while things were moving.
+		refine := hasCapturedOnce && !forceKey && refineLeft > 0 && time.Since(lastGrab) >= refineInterval
+		forceGrab := forceKey || keepAlive || refine
 
 		if !forceGrab {
 			if wait := minInterval - time.Since(lastGrab); wait > 0 {
@@ -470,6 +487,9 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		capDur := time.Since(t0)
 		if err != nil {
 			consecErrors++
+			if forceKey {
+				vs.ForceKeyframe() // nothing was captured: keep the request pending
+			}
 			vs.logger.Debug("capture grab error (retrying)", "err", err, "consec", consecErrors)
 			if vs.followDesktop && consecErrors >= 2 {
 				consecErrors = 0
@@ -480,9 +500,17 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		}
 		consecErrors = 0
 		if !changed || bgra == nil || w <= 0 || h <= 0 {
+			if forceKey {
+				vs.ForceKeyframe()
+			}
 			continue
 		}
 		hasCapturedOnce = true
+		if forceKey || capInst.ScreenChanged() {
+			refineLeft = refineFrames
+		} else if refine {
+			refineLeft--
+		}
 		capturedAt := time.Now()
 		lastGrab = capturedAt
 
@@ -520,6 +548,11 @@ func (vs *VideoStreamer) captureLoop(ctx context.Context) {
 		}
 	}
 }
+
+const (
+	refineFrames   = 10
+	refineInterval = 80 * time.Millisecond
+)
 
 type adaptState struct {
 	appliedBitrate int
@@ -589,6 +622,9 @@ func (vs *VideoStreamer) stepAdaptation(st *adaptState, enc encode.Encoder, avgC
 
 		// 1. Adaptive resolution & capture FPS throttling when encoder cannot keep up
 		budgetMs := 1000.0 / float64(preset.FPS)
+		// Good bandwidth must not undo a step-down made because the encoder is too slow.
+		cpuHeadroom := encC < 3 || (avgEnc+avgConv < budgetMs*0.55 && drops == 0)
+		steppedUp := false
 		if encC >= 3 {
 			if avgEnc+avgConv > budgetMs || drops >= 3 {
 				st.overBudgetS++
@@ -615,6 +651,7 @@ func (vs *VideoStreamer) stepAdaptation(st *adaptState, enc encode.Encoder, avgC
 						vs.capTargetFPS.Store(int32(preset.FPS))
 					} else if st.ladderIdx > baseIdx {
 						st.ladderIdx--
+						steppedUp = true
 						vs.logger.Info("auto-stepping up resolution (encode headroom available)",
 							"encMs", avgEnc, "target", resLadder[st.ladderIdx])
 					}
@@ -669,12 +706,14 @@ func (vs *VideoStreamer) stepAdaptation(st *adaptState, enc encode.Encoder, avgC
 				if targetBps >= preset.BitrateBPS*3/4 {
 					stepTicks = 1
 				}
-				if st.highBweSec >= stepTicks {
+				if !cpuHeadroom {
+					st.highBweSec = 0
+				} else if st.highBweSec >= stepTicks {
 					st.highBweSec = 0
 					if int(vs.capTargetFPS.Load()) < preset.FPS {
 						vs.capTargetFPS.Store(int32(preset.FPS))
 					}
-					if st.ladderIdx > baseIdx {
+					if st.ladderIdx > baseIdx && !steppedUp {
 						st.ladderIdx--
 					}
 				}
@@ -918,10 +957,7 @@ func (vs *VideoStreamer) encodeLoop(ctx context.Context) {
 			if vs.onFrame != nil {
 				vs.onFrame(capturedAt, isKey, annexB)
 			} else if vs.Track != nil {
-				if err := vs.Track.WriteSample(media.Sample{
-					Data:     annexB,
-					Duration: sampleDur,
-				}); err != nil {
+				if err := WriteVideoSample(vs.Track, annexB, sampleDur); err != nil {
 					vs.logger.Debug("write video sample failed", "err", err)
 				}
 			}

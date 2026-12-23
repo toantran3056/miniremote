@@ -4,6 +4,7 @@ import { markHostKeyRotated, type SavedHost } from '../crypto/store';
 import { signDetachedAsync } from '../crypto/webcrypto';
 import { buildQualityCommand, type QualityPreset } from '../features/quality';
 import { APP_VERSION, isEmbeddedHostApp } from '../features/version';
+import { ConnectionLossMonitor } from './connection-loss';
 import { JitterRecoveryTracker } from './jitter-recovery';
 import {
   analyzeLnaBlock,
@@ -149,6 +150,7 @@ export interface RtcClientOptions {
 }
 
 const ATTEMPT_1_TIMEOUT_MS = 30_000;
+const REPEAT_MAX_SILENCE_MS = 2_000;
 const ATTEMPT_RETRY_TIMEOUT_MS = 25_000;
 const HANDSHAKE_RESEND_MS = 3_000;
 const MAX_ATTEMPTS = 3; // 1 initial + 2 automatic retries
@@ -201,6 +203,20 @@ export class RtcClient {
   private handshakeTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+
+  private lossMonitor = new ConnectionLossMonitor({
+    onIceRestart: () => {
+      this.log('Mất kết nối tới máy tính — đang nối lại...');
+      void this.triggerIceRestart();
+    },
+    onReconnect: () => {
+      this.log('Nối lại nhanh không được — tạo phiên mới...');
+      if (this.sessionId) void this.sendSignal({ type: 'bye', sessionId: this.sessionId });
+      void this.beginAttempt(1);
+    },
+  });
+  private lastCtlRxAt = 0;
+  private lastMouse: { x: number; y: number; at: number } | null = null;
 
   private pingSeq = 0;
   private pingSentAt = new Map<number, number>();
@@ -405,6 +421,27 @@ export class RtcClient {
     v.setUint16(1, x, false);
     v.setUint16(3, y, false);
     this.mouseDC.send(buf);
+    this.lastMouse = { x, y, at: performance.now() };
+  }
+
+  /**
+   * Moves use an unordered, lossy channel while buttons use the ordered one, so a click can overtake
+   * (or outlive) the move before it. A click right after a move therefore carries the position too.
+   */
+  sendMouseButton(button: number, down: boolean): void {
+    const m = this.lastMouse;
+    const recent = m && performance.now() - m.at < 1000;
+    this.sendCtl(recent ? { t: 'mb', b: button, d: down, x: m.x, y: m.y } : { t: 'mb', b: button, d: down });
+  }
+
+  /**
+   * Sends one auto-repeat of a held key. The ordered channel queues everything while the network is
+   * stalled, so repeats are skipped then: a held Backspace must not delete a paragraph on recovery.
+   */
+  sendRepeat(payload: Record<string, unknown>): void {
+    if (this.ctlDC && this.ctlDC.bufferedAmount < 1024 && performance.now() - this.lastCtlRxAt < REPEAT_MAX_SILENCE_MS) {
+      this.sendCtl(payload);
+    }
   }
 
   sendCtl(payload: Record<string, unknown>): void {
@@ -561,6 +598,8 @@ export class RtcClient {
   }
 
   private teardownPeerConnection(): void {
+    this.lossMonitor.reset();
+    this.lastMouse = null;
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -942,8 +981,11 @@ export class RtcClient {
     };
 
     pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc) return;
       const st = pc.iceConnectionState;
       this.state.iceState = st;
+      // The data channel stays "open" when the network dies, so loss is detected from ICE.
+      if (this.ctlDC?.readyState === 'open' && !this.stopped) this.lossMonitor.update(st);
       if ((st === 'connected' || st === 'completed') && !this.tIceConn) {
         this.tIceConn = performance.now();
         this.state.timings.iceMs = Math.round(this.tIceConn - this.tStart);
@@ -1286,6 +1328,7 @@ export class RtcClient {
 
     switch (msg.t) {
       case 'pong': {
+        this.lastCtlRxAt = performance.now();
         const id = Number(msg.id);
         const sent = this.pingSentAt.get(id);
         if (sent !== undefined) {

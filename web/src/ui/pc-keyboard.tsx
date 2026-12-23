@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   type KeyEventCmd,
   type ModifierCode,
@@ -14,6 +14,8 @@ export interface PcKeyboardProps {
   onToggleModifier: (mod: ModifierCode) => void;
   onToggleCaps: () => void;
   onPressKey: (code: string) => void;
+  /** Called repeatedly while a key is held. */
+  onRepeatKey: (code: string) => void;
   onSendCombo: (keys: string[]) => void;
   onSendSas: () => void;
   onSwitchToMobile: () => void;
@@ -21,12 +23,16 @@ export interface PcKeyboardProps {
   onHeightChange?: (heightPx: number) => void;
 }
 
+const REPEAT_DELAY_MS = 450;
+const REPEAT_INTERVAL_MS = 45;
+
 export function PcKeyboard({
   mods,
   isWinlogon,
   onToggleModifier,
   onToggleCaps,
   onPressKey,
+  onRepeatKey,
   onSendCombo,
   onSendSas,
   onSwitchToMobile,
@@ -57,6 +63,28 @@ export function PcKeyboard({
     return () => onHeightChange?.(0);
   }, [kbHeight]);
 
+  const repeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    const stop = () => {
+      if (repeatTimerRef.current) clearTimeout(repeatTimerRef.current);
+      repeatTimerRef.current = null;
+    };
+    const events = ['pointerup', 'pointercancel', 'blur'] as const;
+    for (const ev of events) window.addEventListener(ev, stop, true);
+    return () => {
+      stop();
+      for (const ev of events) window.removeEventListener(ev, stop, true);
+    };
+  }, []);
+  const startRepeat = (code: string) => {
+    if (repeatTimerRef.current) clearTimeout(repeatTimerRef.current);
+    const tick = () => {
+      onRepeatKey(code);
+      repeatTimerRef.current = setTimeout(tick, REPEAT_INTERVAL_MS);
+    };
+    repeatTimerRef.current = setTimeout(tick, REPEAT_DELAY_MS);
+  };
+
   const vibrate = () => {
     try {
       navigator.vibrate?.(8);
@@ -84,6 +112,7 @@ export function PcKeyboard({
       return;
     }
     onPressKey(k.code);
+    startRepeat(k.code);
   };
 
   const keyLabel = (k: VirtualKeyDef): string => {

@@ -23,7 +23,6 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
@@ -1347,10 +1346,7 @@ func (r *serviceRuntime) videoWriterLoop(ctx context.Context) {
 		r.sessMu.Unlock()
 
 		for _, tr := range tracks {
-			_ = tr.WriteSample(media.Sample{
-				Data:     f.Data,
-				Duration: dur,
-			})
+			_ = peer.WriteVideoSample(tr, f.Data, dur)
 		}
 	}
 }

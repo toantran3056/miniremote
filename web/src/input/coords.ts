@@ -78,6 +78,21 @@ export function clientToVideoNorm(
   };
 }
 
+/** Applies the stage CSS transform `translate(pan) scale(zoom)` (origin: center) to a stage-relative point. */
+export function applyViewTransform(
+  p: { x: number; y: number },
+  stageW: number,
+  stageH: number,
+  zoom: number,
+  panX: number,
+  panY: number,
+): { x: number; y: number } {
+  return {
+    x: stageW / 2 + (p.x - stageW / 2) * zoom + panX,
+    y: stageH / 2 + (p.y - stageH / 2) * zoom + panY,
+  };
+}
+
 /**
  * Converts normalized 0..65535 video coordinates back to stage-relative pixel coordinates
  * (before CSS zoom/pan transform) for rendering the local virtual cursor overlay.
