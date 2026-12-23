@@ -21,7 +21,9 @@ try {
 }
 
 Write-Host "==> [CI 2/5] Host + Web build (tools/build.ps1)..." -ForegroundColor Cyan
-& (Join-Path $Root "tools\build.ps1")
+# Pass the current version: the build.ps1 default would overwrite web/package.json.
+$ver = (Get-Content -Raw (Join-Path $Root "web\package.json") | ConvertFrom-Json).version
+& (Join-Path $Root "tools\build.ps1") -Version $ver
 if ($LASTEXITCODE -ne 0) { throw "tools/build.ps1 failed" }
 
 Write-Host "==> [CI 3/5] Host Go unit tests (GOFLAGS=-mod=readonly go test -count=1 ./...)..." -ForegroundColor Cyan
