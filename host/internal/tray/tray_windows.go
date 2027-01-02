@@ -74,6 +74,7 @@ var (
 	procTrackPopupMenu      = modUser32.NewProc("TrackPopupMenu")
 	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
 	procGetCursorPos        = modUser32.NewProc("GetCursorPos")
+	procFindWindowExW       = modUser32.NewProc("FindWindowExW")
 	procShellNotifyIconW    = modShell32.NewProc("Shell_NotifyIconW")
 )
 
@@ -151,6 +152,27 @@ var (
 	activeTray   *Tray
 )
 
+var trayClassName = "MiniRemoteTrayClass" // variable so that tests never touch the real icon
+
+// closeOtherTrays removes icons left by earlier tray processes in this desktop session. When the
+// service crashes it cannot stop its tray, and the restarted service then starts another one.
+func closeOtherTrays() int {
+	cls, _ := syscall.UTF16PtrFromString(trayClassName)
+	var hwnds []uintptr
+	var h uintptr
+	for {
+		h, _, _ = procFindWindowExW.Call(0, h, uintptr(unsafe.Pointer(cls)), 0)
+		if h == 0 {
+			break
+		}
+		hwnds = append(hwnds, h)
+	}
+	for _, h := range hwnds {
+		procPostMessageW.Call(h, wmDestroy, 0, 0)
+	}
+	return len(hwnds)
+}
+
 func Start(cb Callbacks) *Tray {
 	t := &Tray{
 		cb:   cb,
@@ -176,7 +198,7 @@ func (t *Tray) runLoop(ready chan struct{}) {
 	if hIcon == 0 {
 		hIcon, _, _ = procLoadIconW.Call(0, uintptr(idiApplication))
 	}
-	className, _ := syscall.UTF16PtrFromString("MiniRemoteTrayClass")
+	className, _ := syscall.UTF16PtrFromString(trayClassName)
 	winTitle, _ := syscall.UTF16PtrFromString("MiniRemote")
 
 	wc := wndClassExW{

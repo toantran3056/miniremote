@@ -21,7 +21,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -32,10 +31,8 @@ import (
 	"miniremote/host/internal/files"
 	"miniremote/host/internal/identity"
 	"miniremote/host/internal/ipc"
-	"miniremote/host/internal/lnaprobe"
 	"miniremote/host/internal/localui"
 	"miniremote/host/internal/logrot"
-	"miniremote/host/internal/netmap"
 	"miniremote/host/internal/peer"
 	mrsig "miniremote/host/internal/signal"
 	"miniremote/host/internal/updater"
@@ -181,7 +178,6 @@ type serviceRuntime struct {
 	selftestClipCh chan ipc.ControlPayload
 
 	netMu       sync.Mutex
-	portMapping *netmap.Mapping
 	udpConn     net.PacketConn
 	mux         *mrsig.Multiplexer
 	udpMuxStat  atomic.Pointer[peer.UDPMuxStatus]
@@ -209,6 +205,8 @@ func newRuntime(dataDir string) (*serviceRuntime, error) {
 	} else {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	}
+
+	logrot.CaptureCrashes(filepath.Join(dataDir, "logs", "crash-service.log"))
 
 	selfExe, err := os.Executable()
 	if err != nil {
@@ -359,23 +357,6 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		r.logger.Info("embedded controller webui listening", "url", ctrlSrv.URL())
 	}
 
-	// Start LAN-only LNA probe endpoint (GET/OPTIONS /lna-probe -> 204) on private LAN IPv4 / global IPv6.
-	// Never bound to 0.0.0.0 and never mapped via UPnP.
-	var lnaProbeURLs []string
-	lnaPort := cfg.EffectiveLNAProbePort()
-	if ps, pErr := lnaprobe.Start(lnaprobe.Options{
-		Port:            lnaPort,
-		IgnoreInterface: cfg.ShouldIgnoreInterface,
-		TempIPv6:        peer.TempIPv6Set(),
-		Logger:          r.logger,
-	}); pErr != nil {
-		r.logger.Warn("LAN lna-probe server failed to start", "port", lnaPort, "err", pErr)
-	} else {
-		defer ps.Close()
-		lnaProbeURLs = ps.URLs()
-		r.logger.Info("LAN lna-probe server listening", "port", ps.Port(), "endpoints", len(lnaProbeURLs))
-	}
-
 	// Sync dynamic ICE debug flag (<dataDir>/debug_ice.flag) without requiring service restart.
 	peer.SyncICEDebugFlagFile(r.dataDir)
 	go func() {
@@ -391,92 +372,28 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 		}
 	}()
 
-	// Fixed UDP port: first run UPnP/NAT-PMP + STUN verification on a temporary udp4 socket,
-	// close it cleanly, then bind per-interface dual-stack IPv4 + IPv6 MultiUDPMux on icePort
-	// (avoids Pion's unspecified [::] UDPMux clobbering IPv4 addresses on Windows IPV6_V6ONLY).
+	// Fixed UDP port, router mapping and LAN probe; reopened whenever this PC's addresses change.
 	icePort, icePortErr := config.EnsureICEPort(r.dataDir, cfg)
-	var udpMux ice.UDPMux
-	var dualMux *peer.DualStackUDPMux
-	var mappedPublicIP string
-	upnpSummary := "unavailable"
-	muxStatus := peer.UDPMuxStatus{Port: icePort}
 	if icePortErr != nil {
 		r.logger.Warn("could not persist icePort", "port", icePort, "err", icePortErr)
 	}
-	if icePort <= 0 {
-		muxStatus.Error = fmt.Sprintf("không chọn được cổng UDP cố định (%v)", icePortErr)
-		r.logger.Warn("fixed ICE UDPMux skipped: invalid icePort; falling back to ephemeral ports", "port", icePort, "err", icePortErr)
-	} else {
-		var probeErr error
-		if probeConn, lErr := net.ListenPacket("udp4", fmt.Sprintf(":%d", icePort)); lErr == nil {
-			stunVerify := netmap.MakeSTUNVerifier(probeConn, cfg.Network.STUNServers)
-			pm := netmap.MapUDP(ctx, icePort, stunVerify, r.logger)
-			_ = probeConn.Close()
-			r.portMapping = pm
-			if pm != nil {
-				defer pm.Close()
-				if pm.Res.OK {
-					mappedPublicIP = pm.Res.ExternalIP
-					upnpSummary = fmt.Sprintf("OK (%s, port %d)", pm.Res.Method, icePort)
-					pm.StartRenew(ctx)
-					r.logger.Info("UPnP/NAT-PMP mapped", "port", icePort)
-				} else if pm.Res.Note != "" {
-					upnpSummary = pm.Res.Note
-				}
-			}
-		} else {
-			probeErr = lErr
-			r.logger.Warn("UPnP probe socket bind failed on ICE port", "port", icePort, "err", lErr)
-		}
-		dm, dmErr := peer.NewDualStackUDPMux(icePort, cfg, nil, r.logger)
-		if dmErr != nil {
-			if probeErr != nil {
-				muxStatus.Error = fmt.Sprintf("%v (probe: %v)", dmErr, probeErr)
-			} else {
-				muxStatus.Error = dmErr.Error()
-			}
-			r.logger.Warn("dual-stack ICE UDPMux failed; falling back to ephemeral ports", "port", icePort, "err", muxStatus.Error)
-		} else {
-			dualMux = dm
-			udpMux = dm.Mux
-			defer dualMux.Close()
-			muxStatus.Active = true
-			muxStatus.IPv4Sockets = len(dm.IPv4Conns)
-			muxStatus.IPv6Sockets = len(dm.IPv6Conns)
-			muxStatus.PartialBindErrors = dm.PartialBindErrors
-			if len(dm.PartialBindErrors) > 0 {
-				r.logger.Warn("dual-stack ICE UDPMux partial bind warnings", "port", icePort, "errors", dm.PartialBindErrors)
-			}
-			r.logger.Info("dual-stack ICE UDPMux ready", "port", icePort, "ipv4Sockets", len(dm.IPv4Conns), "ipv6Sockets", len(dm.IPv6Conns))
-		}
-	}
-	r.udpMuxStat.Store(&muxStatus)
-	ctrlSrv.SetUDPMuxStatus(muxStatus)
+	hostNet := newHostNetwork(cfg, icePort, icePortErr, r.logger, func(st peer.UDPMuxStatus) {
+		r.udpMuxStat.Store(&st)
+		ctrlSrv.SetUDPMuxStatus(st)
+	})
+	hostNet.open(ctx)
+	watchDone := make(chan struct{})
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	go func() {
+		defer close(watchDone)
+		hostNet.watch(watchCtx, r.hasActiveSessions)
+	}()
+	defer func() {
+		stopWatch()
+		<-watchDone
+		hostNet.close()
+	}()
 
-	var allowedIPs map[string]bool
-	mappedExtPort := icePort
-	if dualMux != nil {
-		allowedIPs = dualMux.AllowedIPMap
-		if stIP, stPort := dualMux.DiscoverPublicIPv4(ctx, cfg.Network.STUNServers); stIP != "" && stPort > 0 {
-			mappedPublicIP = stIP
-			mappedExtPort = stPort
-			r.logger.Info("STUN via fixed UDPMux port verified", "localPort", icePort, "extPort", stPort)
-		}
-	}
-
-	buildSessionAPI := func(pubIP string, extPort int) *webrtc.API {
-		return peer.NewAPIWithConfig(peer.APIOptions{
-			Config:             cfg,
-			UDPMux:             udpMux,
-			MappedPublicIP:     pubIP,
-			MappedExternalPort: extPort,
-			LocalFixedPort:     icePort,
-			AllowedIPs:         allowedIPs,
-			RegisterH264:       true,
-			Logger:             r.logger,
-		})
-	}
-	rtcAPI := buildSessionAPI(mappedPublicIP, mappedExtPort)
 	hostTopic := id.Topic()
 	verifier := mrsig.NewVerifier(id, trustedStore.Lookup)
 	invalidLimiter := mrsig.NewInvalidRateLimiter(30)
@@ -626,8 +543,8 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 						"hostVersion": currentAppVersion,
 						"screen":      map[string]int{"w": 0, "h": 0},
 					}
-					if len(lnaProbeURLs) > 0 {
-						welcome["lnaProbeUrls"] = lnaProbeURLs
+					if urls := hostNet.probeURLs(); len(urls) > 0 {
+						welcome["lnaProbeUrls"] = urls
 					}
 					sendEncrypted(d.Envelope.From, peerBox, welcome)
 					return
@@ -640,27 +557,10 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 					videoTrack, _ = webrtc.NewTrackLocalStaticSample(peer.H264CodecCapability, "video", "miniremote")
 				}
 
-				// Refresh public IPv4 mapping directly from our fixed-port UniversalUDPMux (25s cache,
-				// keeps NAT pinhole warm on icePort and avoids spawning random ephemeral srflx ports).
-				sessAPI := rtcAPI
+				// Keep per-session STUN servers too: the fixed-port candidate can be stale (behind 2 layers
+				// of NAT the outer port may differ); fresh srflx candidates give a second path.
+				sessAPI := hostNet.sessionAPI(ctx)
 				sessSTUN := cfg.Network.STUNServers
-				if dualMux != nil && icePort > 0 {
-					pubIP, extPort := dualMux.DiscoverPublicIPv4(ctx, cfg.Network.STUNServers)
-					if pubIP == "" && mappedPublicIP != "" {
-						pubIP, extPort = mappedPublicIP, mappedExtPort
-					}
-					if pubIP != "" && extPort > 0 {
-						if pubIP != mappedPublicIP || extPort != mappedExtPort {
-							mappedPublicIP = pubIP
-							mappedExtPort = extPort
-							rtcAPI = buildSessionAPI(pubIP, extPort)
-						}
-						sessAPI = rtcAPI
-						// v1.3.0: keep per-session STUN servers as well. The fixed-port candidate above can be
-						// stale (it is a cached/startup mapping, and behind 2 layers of NAT the outer port may
-						// differ); real srflx candidates give the controller a second, freshly discovered path.
-					}
-				}
 
 				sess, err := peer.NewSession(
 					sessAPI,
@@ -810,16 +710,10 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 							return nil
 						},
 						OnICEFailed: func(sid string, diag map[string]any) {
-							diag["upnp"] = upnpSummary
 							diag["stunServers"] = cfg.Network.STUNServers
 							hasSrflx, _ := diag["hasSrflx"].(bool)
 							diag["udpBlocked"] = !hasSrflx
-							diag["udpMuxActive"] = muxStatus.Active
-							diag["udpMuxPort"] = muxStatus.Port
-							diag["ephemeralFallback"] = !muxStatus.Active
-							if muxStatus.Error != "" {
-								diag["udpMuxError"] = muxStatus.Error
-							}
+							hostNet.addDiag(diag)
 							r.logger.Warn("ICE failed; sending host diagnostics to controller", "session", sid, "diag", diag)
 							sendEncrypted(d.Envelope.From, peerBox, map[string]any{
 								"type":      "host_ice_diag",
@@ -880,8 +774,8 @@ func (r *serviceRuntime) Run(ctx context.Context) error {
 					"hostVersion": currentAppVersion,
 					"screen":      map[string]int{"w": 0, "h": 0},
 				}
-				if len(lnaProbeURLs) > 0 {
-					welcome["lnaProbeUrls"] = lnaProbeURLs
+				if urls := hostNet.probeURLs(); len(urls) > 0 {
+					welcome["lnaProbeUrls"] = urls
 				}
 				sendEncrypted(d.Envelope.From, peerBox, welcome)
 

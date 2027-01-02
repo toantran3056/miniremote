@@ -38,6 +38,8 @@ func Run(ctx context.Context, sessionID uint32, dataDir string) error {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	}
 
+	logrot.CaptureCrashes(filepath.Join(dataDir, "logs", fmt.Sprintf("crash-agent-%d.log", sessionID)))
+
 	pipeName := ipc.AgentPipeName(sessionID)
 	logger.Info("agent starting", "session", sessionID, "pipe", pipeName, "pid", os.Getpid())
 

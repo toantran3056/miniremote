@@ -69,6 +69,7 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 		}
 	}
 
+	closeOtherTrays()
 	tr := Start(Callbacks{
 		LocalUIURL: func() string {
 			if resp, ok := sendReq("get_localui_url"); ok && resp.OK && resp.URL != "" {
@@ -243,6 +244,9 @@ func RunTrayClient(ctx context.Context, dataDir string) error {
 		}
 	}()
 
-	<-runCtx.Done()
+	select {
+	case <-runCtx.Done():
+	case <-tr.done: // replaced by a newer tray
+	}
 	return nil
 }

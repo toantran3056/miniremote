@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -320,35 +321,16 @@ func (d *DualStackUDPMux) DiscoverPublicIPv4(ctx context.Context, stunURLs []str
 	return "", 0
 }
 
-// NewDualStackUDPMux binds each non-ignored concrete IPv4 address (via UniversalUDPMuxDefault)
-// and at most ONE stable global unicast IPv6 address (skipping RFC 4941 temporary/privacy IPv6)
-// on the specified fixed UDP port.
-func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, logger *slog.Logger) (*DualStackUDPMux, error) {
-	if port <= 0 {
-		return nil, fmt.Errorf("invalid ICE UDP port %d", port)
-	}
-	tNet := customNet
-	if tNet == nil {
-		var err error
-		tNet, err = stdnet.NewNet()
-		if err != nil {
-			return nil, fmt.Errorf("init stdnet: %w", err)
-		}
-	}
+type addrEntry struct {
+	iface string
+	ip    net.IP
+	isV6  bool
+	isTmp bool
+}
 
-	ifaces, err := tNet.Interfaces()
-	if err != nil {
-		return nil, fmt.Errorf("list interfaces: %w", err)
-	}
-
+// selectLocalAddrs returns the addresses the fixed UDP port should be bound to.
+func selectLocalAddrs(ifaces []*transport.Interface, cfg *config.Config) []addrEntry {
 	tempV6 := detectTemporaryIPv6Set()
-
-	type addrEntry struct {
-		iface string
-		ip    net.IP
-		isV6  bool
-		isTmp bool
-	}
 	var v4List []addrEntry
 	var v6Stable []addrEntry
 	var v6Fallback []addrEntry
@@ -397,6 +379,48 @@ func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, l
 	} else if len(v6Fallback) > 0 {
 		selected = append(selected, v6Fallback[0])
 	}
+	return selected
+}
+
+// UsableLocalIPs lists (sorted) the addresses NewDualStackUDPMux would bind right now.
+func UsableLocalIPs(cfg *config.Config) []string {
+	tNet, err := stdnet.NewNet()
+	if err != nil {
+		return nil
+	}
+	ifaces, err := tNet.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range selectLocalAddrs(ifaces, cfg) {
+		out = append(out, e.ip.String())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// NewDualStackUDPMux binds each non-ignored concrete IPv4 address (via UniversalUDPMuxDefault)
+// and at most ONE stable global unicast IPv6 address (skipping RFC 4941 temporary/privacy IPv6)
+// on the specified fixed UDP port.
+func NewDualStackUDPMux(port int, cfg *config.Config, customNet transport.Net, logger *slog.Logger) (*DualStackUDPMux, error) {
+	if port <= 0 {
+		return nil, fmt.Errorf("invalid ICE UDP port %d", port)
+	}
+	tNet := customNet
+	if tNet == nil {
+		var err error
+		tNet, err = stdnet.NewNet()
+		if err != nil {
+			return nil, fmt.Errorf("init stdnet: %w", err)
+		}
+	}
+
+	ifaces, err := tNet.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+	selected := selectLocalAddrs(ifaces, cfg)
 
 	res := &DualStackUDPMux{
 		Port:         port,

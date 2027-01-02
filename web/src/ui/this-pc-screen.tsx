@@ -304,7 +304,8 @@ export function ThisPcScreen(props: { autoPair?: boolean }) {
             }}
           >
             <strong>Cảnh báo mạng:</strong> Cổng UDP cố định ({st.udpMux.port ?? '?'}) không khởi tạo được nên Host
-            đang dùng cổng ngẫu nhiên. Kết nối từ thiết bị Android/ngoài mạng có thể không ổn định. Lý do:{' '}
+            đang dùng cổng ngẫu nhiên. Kết nối từ thiết bị Android/ngoài mạng có thể không ổn định.
+            MiniRemote sẽ tự thử lại khi có mạng. Lý do:{' '}
             <code>{st.udpMux.error ?? 'không xác định'}</code>
           </div>
         )}

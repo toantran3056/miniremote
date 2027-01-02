@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -67,6 +68,7 @@ type PipeListener struct {
 	stopEvent windows.Handle
 	mu        sync.Mutex
 	closed    bool
+	accepting sync.WaitGroup
 }
 
 // ListenPipe creates a named pipe listener. The first pipe instance is created
@@ -119,6 +121,13 @@ func (l *PipeListener) createInstance() (windows.Handle, error) {
 	return h, nil
 }
 
+// cancelAndWait cancels an operation and waits until Windows no longer uses ov.
+func cancelAndWait(h windows.Handle, ov *windows.Overlapped) {
+	procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+	var n uint32
+	_ = windows.GetOverlappedResult(h, ov, &n, true)
+}
+
 // Accept waits for the next client to connect to the named pipe.
 func (l *PipeListener) Accept() (*PipeConn, error) {
 	l.mu.Lock()
@@ -126,7 +135,9 @@ func (l *PipeListener) Accept() (*PipeConn, error) {
 		l.mu.Unlock()
 		return nil, errors.New("pipe listener closed")
 	}
+	l.accepting.Add(1)
 	l.mu.Unlock()
+	defer l.accepting.Done()
 
 	h, err := l.createInstance()
 	if err != nil {
@@ -152,12 +163,12 @@ func (l *PipeListener) Accept() (*PipeConn, error) {
 			handles := [2]windows.Handle{ev, l.stopEvent}
 			idx, waitErr := windows.WaitForMultipleObjects(handles[:], false, windows.INFINITE)
 			if waitErr != nil {
-				procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(&ov)))
+				cancelAndWait(h, &ov)
 				windows.CloseHandle(h)
 				return nil, fmt.Errorf("WaitForMultipleObjects: %w", waitErr)
 			}
 			if idx == windows.WAIT_OBJECT_0+1 {
-				procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(&ov)))
+				cancelAndWait(h, &ov)
 				windows.CloseHandle(h)
 				return nil, errors.New("pipe listener closed")
 			}
@@ -172,7 +183,7 @@ func (l *PipeListener) Accept() (*PipeConn, error) {
 		}
 	}
 
-	return &PipeConn{handle: h, server: true}, nil
+	return &PipeConn{handle: h}, nil
 }
 
 // Close stops accepting new connections and unblocks any pending Accept.
@@ -186,6 +197,7 @@ func (l *PipeListener) Close() error {
 	l.mu.Unlock()
 
 	_ = windows.SetEvent(l.stopEvent)
+	l.accepting.Wait()
 	return windows.CloseHandle(l.stopEvent)
 }
 
@@ -207,7 +219,7 @@ func DialPipe(pipeName string, timeout time.Duration) (*PipeConn, error) {
 			0,
 		)
 		if err == nil {
-			return &PipeConn{handle: h, server: false}, nil
+			return &PipeConn{handle: h}, nil
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("DialPipe(%s): %w", pipeName, err)
@@ -229,10 +241,62 @@ func DialPipe(pipeName string, timeout time.Duration) (*PipeConn, error) {
 
 // PipeConn is a full-duplex overlapped Windows named pipe connection.
 type PipeConn struct {
-	handle  windows.Handle
-	server  bool
-	closeMu sync.Mutex
-	closed  bool
+	handle windows.Handle
+
+	mu       sync.Mutex
+	closed   bool
+	inflight int // operations currently using handle
+}
+
+// pipeOp is the memory Windows writes to while an overlapped operation is running. It must stay at a
+// fixed address: kept on the goroutine stack, it moved whenever the stack was resized, so results were
+// lost (reported as a false EOF) and Windows wrote into memory that had already been reused.
+type pipeOp struct {
+	ov windows.Overlapped
+	n  uint32
+}
+
+func (c *PipeConn) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.inflight++
+	return true
+}
+
+func (c *PipeConn) end() {
+	c.mu.Lock()
+	c.inflight--
+	c.mu.Unlock()
+}
+
+// transfer runs one overlapped ReadFile/WriteFile and waits for it to finish.
+func (c *PipeConn) transfer(p []byte, start func(windows.Handle, []byte, *uint32, *windows.Overlapped) error) (int, error) {
+	if !c.begin() {
+		return 0, windows.ERROR_OPERATION_ABORTED
+	}
+	defer c.end()
+
+	op := new(pipeOp)
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+	op.ov.HEvent = ev
+
+	var pin runtime.Pinner
+	pin.Pin(op)
+	pin.Pin(&p[0])
+	defer pin.Unpin() // only after Windows is done with both
+
+	err = start(c.handle, p, &op.n, &op.ov)
+	if errors.Is(err, errIOPending) {
+		err = windows.GetOverlappedResult(c.handle, &op.ov, &op.n, true)
+	}
+	return int(op.n), err
 }
 
 // Read performs an overlapped ReadFile on the pipe handle.
@@ -240,36 +304,17 @@ func (c *PipeConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	n, err := c.transfer(p, windows.ReadFile)
 	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(ev)
-
-	var ov windows.Overlapped
-	ov.HEvent = ev
-	var n uint32
-
-	err = windows.ReadFile(c.handle, p, &n, &ov)
-	if err != nil {
-		if errors.Is(err, errIOPending) {
-			if err2 := windows.GetOverlappedResult(c.handle, &ov, &n, true); err2 != nil {
-				if isPipeEOF(err2) {
-					return int(n), io.EOF
-				}
-				return int(n), err2
-			}
-		} else {
-			if isPipeEOF(err) {
-				return int(n), io.EOF
-			}
-			return int(n), err
+		if isPipeEOF(err) {
+			err = io.EOF
 		}
+		return n, err
 	}
 	if n == 0 {
 		return 0, io.EOF
 	}
-	return int(n), nil
+	return n, nil
 }
 
 // Write performs an overlapped WriteFile on the pipe handle.
@@ -277,45 +322,32 @@ func (c *PipeConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer windows.CloseHandle(ev)
-
-	var ov windows.Overlapped
-	ov.HEvent = ev
-	var n uint32
-
-	err = windows.WriteFile(c.handle, p, &n, &ov)
-	if err != nil {
-		if errors.Is(err, errIOPending) {
-			if err2 := windows.GetOverlappedResult(c.handle, &ov, &n, true); err2 != nil {
-				return int(n), err2
-			}
-		} else {
-			return int(n), err
-		}
-	}
-	return int(n), nil
+	return c.transfer(p, windows.WriteFile)
 }
 
-// Close cancels pending I/O and closes the pipe handle.
+// Close cancels pending I/O and closes the pipe handle once nothing uses it any more, so a late
+// operation can never hit an unrelated handle that Windows gave the same number. Data already
+// written stays readable for the other side; waiting for it to be read could block forever.
 func (c *PipeConn) Close() error {
-	c.closeMu.Lock()
+	c.mu.Lock()
 	if c.closed {
-		c.closeMu.Unlock()
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
-	h := c.handle
-	c.closeMu.Unlock()
+	c.mu.Unlock()
 
-	procCancelIoEx.Call(uintptr(h), 0)
-	if c.server {
-		_ = windows.FlushFileBuffers(h)
+	for {
+		c.mu.Lock()
+		busy := c.inflight > 0
+		c.mu.Unlock()
+		if !busy {
+			return windows.CloseHandle(c.handle)
+		}
+		// Repeated, because an operation may have been counted but not yet started.
+		procCancelIoEx.Call(uintptr(c.handle), 0)
+		time.Sleep(time.Millisecond)
 	}
-	return windows.CloseHandle(h)
 }
 
 // ClientPID returns the process ID of the connected named-pipe client.
